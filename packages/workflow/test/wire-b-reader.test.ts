@@ -18,6 +18,11 @@ import {
 import type { IpcPeerSession } from "../src/contracts/ipc.ts";
 import type { CapabilityRecord } from "@afw/schemas";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const WRITE: Grant = workspaceWriteGrant();
 const READ: Grant = readOnlyGrant();
 const TWO = "async function run(){ const a = await agent('a'); const b = await agent('b'); return [a, b]; }";
@@ -102,6 +107,8 @@ describe("B2: the default direct mount fails closed to the read-only reader", ()
     expect(ok.outcome.kind).toBe("evidence");
   });
 
+  // Plain: 172 / 172 / 157 ms on Windows, 132 ms on WSL2; waits on a timer.
+  // Above the first notification's own 10 s wait, and at least ten times every plain duration measured.
   test("a waiting reader narrowed mid-wait receives no further notification and no value", async () => {
     const driver = new HeldDriver(true);
     const supervisor = new Supervisor({ workRoot: freshWorkRoot("b2-narrowed"), drivers: { fake: driver },
@@ -115,7 +122,11 @@ describe("B2: the default direct mount fails closed to the read-only reader", ()
     const notes: unknown[] = [];
     const waiting = family.handlers.workflow_result.invoke({ name: "workflow_result", args: { runId: handoff!.runId, wait: true },
       callerEvidence: handoff!.runCapability, onProgress: (note) => notes.push(note) });
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    // Narrow only once the waiting reader has received its first notification (an event the
+    // test waits for), never after a fixed 50 ms that a busy host can outlast; the wait gives up
+    // at its own limit, and the assertion below then reports the missing notification.
+    const firstNoteLimit = Date.now() + 10_000;
+    while (notes.length === 0 && Date.now() < firstNoteLimit) await new Promise((resolve) => setTimeout(resolve, 5));
     const beforeNarrowing = notes.length;
     expect(beforeNarrowing).toBeGreaterThanOrEqual(1);
     grant = READ;
@@ -126,5 +137,5 @@ describe("B2: the default direct mount fails closed to the read-only reader", ()
     expect(notes).toHaveLength(beforeNarrowing);
     expect(outcome.outcome.kind).toBe("failure");
     expect(JSON.stringify(outcome.outcome)).toContain("reader-grant-insufficient");
-  });
+  }, 30_000);
 });

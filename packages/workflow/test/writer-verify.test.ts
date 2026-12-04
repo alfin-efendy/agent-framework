@@ -27,6 +27,11 @@ import {
 import { fullDiffDigestOf } from "../src/journal/verified-object.ts";
 import type { CandidateCapture, OperationAssignment } from "../src/contracts/commit-service.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 function gitAvailable(): boolean {
   try { execFileSync("git", ["--version"], { stdio: "ignore" }); return true; } catch { return false; }
 }
@@ -126,6 +131,7 @@ class StubChecker implements CheckerRunner {
 }
 
 describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
+  // Plain: 801 / 895 / 1086 ms on Windows, 66 ms on WSL2; spawns processes.
   test("a passing scope check and pinned checker issue a receipt derived by the trusted side (F49)", async () => {
     const { repo, base } = initRepo();
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }]);
@@ -149,8 +155,9 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     expect(verdict.receipt.payloadDigest).toBe(candidate.payload.digest);
     expect(verdict.receipt.checkerOutcome.outcome).toBe("pass");
     expect(verdict.receipt.checkerOutcome.evidenceDigest).toBe(digest({ checked: "answer.txt", lines: 1 }));
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 792 / 844 / 910 ms on Windows, 65 ms on WSL2; spawns processes.
   test("a failing checker despite a worker pass claim issues no receipt (F47)", async () => {
     const { repo, base } = initRepo();
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }]);
@@ -164,8 +171,9 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     expect(verdict.denial.outcome).toBe("checker-failed");
     expect(verdict.denial.candidateId).toBe(candidate.candidateId);
     expect(verdict.denial.evidenceDigest).toBe(digest({ reason: "assertion-failed" }));
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 676 / 724 / 710 ms on Windows, 58 ms on WSL2; spawns processes.
   test("an unexpected in-checkout file beside a valid artifact denies the whole candidate before the checker runs (F48)", async () => {
     const { repo, base } = initRepo();
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }]);
@@ -180,8 +188,9 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     expect(verdict.denial.outcome).toBe("scope-denied");
     expect(ran).toBe(false); // the checker never runs on an out-of-scope candidate
     expect(JSON.stringify(verdict.denial.evidence)).toContain("sneak.txt");
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 693 / 732 / 748 ms on Windows, 57 ms on WSL2; spawns processes.
   test("a modify outside the permitted paths is scope-denied", async () => {
     const { repo, base } = initRepo();
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }]);
@@ -189,15 +198,17 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     const verification = new TrustedWriterVerification(repo, new StubChecker(() => passResult({})));
     const verdict = await verification.verify(assignment, candidate, checkpoint(repo, assignment, candidate));
     expect(verdict.verdict).toBe("scope-denied");
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 609 / 526 / 505 ms on Windows, 43 ms on WSL2; spawns processes.
   test("a tampered candidate (full diff digest mismatch) cannot enter the checkpoint", () => {
     const { repo, base } = initRepo();
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }]);
     const candidate = { ...candidateFor(repo, base, { "answer.txt": "four\n" }, "four"), fullDiffDigest: digest("tampered") };
     expect(() => checkpoint(repo, assignment, candidate)).toThrow(/full diff/);
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 786 / 811 / 830 ms on Windows, 87 ms on WSL2; spawns processes.
   test("a missing or unpinned checker is unverified via the process runner", async () => {
     const { repo, base } = initRepo();
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }]);
@@ -205,8 +216,9 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     const missing = new ProcessCheckerRunner({ resolve: () => ({ command: undefined }) });
     const verdict = await new TrustedWriterVerification(repo, missing).verify(assignment, candidate, checkpoint(repo, assignment, candidate));
     expect(verdict.verdict).toBe("unverified");
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 782 / 804 / 807 ms on Windows, 72 ms on WSL2; spawns processes.
   test("the process checker runner rejects an unpinned (wrong-digest) checker program as unverified", async () => {
     const { repo, base } = initRepo();
     const checkerDir = mkdtempSync(path.join(suitesRoot(), "wv-checker-"));
@@ -219,9 +231,10 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     const verdict = await new TrustedWriterVerification(repo, runner).verify(assignment, candidate, checkpoint(repo, assignment, candidate));
     expect(verdict.verdict).toBe("unverified");
     rmSync(checkerDir, { recursive: true, force: true });
-  });
+  }, BUDGET_30_S);
 
 
+  // Plain: 1678 / 1710 / 1760 ms on Windows, 176 ms on WSL2; spawns processes.
   test("the shipped proof checker binds the payload and artifact bytes", async () => {
     const { repo, base } = initRepo();
     const program = path.resolve(import.meta.dir, "../../../plugins/afw/packs/proof/playbooks/line-count/scripts/check.mjs");
@@ -239,12 +252,20 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
         } });
       }
     }
-  });
+  }, BUDGET_30_S);
 
+  // The "deadline" case keeps the product's 100 ms checker deadline and gives the test room
+  // around it: the checker would run for CHECKER_RUN_MS, and verification must return well
+  // before that (within CHECKER_RUN_MS / 2), which only the deadline can explain. Formerly the
+  // checker ran 1.5 s against a 1.3 s limit that also had to absorb the git work and the
+  // process start before the deadline. The other cases give their checker process the
+  // product's largest per-checker bound (30 s).
+  const CHECKER_RUN_MS = 30_000;
+  // Plain (slowest of 4 cases: "the pinned checker handles write evidence through the rea..."): 955 / 1189 / 1036 ms on Windows, 95 ms on WSL2; spawns processes, waits on a timer.
   test.each(["deadline", "null", "write", "diff"])("the pinned checker handles %s evidence through the real process", async kind => {
     const { repo, base } = initRepo();
     const checkerPath = path.join(repo, "inspect.mjs");
-    const program = kind === "deadline" ? "setTimeout(() => process.exit(0), 1500)" :
+    const program = kind === "deadline" ? `setTimeout(() => process.exit(0), ${CHECKER_RUN_MS})` :
       kind === "null" ? "console.log('null')" : [
         'import { readFileSync, writeFileSync, statSync } from "node:fs";',
         'import { createHash } from "node:crypto";',
@@ -256,11 +277,11 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     writeFileSync(checkerPath, program);
     const hash = "sha-256:" + createHash("sha256").update(program).digest("hex");
     const assignment = assignmentFor(base, [{ path: "answer.txt", kinds: ["add"] }, { path: "seed.txt", kinds: ["delete"] }], hash);
-    const runner = new ProcessCheckerRunner({ resolve: () => ({ command: checkerPath, artifact: "answer.txt" }), timeoutMs: kind === "deadline" ? 100 : 3000 });
+    const runner = new ProcessCheckerRunner({ resolve: () => ({ command: checkerPath, artifact: "answer.txt" }), timeoutMs: kind === "deadline" ? 100 : 30_000 });
     const candidate = candidateFor(repo, base, { "answer.txt": "replacement\n", "seed.txt": null }, "value");
     const start = performance.now();
     const verdict = await new TrustedWriterVerification(repo, runner).verify(assignment, candidate, checkpoint(repo, assignment, candidate));
-    if (kind === "deadline") expect(performance.now() - start).toBeLessThan(1300);
+    if (kind === "deadline") expect(performance.now() - start).toBeLessThan(CHECKER_RUN_MS / 2);
     expect(verdict.verdict).toBe(kind === "diff" ? "pass" : "checker-failed");
     if (kind === "diff" && verdict.verdict === "pass") {
       const { report } = verdict.receipt.checkerOutcome.evidence as { report: { input: string; artifact: string; diff: string } };
@@ -271,7 +292,8 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     }
     if (kind === "null" && verdict.verdict !== "pass") expect(verdict.denial.evidence).toMatchObject({ reason: "invalid-checker-report" });
     expect(git(repo, ["show", candidate.candidateId + ":answer.txt"])).toBe("replacement");
-  });
+  }, CHECKER_RUN_MS + 30_000);
+  // Plain: 845 / 921 / 857 ms on Windows, 98 ms on WSL2; spawns processes.
   test("a deletion-only checker reads the approved preimage and the complete diff", async () => {
     const { repo, base } = initRepo();
     const command = path.join(repo, "verify-removal.mjs");
@@ -288,7 +310,7 @@ describe.skipIf(!HAVE_GIT)("trusted writer verification (section 7.4)", () => {
     const checker = new ProcessCheckerRunner({ resolve: () => ({ command }) });
     const verified = await new TrustedWriterVerification(repo, checker).verify(assignment, candidate, checkpoint(repo, assignment, candidate));
     expect(verified.verdict).toBe("pass");
-  });
+  }, BUDGET_30_S);
 
   test("unverifiedResult and failResult digest their own evidence", () => {
     expect(unverifiedResult({ a: 1 }).evidenceDigest).toBe(digest({ a: 1 }));

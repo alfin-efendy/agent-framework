@@ -46,6 +46,7 @@ describe("the server launches per the declared manifest and records the exact pr
     expect(manifest).toContain("cwd: .");
   });
 
+  // Plain: 251 / 265 / 286 ms on Windows, 291 ms on WSL2; spawns processes.
   test(
     "a stdio host's exact protocolVersion is recorded and proof_ping answers",
     async () => {
@@ -88,6 +89,7 @@ describe("the server launches per the declared manifest and records the exact pr
     30_000,
   );
 
+  // Plain: 184 / 207 / 193 ms on Windows, 123 ms on WSL2; spawns processes.
   test(
     "a separate child session refuses a credential-shaped header and redacts the record",
     async () => {

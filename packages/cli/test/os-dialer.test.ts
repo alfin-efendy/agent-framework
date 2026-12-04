@@ -8,6 +8,10 @@ import { freshWorkRoot } from "../../workflow/test/helpers.ts";
 import { spawnPrivateFixture } from "../../workflow/test/support/private-fixture.ts";
 import { OsControlDialer, SupervisorClient } from "../src/index.ts";
 
+// The wait for the detached daemon child to publish its address: the slowest plain wait took 540 ms on Windows,
+// so the former 5 s was under ten times it.
+const DAEMON_ADDRESS_MS = 30_000;
+
 const DAEMON = fileURLToPath(new URL("../../workflow/test/_os-daemon.ts", import.meta.url));
 const children: ChildProcess[] = [];
 
@@ -17,6 +21,7 @@ afterEach(() => {
   }
 });
 
+// Plain: 977 / 991 / 973 ms on Windows, 1060 ms on WSL2; spawns processes, dials a socket.
 test("the CLI dialler discovers a held run from the listener-selected address", async () => {
   const workRoot = freshWorkRoot("cli-os");
   const hostProof = randomBytes(32).toString("hex");
@@ -24,7 +29,7 @@ test("the CLI dialler discovers a held run from the listener-selected address", 
     cwd: workRoot, env: { ...process.env, AFW_WORK_ROOT: workRoot },
   }, { hostProof });
   children.push(daemon);
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + DAEMON_ADDRESS_MS;
   let address: string | undefined;
   while (!address && Date.now() < deadline) {
     try { address = readDaemonAddress(workRoot); } catch { await Bun.sleep(10); }
@@ -74,4 +79,4 @@ test("the CLI dialler discovers a held run from the listener-selected address", 
   } finally {
     await transport.close();
   }
-}, 30_000);
+}, DAEMON_ADDRESS_MS + 30_000);

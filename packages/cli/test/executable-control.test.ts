@@ -10,18 +10,29 @@ import { freshWorkRoot } from "../../workflow/test/helpers.ts";
 import { spawnPrivateFixture, waitForChild } from "../../workflow/test/support/private-fixture.ts";
 import { readDaemonAddress } from "../../../scripts/daemon-address.ts";
 
+// The wait for the detached daemon child to publish its address: the tests that wait took up to 8.2 s plain, so
+// the former 5 s was under ten times what the wait can take.
+const DAEMON_ADDRESS_MS = 30_000;
+
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+const BUDGET_90_S = 90_000;
+
 const CLI = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const BUNDLED_MCP = fileURLToPath(new URL("../../../targets/portable/afw/mcp/server.mjs", import.meta.url));
 const DAEMON = fileURLToPath(new URL("../../workflow/test/_os-daemon.ts", import.meta.url));
 
 async function waitForDaemon(workRoot: string): Promise<string> {
-  const deadline = Date.now() + 5_000;
+  const deadline = Date.now() + DAEMON_ADDRESS_MS;
   while (Date.now() < deadline) {
     try { return readDaemonAddress(workRoot); } catch { await Bun.sleep(15); }
   }
   throw new Error("detached daemon did not publish its bound address");
 }
 
+// Plain: 2554 / 2617 / 2781 ms on Windows, 2843 ms on WSL2; spawns processes, dials a socket.
 test("control-init delivers privately and the production daemon requires verified host evidence", async () => {
   const workRoot = freshWorkRoot("service-entry");
   const options = { cwd: workRoot, env: { ...process.env, AFW_WORK_ROOT: workRoot } };
@@ -66,8 +77,9 @@ test("control-init delivers privately and the production daemon requires verifie
     daemon.kill();
     await waitForChild(daemon);
   }
-}, 30_000);
+}, DAEMON_ADDRESS_MS + 30_000);
 
+// Plain: 366 / 365 / 349 ms on Windows, 351 ms on WSL2; spawns processes.
 test("the executable returns a typed refusal when the detached daemon is unavailable", async () => {
   const workRoot = freshWorkRoot("executable-control");
   const script = join(workRoot, "run.js");
@@ -80,8 +92,9 @@ test("the executable returns a typed refusal when the detached daemon is unavail
   expect(code).toBe(1);
   expect(output).toBe("");
   expect(error).toContain("error: daemon-unavailable:");
-});
+}, BUDGET_30_S);
 
+// Plain: 7029 / 7380 / 6946 ms on Windows, 8197 ms on WSL2; spawns processes, dials a socket.
 test("the executable and installed MCP process create and control held runs on the same daemon", async () => {
   const workRoot = freshWorkRoot("installed");
   const options = { cwd: workRoot, env: { ...process.env, AFW_WORK_ROOT: workRoot } };
@@ -167,8 +180,9 @@ test("the executable and installed MCP process create and control held runs on t
     daemon.kill();
     await waitForChild(daemon);
   }
-}, 60_000);
+}, BUDGET_90_S);
 
+// Plain: 271 / 275 / 294 ms on Windows, 314 ms on WSL2; spawns processes.
 test("the installed MCP process lists the workflows and the distinct child-creation route", async () => {
   const workRoot = freshWorkRoot("installed-workflow");
   const child = Bun.spawn([process.execPath, "--no-env-file", BUNDLED_MCP], {
@@ -207,4 +221,4 @@ test("the installed MCP process lists the workflows and the distinct child-creat
     reader.releaseLock();
     await child.exited;
   }
-});
+}, BUDGET_30_S);

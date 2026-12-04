@@ -14,6 +14,12 @@ import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { Journal } from "../src/journal/journal.ts";
 import { tryAcquireRunLock } from "../src/supervisor/run-lock.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+const BUDGET_90_S = 90_000;
+
 const format = "afw-journal/phase-1" as const;
 const runId = "run-incremental";
 type Dispatch = Extract<JournalRecord, { kind: "dispatch"; format: string }>;
@@ -80,6 +86,7 @@ function owned(label: string) {
 }
 
 describe("an append over a verified prefix keeps the complete-check guarantee", () => {
+  // Plain: 718 / 732 / 694 ms on Windows, 417 ms on WSL2.
   test("a same-length rewrite of an early line fails the next append exactly as a fresh open does", () => {
     const { file, owner, open } = owned("rewrite");
     try {
@@ -107,7 +114,7 @@ describe("an append over a verified prefix keeps the complete-check guarantee", 
     } finally {
       owner();
     }
-  });
+  }, BUDGET_30_S);
 
   test("a same-length rewrite that stays valid replaces the remembered state instead of being trusted", () => {
     const { file, owner, open } = owned("valid-rewrite");
@@ -220,9 +227,13 @@ describe("an append costs the same however long the journal is", () => {
   const window = 100;
   // Each append still pays its fsync and one read of the file it checks. On a host that
   // scans a file when it is reopened after a write, that floor is a few milliseconds.
-  const budgetMs = 15000;
+  // The loop's own bound and the total the test asserts: a coarse guard against a gross regression, not a performance
+  // claim (the test took 7.1 to 8.1 s plain on Windows and 2.8 s on WSL2). That an append's cost does not grow with the
+  // journal is the median comparison below, which is evaluated first, over the appends that completed.
+  const budgetMs = 90_000;
   const median = (values: readonly number[]) => [...values].sort((x, y) => x - y)[values.length >> 1]!;
 
+  // Plain: 7756 / 8074 / 7109 ms on Windows, 2826 ms on WSL2.
   test("a thousand appends stay inside the bound and the last hundred cost no more than twice the first hundred", () => {
     const { file, owner, open } = owned("throughput");
     try {
@@ -247,13 +258,17 @@ describe("an append costs the same however long the journal is", () => {
         `median first ${median(first).toFixed(3)} ms, last ${median(last).toFixed(3)} ms; ` +
         `sum first ${sum(first)} ms, last ${sum(last)} ms`;
       console.log("journal throughput: " + summary);
+      // First, the property: the last hundred completed appends cost no more than twice the first hundred, so a cost
+      // that grows with the journal fails here even when the loop stopped early at its bound. With fewer than two
+      // hundred completed there is nothing to compare, and the count below fails with the summary instead.
+      if (costs.length >= 2 * window) expect(median(last), summary).toBeLessThanOrEqual(2 * median(first));
+      // Then every append completed, then the coarse guard on the total.
       expect(costs.length, summary).toBe(appends);
       expect(total, summary).toBeLessThan(budgetMs);
-      expect(median(last), summary).toBeLessThanOrEqual(2 * median(first));
       expect(open().readAll()).toHaveLength(appends);
       expect(readFileSync(file, "utf8").split("\n")).toHaveLength(appends + 1);
     } finally {
       owner();
     }
-  }, 60_000);
+  }, budgetMs + 30_000);
 });

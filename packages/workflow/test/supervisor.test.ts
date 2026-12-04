@@ -32,6 +32,11 @@ import { Scheduler } from "../src/supervisor/scheduler.ts";
 import type { IpcRequest, RunHandoff } from "../src/contracts/ipc.ts";
 import type { IpcDecision, ProgressCard } from "@afw/schemas";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_60_S = 60_000;
+
 const WRITE: Grant = workspaceWriteGrant();
 
 function makeSupervisor(label: string, drivers: Record<string, AgentDriver>, overrides: Record<string, unknown> = {}): Supervisor {
@@ -154,6 +159,7 @@ test("the daemon binds independent human evidence and admits projected answers b
   }
 }, 30_000);
 
+// Plain: 976 / 969 / 969 ms on Windows, 931 ms on WSL2; waits on a timer.
 test("an OS waiter whose verified reader grant expires during dispatch cannot receive the terminal value", async () => {
   const driver = new GatedDriver();
   const workRoot = freshWorkRoot("os-reader");
@@ -197,6 +203,7 @@ test("an OS waiter whose verified reader grant expires during dispatch cannot re
   }
 }, 30_000);
 
+// Plain: 653 / 647 / 620 ms on Windows, 541 ms on WSL2; waits on a timer.
 test("the OS receiver refuses creation before dispatch without a verified capability receipt", async () => {
   const workRoot = freshWorkRoot("os-receipt");
   const hostProof = randomBytes(32).toString("hex");
@@ -899,6 +906,7 @@ describe("step/child grant narrowing + per-attempt credentials + result-read pro
     expect(capD.calls.length).toBe(0); // ZERO dispatch after denial
   }, 10_000);
 
+  // Plain: 3242 / 3185 / 3152 ms on Windows, 2277 ms on WSL2.
   test("#3: a sibling is refused against an EXHAUSTED shared-turn budget even with a FREE concurrency slot", async () => {
     const gated = new GatedDriver("hold");
     const cap = new CapturingDriver("cap");
@@ -922,7 +930,7 @@ describe("step/child grant narrowing + per-attempt credentials + result-read pro
 
     gated.releaseWith("done");
     await runA.completion;
-  }, 30_000);
+  }, BUDGET_60_S);
 
   test("stop settles a SUSPENDED wait across the tree so the run unblocks (fan-out, spec 6.6)", async () => {
     const fake = new FakeDriver({ responses: { q: { kind: "failure" as const, failure: { code: "needs-input", message: "which?", remediation: "x", retriable: true } } } });

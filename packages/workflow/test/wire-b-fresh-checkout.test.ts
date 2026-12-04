@@ -75,6 +75,7 @@ function revokedWriterInRunCheckout(workRoot: string, repo: string, runId: strin
 const READERS = "async function run(){ const a = await agent('r0', { driver: 'reader' }); const b = await agent('r1', { driver: 'reader' }); return [a, b]; }";
 
 describe("item 2: a fresh checkout cut after a taint is recorded in the dispatch record", () => {
+  // Plain: 1717 / 1632 / 1686 ms on Windows, 171 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("a resume after the taint binds the op to the recorded fresh checkout and later work continues there", async () => {
     const reader = new CheckoutReader();
     const run = makeWriterRun("wb-fresh", { writers: {}, extraDrivers: { reader }, maxConcurrency: 2 });

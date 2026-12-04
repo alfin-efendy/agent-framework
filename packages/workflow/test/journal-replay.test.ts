@@ -266,6 +266,7 @@ describe("journal and strict-prefix replay", () => {
     expect(harness.driver.dispatchCount()).toBe(4);
   });
 
+  // Above the race hold's own 10 s limit (RACE_HOLD_LIMIT_MS), and at least ten times every plain duration measured.
   test("a parallel race replays in recorded settlement order (not call order)", async () => {
     const RACE = `
       async function run(){
@@ -276,10 +277,27 @@ describe("journal and strict-prefix replay", () => {
       }`;
     const harness = makeHarness("replay-race", {
       responses: {
-        a: { kind: "value", value: "A", delayMs: 30 },
-        b: { kind: "value", value: "B", delayMs: 2 },
+        a: { kind: "value", value: "A" },
+        b: { kind: "value", value: "B" },
       },
     });
+    // a is held at the driver until the journal has recorded b's settlement, so b settles first
+    // by construction rather than by a 2 ms delay beating a 30 ms one across the journal writes
+    // between the two dispatches. The hold is released at its own limit if b never settles.
+    const RACE_HOLD_LIMIT_MS = 10_000;
+    let bOp: string | undefined;
+    const dispatch = harness.driver.dispatch.bind(harness.driver);
+    harness.driver.dispatch = async (req, ...rest) => {
+      if (req.prompt === "b") bOp = req.opId;
+      if (req.prompt === "a") {
+        const until = Date.now() + RACE_HOLD_LIMIT_MS;
+        const bSettled = () => {
+          try { return journalOf(harness.workRoot, req.runId).some((row) => row.kind === "settle" && row.opId === bOp); } catch { return false; }
+        };
+        while (!bSettled() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      return dispatch(req, ...rest);
+    };
     const first = await harness.supervisor.run(
       { script: RACE, scriptId: "race", args: null, driverId: "fake", callerGrant: workspaceWriteGrant() },
       workspaceWriteGrant(),
@@ -298,7 +316,7 @@ describe("journal and strict-prefix replay", () => {
     expect(recordsOfKind(journalOf(harness.workRoot, replay.runId), "dispatch").length).toBe(0);
     expect((replay.value as { firstSettled: string }).firstSettled).toBe("b");
     expect(replay.value).toEqual(first.value);
-  });
+  }, 30_000);
 
   test("crash-after-effect, AFTER receipt persistence: reconcile-as-done from DISK, no re-dispatch", async () => {
     const harness = effectHarness("replay-done");

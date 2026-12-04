@@ -206,6 +206,7 @@ describe("tagged durability contracts", () => {
   // former 30 s budget) and 0.4 to 0.9, 0.4 to 1.7 and 1.1 to 3.7 s on WSL2. The budget is
   // more than three times the slowest.
   const GRANT_BEARING_REOPEN_TEST_MS = 150_000;
+  // Plain (slowest of 2 cases: "one grant-bearing run reopens text success, tool failure,..."): 6834 / 6189 / 5933 ms on Windows, 483 ms on WSL2; spawns processes.
   test.each(["base", "already promoted"])("one grant-bearing run reopens text success, tool failure, publication and reconcile with the ref %s", async (cut) => {
     const dir = directory();
     const file = join(dir, "journal.jsonl");

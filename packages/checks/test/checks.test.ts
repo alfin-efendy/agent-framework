@@ -27,6 +27,16 @@ import {
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import type { Check, ScanContext } from "../src/types.ts";
 
+// The default-budget sweep: a test or hook whose slowest plain duration (three runs on Windows, one on WSL2)
+// was 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit
+// budget of at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_240_S = 240_000;
+
 const FIXTURES = resolve(import.meta.dir, "..", "test-fixtures");
 const REPO_ROOT = repoRoot();
 
@@ -411,6 +421,7 @@ describe("build-drift", () => {
     build({ sourceDir: pluginDir, outDir: join(root, "targets") });
   }
 
+  // Hook budget: it lays out a clean and a drifted copy of the generated targets; the file's setup and hooks together took at most 416 ms plain on Windows and 247 ms on WSL2.
   beforeAll(() => {
     base = mkdtempSync(join(workRootTmp(), "afw-build-drift-"));
     // CLEAN: freshly generated targets, so a fresh `afw build` reproduces them.
@@ -422,11 +433,12 @@ describe("build-drift", () => {
     layout(failingRoot);
     const drifted = join(failingRoot, DRIFTED_REL);
     writeFileSync(drifted, readFileSync(drifted, "utf8") + "\n", "utf8");
-  });
+  }, BUDGET_30_S);
 
+  // Hook budget: it removes those copies; the file's setup and hooks together took at most 416 ms plain on Windows and 247 ms on WSL2.
   afterAll(() => {
     if (base) rmSync(base, { recursive: true, force: true });
-  });
+  }, BUDGET_30_S);
 
   it("clean fixture passes: freshly built targets/ match `afw build --check`", () => {
     const result = runCheck("build-drift", ctxFor(cleanRoot));
@@ -445,6 +457,7 @@ describe("build-drift", () => {
     expect(result.findings[0]!.file).toBe("targets/portable/afw/catalog.json");
   });
 
+  // Plain: 559 / 605 / 622 ms on Windows, 219 ms on WSL2; spawns processes.
   it("verifies the committed targets/ against a fresh `afw build` (repository mode)", () => {
     // The real repository ships committed target roots, so the lane is active over
     // the real tree and decides drift exactly as `afw build --check` does: green =
@@ -559,6 +572,7 @@ describe("committed forbidden-names fingerprints", () => {
 });
 
 describe("repository-wide aggregate", () => {
+  // Plain: 13469 / 13936 / 14072 ms on Windows, 19334 ms on WSL2; spawns processes.
   it("afw-checks all is green over the repository root", () => {
     const results = runChecks(REPO_ROOT, { isRepoRoot: true });
     const failures = results.filter((r) => !r.ok);
@@ -573,9 +587,10 @@ describe("repository-wide aggregate", () => {
     // `afw build --check` over the committed targets/, so green here includes a
     // verified no-drift result for the committed roots.
     expect(results.map((r) => r.id)).toEqual(aggregateCheckIds());
-  }, REPOSITORY_AGGREGATE_TIMEOUT_MS);
+  }, BUDGET_240_S);
 });
 
+// Hook budget: it sweeps the work root's scratch directories; the file's setup and hooks together took at most 416 ms plain on Windows and 247 ms on WSL2.
 afterAll(() => {
   // Best-effort sweep in case a test was interrupted before its finally ran.
   try {
@@ -589,4 +604,4 @@ afterAll(() => {
   } catch {
     // ignore
   }
-});
+}, BUDGET_30_S);

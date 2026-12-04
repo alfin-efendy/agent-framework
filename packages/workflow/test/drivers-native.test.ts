@@ -42,6 +42,11 @@ import {
 
 
 import { RecordingClaudeTransport, RecordingCodexTransport, RecordingAgyTransport } from "./support/native.ts";
+
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
 const INT_SCHEMA = {
   type: "object",
   properties: { lines: { type: "number" } },
@@ -249,6 +254,7 @@ const cases = [
 for (const { driver, mode, make } of cases) {
   describe(driver + " " + mode + " native wire", () => {
     for (const schema of [undefined, true, false, INT_SCHEMA]) {
+      // Plain (slowest of 16 cases: "settles the terminal result for schema [object Object]"): 56 / 88 / 63 ms on Windows, 45 ms on WSL2; spawns processes.
       test("settles the terminal result for schema " + String(schema), async () => {
         const peer = new NativePeerLauncher();
         try {
@@ -278,21 +284,23 @@ for (const { driver, mode, make } of cases) {
             expect(peer.schemaFiles.length).toBe(mode === "exec" && schema !== undefined ? 1 : 0);
           }
         } finally { await peer.close(); }
-      });
+      }, BUDGET_30_S);
     }
 
     for (const scenario of ["failed", ...(mode === "app-server" ? [] : ["invalid-utf8","truncated","null"]), ...(mode === "stream-json" ? ["absent"] : [])]) {
+      // Plain (slowest of 15 cases: "rejects the selected terminal on truncated"): 45 / 40 / 57 ms on Windows, 23 ms on WSL2; spawns processes.
       test("rejects the selected terminal on " + scenario, async () => {
         const peer = new NativePeerLauncher(scenario);
         try {
           const result = await make(peer).dispatch(dispatchRequest({schema:true}),routeContext(driver,mode,"native","m"));
           expect(result).toMatchObject({outcome:"failure",outputSource:"native",failure:{code:"native-decode-failed"}});
         } finally { await peer.close(); }
-      });
+      }, BUDGET_30_S);
     }
   });
 }
 
+// Plain: 45 / 38 / 42 ms on Windows, 21 ms on WSL2; spawns processes.
 test("a resumed Codex thread must confirm effort before the peer receives turn/start",async () => {
   const peer = new NativePeerLauncher("no-effort");
   try {
@@ -301,8 +309,9 @@ test("a resumed Codex thread must confirm effort before the peer receives turn/s
     expect(result.failure?.code).toBe("setting-unsupported");
     expect(peer.requests().map(row=>row.method).filter(Boolean)).toEqual(["initialize","initialized","thread/resume"]);
   } finally { await peer.close(); }
-});
+}, BUDGET_30_S);
 
+// Plain: 41 / 40 / 40 ms on Windows, 23 ms on WSL2; spawns processes.
 test("an app-server disconnect before the thread reply retains the already-observed thread locator", async () => {
   const peer = new NativePeerLauncher("disconnect-thread");
   const handles: BackendHandle[] = [];
@@ -312,7 +321,7 @@ test("an app-server disconnect before the thread reply retains the already-obser
     expect(handles.map(h=>h.value)).toEqual(["thread-23"]);
     expect(peer.requests().filter(r=>r.method === "turn/start")).toEqual([]);
   } finally { await peer.close(); }
-});
+}, BUDGET_30_S);
 
 test("an app-server transport lacking thread negotiation cannot receive a prompt", async () => {
   const transport = new RecordingCodexTransport({mode:"app-server",reply:()=>({code:0,stdout:""})});
@@ -321,6 +330,7 @@ test("an app-server transport lacking thread negotiation cannot receive a prompt
   expect([transport.calls.length,result.failure?.code]).toEqual([0,"setting-unsupported"]);
 });
 
+// Plain: 66 / 37 / 36 ms on Windows, 22 ms on WSL2; spawns processes.
 test("the literal resumed-thread request is inspected before delivery", async () => {
   const peer = new NativePeerLauncher();
   const seed = "private-" + "resume-locator";
@@ -331,8 +341,9 @@ test("the literal resumed-thread request is inspected before delivery", async ()
     expect(result.failure?.code).toBe("credential-bearing-input");
     expect(JSON.stringify(peer.requests())).not.toContain(seed);
   } finally { await peer.close(); }
-});
+}, BUDGET_30_S);
 
+// Plain: 106 / 129 / 100 ms on Windows, 55 ms on WSL2; spawns processes.
 test("accepted turn survives interruption and reconnects without submitting work", async () => {
   const peer = new NativePeerLauncher("hold");
   const req = dispatchRequest({timeoutMs:4000});
@@ -380,8 +391,9 @@ test("accepted turn survives interruption and reconnects without submitting work
     expect(peer.requests().filter(r=>r.method === "turn/start")).toHaveLength(1);
     expect(peer.requests().filter(r=>r.method === "thread/read")).toHaveLength(1);
   } finally { await peer.close(); }
-});
+}, BUDGET_30_S);
 
+// Plain: 42 / 42 / 41 ms on Windows, 23 ms on WSL2; spawns processes.
 test("Codex reports completed file-change paths while a writer awaits fenced capture",async () => {
   const peer = new NativePeerLauncher("write");
   try {
@@ -390,17 +402,19 @@ test("Codex reports completed file-change paths while a writer awaits fenced cap
     expect(result).toMatchObject({sideEffect:"pending",reportedChanges:["notes.md"]});
     expect(readFileSync(join(peer.dir,"notes.md"),"utf8")).toBe("worker change\n");
   } finally { await peer.close(); }
-});
+}, BUDGET_30_S);
 
 for (const entry of cases.slice(0,2)) {
+  // Plain (slowest of 2 cases: "agy-cli compares the model in the native runtime message"): 43 / 41 / 39 ms on Windows, 21 ms on WSL2; spawns processes.
   test(entry.driver + " compares the model in the native runtime message", async () => {
     const peer = new NativePeerLauncher("model-conflict");
     try {
       const result = await entry.make(peer).dispatch(dispatchRequest(),routeContext(entry.driver,entry.mode,"native","m"));
       expect(result.failure?.code).toBe("setting-receipt-conflict");
     } finally { await peer.close(); }
-  });
+  }, BUDGET_30_S);
   for (const scenario of ["write","denied-write"]) {
+    // Plain (slowest of 4 cases: "agy-cli reports paths from completed tool calls for write"): 43 / 177 / 42 ms on Windows, 21 ms on WSL2; spawns processes.
     test(entry.driver + " reports paths from completed tool calls for " + scenario, async () => {
       const peer = new NativePeerLauncher(scenario);
       try {
@@ -411,17 +425,18 @@ for (const entry of cases.slice(0,2)) {
         expect(result.reportedChanges ?? []).toEqual(scenario === "write" ? ["notes.md"] : []);
         if (scenario === "write") expect(readFileSync(join(peer.dir,"notes.md"),"utf8")).toBe("worker change\n");
       } finally { await peer.close(); }
-    });
+    }, BUDGET_30_S);
   }
 }
 
+// Plain: 39 / 40 / 39 ms on Windows, 22 ms on WSL2; spawns processes.
 test("a model reroute on the accepted app-server turn conflicts with the requested setting", async () => {
   const peer = new NativePeerLauncher("rerouted");
   try {
     const result = await cases[3]!.make(peer).dispatch(dispatchRequest(), routeContext("codex-exec","app-server","native","m"));
     expect(result.failure?.code).toBe("setting-receipt-conflict");
   } finally { await peer.close(); }
-});
+}, BUDGET_30_S);
 
 test("admission exposes the named concrete fallback owner and binds its actual payload", async () => {
   const identity = {peer:"claude-agent-acp",credentialSource:"isolated profile",billingPrincipal:"worker login"};
@@ -460,6 +475,7 @@ test("an eligible primary credential cannot authorize a consumer Antigravity fal
   expect([result.failure?.code, transport.prompts]).toEqual(["auth-required",0]);
 });
 
+// Plain: 45 / 41 / 42 ms on Windows, 15 ms on WSL2; spawns processes.
 test("the conformance Claude peer reads the actual prompt through stdin", async () => {
   const peer = new NativePeerLauncher();
   try {
@@ -469,7 +485,7 @@ test("the conformance Claude peer reads the actual prompt through stdin", async 
     expect(result.value).toBe("fake-claude:" + req.prompt);
     expect(scripted.calls[0]?.args).not.toContain(req.prompt);
   } finally { await peer.close(); }
-});
+}, BUDGET_30_S);
 
 test("a credential in a returned locator cannot enter durable checkpoints", async () => {
   const secret = "scoped-" + "private-marker";
@@ -482,6 +498,7 @@ test("a credential in a returned locator cannot enter durable checkpoints", asyn
   expect(JSON.stringify(result)).not.toContain(secret);
 });
 
+// Plain: 37 / 36 / 37 ms on Windows, 20 ms on WSL2; spawns processes.
 test("a failed durable checkpoint cancels the live peer before its prompt", async () => {
   const peer = new NativePeerLauncher();
   try {
@@ -494,7 +511,7 @@ test("a failed durable checkpoint cancels the live peer before its prompt", asyn
     expect(peer.requests().filter(r=>r.method === "turn/start")).toHaveLength(0);
     expect(peer.cancelCalls).toBe(1);
   } finally { await peer.close(); }
-});
+}, BUDGET_30_S);
 
 test("native capability templates leave all dimensions untested", async () => {
   for (const template of [agyCliTemplate,claudeCliTemplate,codexExecTemplate]) {

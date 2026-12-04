@@ -18,13 +18,20 @@ import {
 } from "../src/index.ts";
 import { FIXTURE_PLUGIN_DIR, makeTempDir } from "./helpers.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const temp = makeTempDir("parity-");
-afterAll(() => temp.dispose());
+// Hook budget: it removes the file's scratch tree; the file's setup and hooks together took at most 78 ms plain on Windows and 291 ms on WSL2.
+afterAll(() => temp.dispose(), BUDGET_30_S);
 
 describe("catalog resolution is byte-identical across resolution paths", () => {
   const result = generate({ sourceDir: FIXTURE_PLUGIN_DIR, outDir: temp.dir });
 
   for (const target of result.targets) {
+    // Plain (slowest of 6 cases: "codex: runtime path, bundled script and direct read agree..."): 54 / 56 / 61 ms on Windows, 35 ms on WSL2; spawns processes.
     test(`${target.id}: runtime path, bundled script and direct read agree byte for byte`, () => {
       const catalogPath = join(target.root, "catalog.json");
 
@@ -42,6 +49,6 @@ describe("catalog resolution is byte-identical across resolution paths", () => {
 
       // And the resolved object round-trips to the build catalog.
       expect(resolveCatalog(target.root)).toEqual(result.catalog);
-    });
+    }, BUDGET_30_S);
   }
 });

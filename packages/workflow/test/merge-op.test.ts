@@ -16,6 +16,11 @@ import {
   HAVE_GIT, SpawnGitRunner, makeWriterRun, revList, show, digest, WRITER_GRANT, type WriterRun,
 } from "../../../tests/fixtures/git-double/writer-run.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_90_S = 90_000;
+
 const write = (prompt: string, file: string) =>
   `await agent(${JSON.stringify(prompt)}, ${JSON.stringify({ write: { permitted: [{ path: file, kinds: ["add"] }],
     checker: { id: "check-answer", revision: 1, digest: digest("checker") } } })})`;
@@ -67,6 +72,7 @@ const refTip = (run: WriterRun, ref: string) => {
 };
 
 describe("the supervisor merge accepts exactly the verified ids", () => {
+  // Plain: 7532 / 6797 / 6998 ms on Windows, 501 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("two verified commits of one run merge into the destination: introduced commits and the full tree are exactly theirs", async () => {
     const s = await twoWriterScene("merge-exact");
     const merged = await s.run.supervisor.merge(s.runId, s.token,
@@ -82,6 +88,7 @@ describe("the supervisor merge accepts exactly the verified ids", () => {
     expect(show(s.run.repo, "integration:b.txt")).toBe("B");
   }, 90_000);
 
+  // Plain: 7865 / 7462 / 7635 ms on Windows, 573 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("an unverified id, an extra ancestor and a different base are each refused merge-unverified; the destination never moves", async () => {
     const s = await twoWriterScene("merge-unverified");
     const rogue = rogueCommit(s.run, s.run.base, "rogue.txt");
@@ -93,8 +100,9 @@ describe("the supervisor merge accepts exactly the verified ids", () => {
     }
     expect(await attempt([s.a, s.b], rogue)).toMatchObject({ merged: false, code: "merge-unverified" });
     expect(refTip(s.run, "refs/heads/integration")).toBe("");
-  }, 60_000);
+  }, BUDGET_90_S);
 
+  // Plain: 7437 / 7086 / 7445 ms on Windows, 548 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("eligibility comes from the run's verified merge set: a published commit whose assigned ref moved is refused", async () => {
     const s = await twoWriterScene("merge-ref-moved");
     // Move writer b's ASSIGNED ref away from its receipted commit. Its receipt and
@@ -109,8 +117,9 @@ describe("the supervisor merge accepts exactly the verified ids", () => {
     // The still-verified commit alone merges.
     expect(await s.run.supervisor.merge(s.runId, s.token, { commitIds: [s.a], destination: "integration",
       expectedIntegrationBase: s.run.base }, { writerGrant: WRITER_GRANT })).toMatchObject({ merged: true });
-  }, 60_000);
+  }, BUDGET_90_S);
 
+  // Plain: 6872 / 7109 / 6925 ms on Windows, 517 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("a moved destination is refused merge-destination-moved by the conditional update", async () => {
     const s = await twoWriterScene("merge-moved");
     const elsewhere = rogueCommit(s.run, s.run.base, "moved.txt");
@@ -119,8 +128,9 @@ describe("the supervisor merge accepts exactly the verified ids", () => {
       { commitIds: [s.a, s.b], destination: "integration", expectedIntegrationBase: s.run.base }, { writerGrant: WRITER_GRANT });
     expect(reply).toMatchObject({ merged: false, code: "merge-destination-moved" });
     expect(refTip(s.run, "refs/heads/integration")).toBe(elsewhere);
-  }, 60_000);
+  }, BUDGET_90_S);
 
+  // Plain: 4972 / 5031 / 5131 ms on Windows, 393 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("a caller without receiver-derived write authority is refused grant-denied; a wrong capability is unauthorized", async () => {
     const s = await twoWriterScene("merge-grant");
     const request = { commitIds: [s.a, s.b], destination: "integration", expectedIntegrationBase: s.run.base };
@@ -142,6 +152,7 @@ describe("the IPC merge operation and the CLI afw merge", () => {
     return { ipc, session };
   }
 
+  // Plain: 7002 / 6844 / 6863 ms on Windows, 508 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("IPC merge: a sessionless connection is grant-denied; the host session merges exactly the two ids", async () => {
     const s = await twoWriterScene("merge-ipc");
     const { ipc, session } = await served(s);
@@ -163,8 +174,9 @@ describe("the IPC merge operation and the CLI afw merge", () => {
     expect(noCap.ok).toBe(false);
     await host.close();
     await ipc.close();
-  }, 60_000);
+  }, BUDGET_90_S);
 
+  // Plain: 7873 / 7504 / 7645 ms on Windows, 561 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("afw merge <run> --commit <id> --commit <id> --into <ref> merges exactly the named ids", async () => {
     const s = await twoWriterScene("merge-cli");
     const { ipc, session } = await served(s);
@@ -191,5 +203,5 @@ describe("the IPC merge operation and the CLI afw merge", () => {
     const tip = refTip(s.run, "refs/heads/integration");
     expect(revList(s.run.repo, `${s.run.base}..${tip}`).filter((c) => c !== tip).sort()).toEqual([s.a, s.b].sort());
     await ipc.close();
-  }, 60_000);
+  }, BUDGET_90_S);
 });

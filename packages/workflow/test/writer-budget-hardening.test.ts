@@ -66,6 +66,7 @@ class CappedWriter implements AgentDriver {
 }
 
 for (const outcome of ["failed", "scope-denied", "checker-denied"] as const) {
+  // Plain (slowest of 3 cases: "a settled capped writer that is scope-denied returns its ..."): 2723 / 1992 / 1948 ms on Windows, 189 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)(`a settled capped writer that is ${outcome} returns its unused reservation to the shared turn`, async () => {
     const writers = { "writer-cap": { files: outcome === "scope-denied" ? { "other.txt": "x\n" } : { "answer.txt": "v\n" },
       value: "v", sideEffect: "written" as const } };
@@ -92,6 +93,7 @@ for (const outcome of ["failed", "scope-denied", "checker-denied"] as const) {
   }, 30_000);
 }
 
+// Plain: 1220 / 1156 / 1116 ms on Windows, 248 ms on WSL2; spawns processes, waits on a timer.
 test.if(HAVE_GIT)("a failed deadline reconciliation is recorded durably and the writer stays pending", async () => {
   const run = makeDeadlineRun("integrity-fault", { writers: { slow: { mode: "witnessed-exit", early: { "partial.txt": "p\n" } } } });
   const append = Journal.prototype.append;
@@ -122,6 +124,7 @@ test.if(HAVE_GIT)("a failed deadline reconciliation is recorded durably and the 
   }
 }, 30_000);
 
+// Plain: 2117 / 2058 / 2049 ms on Windows, 1325 ms on WSL2; spawns processes, waits on a timer.
 test.if(HAVE_GIT)("a stop-revoked writer whose refusal is still running when its deadline fires settles exactly once", async () => {
   const run = makeDeadlineRun("stop-deadline", { writers: { slow: { mode: "best-effort", early: { "partial.txt": "p\n" } } } });
   const refuseLate = WriterDeadlines.prototype.refuseLate;
@@ -152,6 +155,7 @@ test.if(HAVE_GIT)("a stop-revoked writer whose refusal is still running when its
   }
 }, 30_000);
 
+// Plain: 1581 / 1641 / 1570 ms on Windows, 315 ms on WSL2; spawns processes, waits on a timer.
 test.if(HAVE_GIT)("a restored revoked writer's late inspection admits against the live writer secret set", async () => {
   const run = makeDeadlineRun("restored-admission", { writers: { slow: { mode: "best-effort" } } });
   const first = await run.supervisor.run({
@@ -196,6 +200,7 @@ class UndeclaredRungWriter implements AgentDriver {
   }
 }
 
+// Plain: 588 / 583 / 558 ms on Windows, 78 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("a structured writer on a route without a declared rung capability is refused before dispatch", async () => {
   const writers = { "writer-s": { files: { "answer.txt": "v\n" }, value: { ok: true }, sideEffect: "written" as const } };
   const inner = new RecordingWriterDriver(writers);
@@ -258,6 +263,7 @@ test("a fresh supervisor re-checks the route's metered declaration instead of tr
   expect(driver.dispatchCount()).toBe(1);
 });
 
+// Plain: 4862 / 5616 / 5055 ms on Windows, 424 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("a settled writer's checkout is removed only when clean; a dirtied one is retained and recorded", async () => {
   for (const dirty of [false, true]) {
     const reader = new FakeDriver({ defaultResponse: (req) => ({ kind: "value", value: "read-of-" + req.prompt }) });

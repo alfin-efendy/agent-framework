@@ -15,6 +15,11 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { COMMITTED_TARGETS, childEnv, childStopped, suiteDir } from "./helpers.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 /** The own timeout of one committed checker run. */
 const CHECKER_CHILD_MS = 10_000;
 // The budget of each test: at least three times the slowest duration measured (three runs
@@ -61,6 +66,7 @@ for (const target of COMMITTED_TARGETS) {
     const checker = join(target.root, "packs", "proof", "line-count", "check.mjs");
     const artifact = join(target.root, "packs", "proof", "line-count", "PLAYBOOK.md");
 
+    // Plain (slowest of 2 cases: "verifies a reference artifact with the correct recorded c..."): 59 / 72 / 64 ms on Windows, 40 ms on WSL2; spawns processes.
     test("verifies a reference artifact with the correct recorded count (pass)", () => {
       const lines = countLines(readFileSync(artifact, "utf8"));
       const inputPath = join(suiteDir("checker"), "result.json");
@@ -75,8 +81,9 @@ for (const target of COMMITTED_TARGETS) {
       // The receipt digest is bound to the reference artifact itself: an
       // independent hash of PLAYBOOK.md must equal it (a constant digest fails).
       expect(receipt.digest).toBe(referenceDigest(artifact));
-    }, CHECKER_TEST_MS);
+    }, BUDGET_30_S);
 
+    // Plain (slowest of 2 cases: "rejects a wrong recorded count: the recomputed count is t..."): 60 / 55 / 61 ms on Windows, 38 ms on WSL2; spawns processes.
     test("rejects a wrong recorded count: the recomputed count is the only evidence (fail)", () => {
       const lines = countLines(readFileSync(artifact, "utf8"));
       const inputPath = join(suiteDir("checker-bad"), "result.json");
@@ -91,12 +98,13 @@ for (const target of COMMITTED_TARGETS) {
       // Even on a FAILED receipt the digest stays bound to the real artifact bytes,
       // so a wrong recorded count cannot smuggle in a different (constant) digest.
       expect(receipt.digest).toBe(referenceDigest(artifact));
-    }, CHECKER_TEST_MS);
+    }, BUDGET_30_S);
 
+    // Plain (slowest of 2 cases: "the committed checker's own self-test passes (known-good ..."): 72 / 76 / 63 ms on Windows, 30 ms on WSL2; spawns processes.
     test("the committed checker's own self-test passes (known-good and known-bad)", () => {
       const { code, stdout } = runChecker(checker, ["--self-test"]);
       expect(code).toBe(0);
       expect(JSON.parse(stdout.trim()).ok).toBe(true);
-    }, CHECKER_TEST_MS);
+    }, BUDGET_30_S);
   });
 }

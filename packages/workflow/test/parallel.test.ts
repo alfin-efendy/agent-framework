@@ -14,6 +14,10 @@ interface Response {
   readonly value?: unknown;
   readonly fail?: boolean;
   readonly delayMs?: number;
+  /** An explicit latch: the call settles only once this promise has resolved. */
+  readonly holdUntil?: Promise<unknown>;
+  /** Called as the call settles, right after its place in the settle order is recorded. */
+  readonly onSettled?: () => void;
 }
 
 function makeHost(responses: Record<string, Response> = {}, admitCap?: number) {
@@ -27,7 +31,9 @@ function makeHost(responses: Record<string, Response> = {}, admitCap?: number) {
       dispatched.push(call);
       const r = responses[call.prompt];
       if (r?.delayMs) await new Promise<void>((resolve) => setTimeout(resolve, r.delayMs));
+      if (r?.holdUntil) await r.holdUntil;
       settleOrder.push(call.prompt);
+      r?.onSettled?.();
       if (r?.fail) return { ok: false };
       return { ok: true, value: r && "value" in r ? r.value : `v:${call.prompt}` };
     },
@@ -41,22 +47,41 @@ function makeHost(responses: Record<string, Response> = {}, admitCap?: number) {
   return { host, dispatched, settleOrder };
 }
 
+// F5's middle member b is held by an explicit latch that only the settlement of both a and
+// c opens, so b settles last by construction rather than by a 40 ms delay racing two 3 ms
+// ones. The latch opens at its own limit if a or c never settles; the test then still
+// reports through its assertions.
+const F5_HOLD_LIMIT_MS = 10_000;
+// Above the latch's limit, so a stalled sibling is reported by the assertions, not by the budget.
+const F5_TEST_MS = F5_HOLD_LIMIT_MS + 20_000;
+
 describe("parallel: input order and the never-rejecting barrier (F5, F15, F36)", () => {
   test("F5: slots fill in input order even when the middle member settles slowest", async () => {
+    const aSettled = Promise.withResolvers<void>();
+    const cSettled = Promise.withResolvers<void>();
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    const opened = Promise.race([
+      Promise.all([aSettled.promise, cSettled.promise]),
+      new Promise<void>((resolve) => { limit = setTimeout(resolve, F5_HOLD_LIMIT_MS); }),
+    ]);
     const { host, settleOrder } = makeHost({
-      a: { value: "A", delayMs: 3 },
-      b: { value: "B", delayMs: 40 },
-      c: { value: "C", delayMs: 3 },
+      a: { value: "A", delayMs: 3, onSettled: aSettled.resolve },
+      b: { value: "B", holdUntil: opened }, // held until a and c have both settled
+      c: { value: "C", delayMs: 3, onSettled: cSettled.resolve },
     });
-    const r = await runSandbox(
-      "async function run(){ return await parallel([()=>agent('a'),()=>agent('b'),()=>agent('c')]); }",
-      null,
-      host,
-    );
-    expect(r.failed).toBe(false);
-    expect(r.value).toEqual(["A", "B", "C"]); // input order
-    expect(settleOrder[settleOrder.length - 1]).toBe("b"); // slowest settled last
-  });
+    try {
+      const r = await runSandbox(
+        "async function run(){ return await parallel([()=>agent('a'),()=>agent('b'),()=>agent('c')]); }",
+        null,
+        host,
+      );
+      expect(r.failed).toBe(false);
+      expect(r.value).toEqual(["A", "B", "C"]); // input order
+      expect(settleOrder[settleOrder.length - 1]).toBe("b"); // slowest settled last
+    } finally {
+      clearTimeout(limit);
+    }
+  }, F5_TEST_MS);
 
   test("F15: a thunk that throws synchronously resolves its slot to null; the barrier does not reject", async () => {
     const { host } = makeHost({ a: { value: "A" } });

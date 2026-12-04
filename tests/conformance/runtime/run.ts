@@ -90,13 +90,12 @@ function resolveRevision(): string {
 
 /**
  * The per-fixture wall-clock bound: a stuck row (e.g. an unmet barrier) becomes a FAILURE,
- * never an indefinite wait. The slowest row, F41, took 53.3 to 87.2 s on the designated
- * Windows runner (alone, in the fixture suite and inside the full tier-1 run, with other
- * suites sharing the machine) and 3.7 to 4.4 s on Linux; the bound is more than three
- * times the slowest observed run (the `bun:test` driver, `fixtures.test.ts`, uses the
- * same per-row budget).
+ * never an indefinite wait. The slowest row, F41, took 48.1 to 50.1 s in three plain runs on
+ * Windows and 3.7 s on WSL2 (53.3 to 87.2 s earlier on the designated Windows runner, with
+ * other suites sharing the machine); the bound is at least ten times the slowest plain run
+ * (the `bun:test` driver, `fixtures.test.ts`, uses the same per-row budget).
  */
-const ROW_TIMEOUT_MS = 300_000;
+const ROW_TIMEOUT_MS = 600_000;
 
 function withTimeout<T>(work: Promise<T>, id: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {

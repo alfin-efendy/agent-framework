@@ -30,6 +30,11 @@ import { workspaceWriteGrant } from "@afw/workflow";
 import { MCP_REQUEST_MS, PLUGIN_SOURCE_DIR, TARGETS_DIR, connectStdioServer, suiteDir, type LaunchDeclaration } from "./helpers.ts";
 import { childFailure, pythonTest } from "../../../packages/build/test/phase1-helpers.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const tag = (...items: InventoryItemName[]) => items.map((i) => inventoryTag(i)).join(" ");
 const ROOT = (id: string) => join(TARGETS_DIR, id, "afw");
 const readJson = (path: string) => JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
@@ -131,6 +136,7 @@ describe("every committed Phase-1 root passes its validator", () => {
     });
   }
 
+  // Plain: 427 / 416 / 428 ms on Windows, 141 ms on WSL2; spawns processes.
   test("the public afw build --check covers and validates all six committed roots", async () => {
     const dir = suiteDir("phase1-drift");
     const tempDir = join(dir, "tmp");
@@ -149,6 +155,7 @@ describe("every committed Phase-1 root passes its validator", () => {
 });
 
 describe("the committed hook bindings enforce the shared rule", () => {
+  // Plain: 113 / 119 / 117 ms on Windows, 69 ms on WSL2; spawns processes.
   test(`${tag("codex-native")} codex: an outside apply-patch gets exactly the strict deny object; an inside one gets silence`, () => {
     const adapter = join(ROOT("codex"), "hooks", "deny-outside-worktree.mjs");
     const { worktree, outside } = pair("codex");
@@ -160,6 +167,7 @@ describe("the committed hook bindings enforce the shared rule", () => {
     expect(runAdapter(adapter, { hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_input: { command: patch("ok.txt") }, cwd: worktree })).toBe("");
   }, ADAPTER_TEST_MS);
 
+  // Plain: 113 / 129 / 114 ms on Windows, 66 ms on WSL2; spawns processes.
   test(`${tag("antigravity")} antigravity: an outside write_file is denied, an inside one allowed`, () => {
     const adapter = join(ROOT("antigravity"), "hooks", "deny-outside-worktree.mjs");
     const { worktree, inside, outside } = pair("agy");
@@ -167,6 +175,7 @@ describe("the committed hook bindings enforce the shared rule", () => {
     expect(JSON.parse(runAdapter(adapter, { toolCall: { name: "write_file", args: { Path: inside } }, workspacePaths: [worktree] })).decision).toBe("allow");
   }, ADAPTER_TEST_MS);
 
+  // Plain: 114 / 108 / 115 ms on Windows, 60 ms on WSL2; spawns processes.
   test(`${tag("copilot-cli-portable-install")} copilot: an outside create (JSON-string toolArgs) is denied, an inside one gets silence`, () => {
     const adapter = join(ROOT("portable"), "com.github.copilot", "hooks", "afw-copilot-hook.mjs");
     const { worktree, inside, outside } = pair("copilot");
@@ -174,6 +183,7 @@ describe("the committed hook bindings enforce the shared rule", () => {
     expect(runAdapter(adapter, { toolName: "create", toolArgs: JSON.stringify({ path: inside, file_text: "x" }), cwd: worktree })).toBe("");
   }, ADAPTER_TEST_MS);
 
+  // Plain: 112 / 137 / 114 ms on Windows, 61 ms on WSL2; spawns processes.
   test(`${tag("cursor-portable-install")} cursor: an outside Write is denied, an inside one allowed`, () => {
     const adapter = join(ROOT("portable"), ".cursor-plugin", "afw-cursor-hook.mjs");
     const { worktree, inside, outside } = pair("cursor");
@@ -181,6 +191,7 @@ describe("the committed hook bindings enforce the shared rule", () => {
     expect(JSON.parse(runAdapter(adapter, { tool_name: "Write", tool_input: { file_path: inside }, workspace_roots: [worktree] }))).toEqual({ permission: "allow" });
   }, ADAPTER_TEST_MS);
 
+  // Plain: 383 / 385 / 367 ms on Windows, 98 ms on WSL2; spawns processes.
   pythonTest(`${tag("hermes")} hermes: the committed module registers path-object skills and blocks an outside write (Python)`, (python) => {
     const { worktree, inside, outside } = pair("hermes");
     const harness = join(suiteDir("phase1-hermes-py"), "harness.py");
@@ -218,6 +229,7 @@ print(json.dumps({"skills": skills, "outside": hook(tool_name="write_file", args
     expect(out.inside).toBeNull();
   }, PYTHON_TEST_MS);
 
+  // Plain: 21 / 21 / 22 ms on Windows, 10 ms on WSL2; waits on a timer.
   test(`${tag("pi")} pi: the committed extension publishes its token and blocks an outside write`, async () => {
     const pkg = readJson(join(ROOT("pi"), "package.json")) as { afw: { loaderToken: string }; pi: { extensions: string[] } };
     const mod = (await import(pathToFileURL(join(ROOT("pi"), pkg.pi.extensions[0]!.slice(2))).href)) as { default: (pi: unknown) => void };
@@ -238,26 +250,30 @@ print(json.dumps({"skills": skills, "outside": hook(tool_name="write_file", args
     } finally {
       if (saved !== undefined) process.env.AFW_WORKTREE_ROOT = saved;
     }
-  });
+  }, BUDGET_30_S);
 });
 
 describe("the committed MCP declarations launch a working server", () => {
+  // Plain: 315 / 320 / 351 ms on Windows, 449 ms on WSL2; spawns processes.
   test(`${tag("codex-native")} codex: .mcp.json launches the bundled server from the install root`, async () => {
     const server = (readJson(join(ROOT("codex"), ".mcp.json"))["mcpServers"] as Record<string, { command: string; args: string[]; cwd: string }>)["afw"]!;
     await pingThrough({ command: server.command, args: server.args, cwd: join(ROOT("codex"), server.cwd) }, join(ROOT("codex"), "catalog.json"));
   }, MCP_TEST_MS);
 
+  // Plain: 306 / 320 / 365 ms on Windows, 317 ms on WSL2; spawns processes.
   test(`${tag("hermes")} hermes: hermes-mcp.json (resolved against the root) launches the server`, async () => {
     const server = (readJson(join(ROOT("hermes"), "hermes-mcp.json"))["mcp_servers"] as Record<string, { command: string; args: string[]; cwd: string }>)["afw"]!;
     await pingThrough({ command: server.command, args: server.args, cwd: join(ROOT("hermes"), server.cwd) }, join(ROOT("hermes"), "catalog.json"));
   }, MCP_TEST_MS);
 
+  // Plain: 289 / 323 / 309 ms on Windows, 320 ms on WSL2; spawns processes.
   test(`${tag("antigravity")} antigravity: mcp_config.json (plugin-root variable expanded) launches the server`, async () => {
     const server = (readJson(join(ROOT("antigravity"), "mcp_config.json"))["mcpServers"] as Record<string, { command: string; args: string[]; cwd: string }>)["afw"]!;
     const expand = (v: string) => v.replace("${PLUGIN_ROOT}", ROOT("antigravity"));
     await pingThrough({ command: server.command, args: server.args.map(expand), cwd: expand(server.cwd) }, join(ROOT("antigravity"), "catalog.json"));
   }, MCP_TEST_MS);
 
+  // Plain: 304 / 319 / 309 ms on Windows, 322 ms on WSL2; spawns processes.
   test(`${tag("pi")} pi: the extension's registration launches the server`, async () => {
     const pkg = readJson(join(ROOT("pi"), "package.json")) as { pi: { extensions: string[] } };
     const mod = (await import(pathToFileURL(join(ROOT("pi"), pkg.pi.extensions[0]!.slice(2))).href)) as { registration: { mcp: Record<string, { command: string; args: string[]; cwd: string }> } };
@@ -265,6 +281,7 @@ describe("the committed MCP declarations launch a working server", () => {
     await pingThrough({ command: server.command, args: server.args, cwd: join(ROOT("pi"), server.cwd) }, join(ROOT("pi"), "catalog.json"));
   }, MCP_TEST_MS);
 
+  // Plain: 304 / 325 / 308 ms on Windows, 343 ms on WSL2; spawns processes.
   test(`${tag("cursor-portable-install")} cursor: the inline server (Cursor plugin-root variable expanded) launches the server`, async () => {
     const server = (readJson(join(ROOT("portable"), ".cursor-plugin", "plugin.json"))["mcpServers"] as Record<string, { command: string; args: string[]; cwd: string }>)["afw"]!;
     const expand = (v: string) => v.replace("${CURSOR_PLUGIN_ROOT}", ROOT("portable"));

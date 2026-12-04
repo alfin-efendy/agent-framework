@@ -52,6 +52,11 @@ import { createModelFamilyResolver } from "../../../packages/workflow/src/routin
 import { makeHarness } from "../../../packages/workflow/test/helpers.ts";
 import { findForbidden, parseFingerprintsFile } from "../../../packages/checks/src/fingerprint.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const PLUGIN_ROOT = join(import.meta.dir, "..");
 const REPO_ROOT = join(PLUGIN_ROOT, "..", "..");
 const WORKFLOWS_DIR = join(PLUGIN_ROOT, "workflows");
@@ -654,6 +659,7 @@ const CM_ARGS = { task: "t" } as const;
 const CM_SUPERVISOR_TEST_MS = 15_000;
 
 describe("cross-model-validate", () => {
+  // Plain: 606 / 563 / 577 ms on Windows, 256 ms on WSL2.
   test("Supervisor resolves the pair and overwrites reply claims with transport observations", async () => {
     for (const [label, producer, reviewer, observation, reason, dispatches] of [
       ["absent", "family-blue", "family-green", undefined, "producer-identity-mismatch", 1],
@@ -681,9 +687,10 @@ describe("cross-model-validate", () => {
       if (reason) expect(result.value).toMatchObject({ reason });
       expect(driver.dispatchCount()).toBe(dispatches);
     }
-  }, CM_SUPERVISOR_TEST_MS);
+  }, BUDGET_30_S);
 
   // Supervisor-composed: it exercises the `SupervisorOptions.modelFamilyResolver` option (landed with W6-WIRE).
+  // Plain: 429 / 329 / 333 ms on Windows, 255 ms on WSL2.
   test("through the real supervisor with the concrete resolver: the runtime's real stamps (incl. __observedModel) drive the decision", async () => {
     // The trusted routing the composition root injects: profile -> model -> family. Only
     // the model the `reviewer` profile routes to varies per case.
@@ -711,7 +718,7 @@ describe("cross-model-validate", () => {
       expect(result.value).toMatchObject(expected);
       expect(driver.dispatchCount()).toBe(dispatches);
     }
-  }, CM_SUPERVISOR_TEST_MS);
+  }, BUDGET_30_S);
 
   test("unstamped replies cannot approve cross-model validation", async () => {
     const { value, calls } = await runPattern("cross-model-validate", CM_ARGS,

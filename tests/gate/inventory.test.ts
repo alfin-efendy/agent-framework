@@ -42,6 +42,11 @@ import {
   type InventoryInputs,
 } from "./lib/inventory.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const REV = "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
 const CODEX_VERSION = "codex-pinned-version";
 const isDeferred = (item: InventoryItemName) => (DEFERRED_INVENTORY as readonly string[]).includes(item);
@@ -253,6 +258,7 @@ describe("the tagged conformance tally", () => {
     return mkdtempSync(path.join(base, `${label}-`));
   }
 
+  // Plain: 36 / 36 / 35 ms on Windows, 11 ms on WSL2; spawns processes.
   test("runInventoryConformanceSuites runs the real bun JUnit reporter and tallies tagged tests", () => {
     const dir = scratchDir("inventory-run");
     try {
@@ -268,8 +274,9 @@ describe("the tagged conformance tally", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 36 / 38 / 34 ms on Windows, 8 ms on WSL2; spawns processes.
   test("a run that fails without a recorded failing test (a file that does not load) throws, never tallies zero failures", () => {
     const dir = scratchDir("inventory-crash");
     try {
@@ -282,7 +289,7 @@ describe("the tagged conformance tally", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 });
 
 describe("conformance completion evidence (RB-M08) and the bound artifact (RB-M07)", () => {
@@ -293,6 +300,7 @@ describe("conformance completion evidence (RB-M08) and the bound artifact (RB-M0
     return mkdtempSync(path.join(base, `${label}-`));
   }
 
+  // Plain: 42 / 43 / 67 ms on Windows, 11 ms on WSL2; spawns processes.
   test("a module-load error plus a deferred assertion failure plus a passing required tag: the partial tally is rejected (real bun)", () => {
     const dir = scratch("inventory-partial");
     try {
@@ -311,7 +319,7 @@ describe("conformance completion evidence (RB-M08) and the bound artifact (RB-M0
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 
   test("conformanceRunProblem: every launched file reported, totals consistent, no between-test or load error", () => {
     const xml = `<testsuites name="bun test" tests="1"><testsuite name="a.test.ts" file="dir\\a.test.ts" tests="1"><testcase name="x" classname="" /></testsuite></testsuites>`;

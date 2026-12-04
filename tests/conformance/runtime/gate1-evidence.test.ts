@@ -37,6 +37,11 @@ import {
   type SourceState,
 } from "./run.ts";
 
+// The default-budget sweep: a test or hook whose slowest plain duration (three runs on Windows, one on WSL2)
+// was 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit
+// budget of at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const ROOT = repoRoot();
 const SHA = "0123456789abcdef0123456789abcdef01234567";
 const OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98";
@@ -66,6 +71,7 @@ function tempDir(label: string): string {
   return dir;
 }
 
+// Hook budget: it removes the file's scratch directories; the file's setup and hooks together took at most 32 ms plain on Windows and 11 ms on WSL2.
 afterAll(() => {
   for (const dir of created) {
     try {
@@ -74,7 +80,7 @@ afterAll(() => {
       /* best effort */
     }
   }
-});
+}, BUDGET_30_S);
 
 // ---- the separately reported self-test controls -------------------------------------------
 
@@ -170,10 +176,10 @@ describe("each row reports its two self-test controls separately", () => {
   // git double). Alone, beside a second full `bun test packages` and beside it plus 16
   // CPU-bound processes it took 0.10 to 0.21, 0.09 to 0.54 and 0.13 to 1.5 s on Windows and
   // 0.04 to 0.55, 0.04 to 0.65 and 0.12 to 0.72 s on WSL2, and 7.5 s once on Windows beside
-  // about eight other suites. `runFixtureRow` stops the row at the runner's own 300 s row
+  // about eight other suites. `runFixtureRow` stops the row at the runner's own 600 s row
   // bound (`ROW_TIMEOUT_MS` in run.ts, also each row's budget in fixtures.test.ts) and
   // reports it by name, so this budget sits above that bound.
-  const F1_ROW_TEST_MS = 300_000 + 15_000;
+  const F1_ROW_TEST_MS = 600_000 + 15_000;
   test("a real registry row (F1) reports both controls through the runner", async () => {
     const f1 = FIXTURES.find((f) => f.id === "F1")!;
     const row = await runFixtureRow(f1, false);
@@ -359,6 +365,7 @@ describe("the evidence binds a verified, immutable source identity", () => {
     }
   });
 
+  // Plain: 649 / 624 / 632 ms on Windows, 61 ms on WSL2; spawns processes.
   test("readSourceState reads HEAD and counts modified, staged and untracked entries as dirty", () => {
     const dir = tempDir("repo");
     // Each git run has its own bound; one stopped by it is named, a non-zero exit still throws.

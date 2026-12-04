@@ -16,6 +16,12 @@ import { makeHarness, workspaceWriteGrant } from "./helpers.ts";
 import { committedScript, replacementRun } from "../../../tests/fixtures/git-double/writer-replacement.ts";
 import { HAVE_GIT, WRITER_GRANT } from "../../../tests/fixtures/git-double/writer-run.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+const BUDGET_120_S = 120_000;
+
 const writable = workspaceWriteGrant();
 const tick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 1));
 
@@ -31,6 +37,7 @@ function prompts(driver: FakeDriver): string[] {
 }
 
 for (const budgeted of [false, true]) {
+  // Plain (slowest of 2 cases: "repeated unchanged resumes after a revision reach a fixed..."): 347 / 390 / 384 ms on Windows, 120 ms on WSL2.
   test(`repeated unchanged resumes after a revision reach a fixed point (budgeted=${budgeted})`, async () => {
     const { supervisor, driver, workRoot, gitRunner } = makeHarness(`fixed-point-${budgeted}`, {
       metered: true, defaultResponse: (req) => ({ kind: "value", value: req.prompt, outputTokens: 1 }),
@@ -56,9 +63,10 @@ for (const budgeted of [false, true]) {
       // One reservation and one debit per real dispatch: the unchanged resumes charge nothing.
       expect(charges.map((entry) => [entry.reservations, entry.debits])).toEqual([[2, 2], [3, 3], [3, 3], [3, 3]]);
     }
-  });
+  }, BUDGET_30_S);
 }
 
+// Plain: 362 / 428 / 370 ms on Windows, 138 ms on WSL2.
 test("a budgeted run with a sibling on its turn reaches the same fixed point after a revision", async () => {
   const { supervisor, driver, workRoot, gitRunner } = makeHarness("fixed-point-sibling", {
     metered: true, defaultResponse: (req) => ({ kind: "value", value: req.prompt, outputTokens: 1 }),
@@ -79,7 +87,7 @@ test("a budgeted run with a sibling on its turn reaches the same fixed point aft
   expect(prompts(driver).filter((prompt) => prompt === "a")).toHaveLength(1);
   const charges = tape(workRoot, origin.runId);
   expect([charges.reservations, charges.debits]).toEqual([4, 4]);
-});
+}, BUDGET_30_S);
 
 test("an unchanged resume with sibling activity on the same turn reuses its cached call with zero new charge", async () => {
   const { supervisor, driver, workRoot, gitRunner } = makeHarness("sibling-turn", {
@@ -123,6 +131,7 @@ test("an unchanged resume of a budgeted parent whose child made a call does not 
 });
 
 for (const sibling of [false, true]) {
+  // Plain (slowest of 2 cases: "an unchanged resume after an approved, published replacem..."): 9625 / 8831 / 9175 ms on Windows, 748 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)(`an unchanged resume after an approved, published replacement neither re-dispatches nor re-gates (sibling=${sibling})`, async () => {
     const { run, sequence } = replacementRun(`budget-replacement-${sibling}`);
     const turn = { turnIdentity: `replacement-turn-${sibling}`, budgetTotal: 1000 };
@@ -148,7 +157,7 @@ for (const sibling of [false, true]) {
     expect(statuses).toEqual(["completed", "blocked", "completed", "completed", "completed"]);
     expect(sequence.slice(before)).toEqual([]);
     expect(run.supervisor.pendingItemOf(runId)).toBeUndefined();
-  }, 60_000);
+  }, BUDGET_120_S);
 }
 
 test("an unchanged resume of a parallel group with an approval-gated call never re-gates", async () => {

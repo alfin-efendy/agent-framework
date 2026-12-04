@@ -113,6 +113,7 @@ class MeteredWriter implements AgentDriver {
 }
 
 describe("item 3 (iii): a writer recovered at resume is charged once against its run", () => {
+  // Plain: 3868 / 3612 / 3821 ms on Windows, 289 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("the recovered settlement carries its authenticated reading; one debit, one release", async () => {
     const writers = { write: { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "written" as const } };
     const run = makeWriterRun("b3-recovered", { writers, extraDrivers: { "metered-writer": new MeteredWriter(new RecordingWriterDriver(writers)) } });

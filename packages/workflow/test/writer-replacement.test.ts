@@ -19,6 +19,16 @@ import {
 } from "../../../tests/fixtures/git-double/writer-replacement.ts";
 import { HAVE_GIT, WRITER_GRANT, StubChecker, failResult, passResult } from "../../../tests/fixtures/git-double/writer-run.ts";
 
+// The bound of each wait for the replaced writer's revocation and late refusal.
+const REPLACEMENT_WAIT_MS = 30_000;
+
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_90_S = 90_000;
+const BUDGET_120_S = 120_000;
+const BUDGET_180_S = 180_000;
+
 function decide(run: ReturnType<typeof replacementRun>["run"], runId: string, token: string, action: "approve" | "deny") {
   return async (opId: string, revision: string) => {
     const result = run.supervisor.decideGate(action, { runId, opId, revision, humanIdentity: "ada", runCapabilityToken: token });
@@ -26,14 +36,16 @@ function decide(run: ReturnType<typeof replacementRun>["run"], runId: string, to
   };
 }
 
+// Plain: 9411 / 9829 / 10245 ms on Windows, 646 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("a committed writer blocks; the approved distinct replacement runs once, then the reader sees its verified bytes", async () => {
   const e = await runCommittedReplacement("unit-replace", (run, runId, token) => ({
     resume: (revisedScript) => run.supervisor.resume(runId, token, WRITER_GRANT, { revisedScript }),
     approve: decide(run, runId, token, "approve"),
   }));
   expect(committedReplacementViolations(e)).toEqual([]);
-}, 60_000);
+}, BUDGET_120_S);
 
+// Plain: 5388 / 5512 / 5597 ms on Windows, 408 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("an approval bound to a stale revision never authorizes the replacement", async () => {
   const e = await runCommittedReplacement("unit-replace-stale", (run, runId, token) => ({
     resume: (revisedScript) => run.supervisor.resume(runId, token, WRITER_GRANT, { revisedScript }),
@@ -47,6 +59,7 @@ test.if(HAVE_GIT)("an approval bound to a stale revision never authorizes the re
   expect(committedReplacementViolations(e)).not.toEqual([]);
 }, 60_000);
 
+// Plain: 5007 / 5066 / 5530 ms on Windows, 384 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("a denied replacement keeps the dependent work blocked with zero dispatch", async () => {
   const { run, sequence } = replacementRun("unit-replace-deny");
   const original = await run.supervisor.run(
@@ -121,6 +134,7 @@ test("a replacement identity is distinct per exact intent and revision", () => {
   expect(replacementIdentity(intent)).toEqual(a); // deterministic
 });
 
+// Plain: 6826 / 6994 / 7706 ms on Windows, 497 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("a replacement decision on a blocked run is journaled only under the run lock", async () => {
   const { run } = replacementRun("unit-replace-lock");
   const original = await run.supervisor.run(
@@ -149,8 +163,9 @@ test.if(HAVE_GIT)("a replacement decision on a blocked run is journaled only und
     { runId, opId: pending.opId, revision: pending.revision, humanIdentity: "ada", runCapabilityToken: token }).status).toBe("approved");
   expect((await run.supervisor.resume(runId, token, WRITER_GRANT, { revisedScript: revised })).status).toBe("completed");
   expect(run.driver.dispatched.length).toBe(2);
-}, 60_000);
+}, BUDGET_90_S);
 
+// Plain: 4889 / 6350 / 5128 ms on Windows, 692 ms on WSL2; spawns processes, waits on a timer.
 test.if(HAVE_GIT)("a replacement writer that times out is revoked and its late result refused — never published", async () => {
   const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
   const { run, sequence } = replacementRun("unit-replace-timeout", { holdReplacement: true });
@@ -167,10 +182,13 @@ test.if(HAVE_GIT)("a replacement writer that times out is revoked and its late r
     { runId, opId: pending.opId, revision: pending.revision, humanIdentity: "ada", runCapabilityToken: token }).status).toBe("approved");
   const continuation = run.supervisor.resume(runId, token, WRITER_GRANT, { revisedScript: revised });
   // The held replacement passes its deadline while the dependent reader stays blocked.
-  for (let i = 0; i < 400 && !run.supervisor.fencedWriterReport(runId).attempts.some((attempt) => attempt.revoked); i++) await tick();
+  // Each wait is bounded in time: the slower took 1.3 s plain on Windows, past ten times what 400 ticks guaranteed.
+  const revokedBy = Date.now() + REPLACEMENT_WAIT_MS;
+  while (!run.supervisor.fencedWriterReport(runId).attempts.some((attempt) => attempt.revoked) && Date.now() < revokedBy) await tick();
   run.driver.releaseHeld(); // the replacement's LATE result (claiming a written effect) arrives now
   const result = await continuation;
-  for (let i = 0; i < 400 && run.supervisor.fencedWriterReport(runId).lateRefusals.length === 0; i++) await tick();
+  const refusedBy = Date.now() + REPLACEMENT_WAIT_MS;
+  while (run.supervisor.fencedWriterReport(runId).lateRefusals.length === 0 && Date.now() < refusedBy) await tick();
 
   expect(result.status).toBe("blocked");
   expect(result.value).toBeUndefined();
@@ -187,8 +205,9 @@ test.if(HAVE_GIT)("a replacement writer that times out is revoked and its late r
   const merge = run.supervisor.verifiedMergeSet(runId, token);
   expect(merge.commits).toEqual([]); // the superseded commit stays excluded; the late replacement never published
   expect(merge.superseded.length).toBe(1);
-}, 60_000);
+}, BUDGET_90_S);
 
+// Plain: 13294 / 14538 / 13995 ms on Windows, 893 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("each successive approval supersedes the current verified predecessor", async () => {
   const { run } = replacementRun("unit-replace-chain");
   const original = await run.supervisor.run(
@@ -209,8 +228,9 @@ test.if(HAVE_GIT)("each successive approval supersedes the current verified pred
   expect(end.commits).toHaveLength(1);
   expect(end.superseded.toSorted()).toEqual([initial, middle.commits[0]!].sort());
   expect(run.git(["show", `${end.commits[0]}:answer.txt`])).toBe("v3");
-}, 60_000);
+}, BUDGET_180_S);
 
+// Plain: 6077 / 6413 / 6348 ms on Windows, 395 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("a checker-denied replacement keeps the reader blocked", async () => {
   const checker = new StubChecker(({ payload }) => payload === "v2" ? failResult(1, { reason: "denied" }) : passResult({ checked: true }));
   const { run, sequence } = replacementRun("unit-replace-checker-denied", { checker });
@@ -225,4 +245,4 @@ test.if(HAVE_GIT)("a checker-denied replacement keeps the reader blocked", async
   expect((await run.supervisor.resume(runId, token, WRITER_GRANT, { revisedScript })).status).toBe("blocked");
   expect(sequence.slice(before)).toEqual(["writer-v2"]);
   expect(run.supervisor.verifiedMergeSet(runId, token).commits).toEqual([]);
-}, 60_000);
+}, BUDGET_90_S);

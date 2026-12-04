@@ -14,6 +14,11 @@ import { BuildError } from "../src/index.ts";
 import { assertBundleBannerFree, BUNDLE_TIMEOUT_MS, bundleFixtureServer } from "../src/source.ts";
 import { makeTempDir } from "./helpers.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
 const SERVER_ENTRY = join(REPO_ROOT, "servers", "afw", "src", "server.ts");
 const BANNER = "afw environment contract resolved";
@@ -86,6 +91,7 @@ describe("assertBundleBannerFree", () => {
 });
 
 describe("bundleFixtureServer (real build)", () => {
+  // Plain: 34 / 40 / 37 ms on Windows, 12 ms on WSL2; spawns processes.
   test("ignores operator environment and source-directory Bun config across builds", () => {
     const { dir, dispose } = makeTempDir("bundler-inputs-");
     const previous = process.env.NODE_ENV;
@@ -106,6 +112,7 @@ describe("bundleFixtureServer (real build)", () => {
     }
   }, TWO_BUNDLES_TEST_MS);
 
+  // Plain: 64 / 73 / 66 ms on Windows, 27 ms on WSL2; spawns processes.
   test("produces a banner-free bundle with the real import.meta.main entry intact", () => {
     // A genuine `bun build` of the real fixture server over the repository. Because
     // the server inlines only the pure resolver, the produced bundle carries no
@@ -117,6 +124,7 @@ describe("bundleFixtureServer (real build)", () => {
     expect(bundle).toContain("import.meta.main");
   }, ONE_BUNDLE_TEST_MS);
 
+  // Plain: 1513 / 1513 / 1513 ms on Windows, 1505 ms on WSL2; spawns processes.
   test("a bundler that does not finish within its bound is stopped and fails naming that bound", () => {
     // The slow-bundler stand-in: an entry whose bundle-time macro (run by the bundler
     // itself while it bundles) sleeps past the bound, so the real bundler stalls. The
@@ -145,7 +153,7 @@ describe("bundleFixtureServer (real build)", () => {
     } finally {
       dispose();
     }
-  }, SLOW_BUNDLER_TEST_MS);
+  }, BUDGET_30_S);
 
   test("the build's own bound is 30 000 ms, and the build passes no other", () => {
     expect(BUNDLE_TIMEOUT_MS).toBe(30_000);

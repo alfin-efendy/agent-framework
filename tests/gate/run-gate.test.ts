@@ -17,6 +17,11 @@ import { GATE_IDS, fail, gateResult, pass, unsupported, type GateResult } from "
 import type { AcceptanceRun } from "../acceptance/run.ts";
 import type { Phase0GateReport } from "@afw/schemas";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const ROOT = repoRoot();
 
 /** A synthetic all-pass set of five gate results. */
@@ -83,6 +88,7 @@ async function runGate(results: GateResult[], reviewSource: ReviewSource, runAcc
   return { exec, captured };
 }
 
+// Plain: 100 / 101 / 127 ms on Windows, 386 ms on WSL2; spawns processes.
 test("a failed offline probe overrides unsupported gates and invalidates previous sign-off evidence", async () => {
   const results = allUnsupported();
   const run = stubRun(results);
@@ -94,9 +100,10 @@ test("a failed offline probe overrides unsupported gates and invalidates previou
   const reviewed = await runGate(results, acceptedReview(results), async () => failed);
   expect(reviewed.exec.reviewDecision.accepted).toBe(false);
   expect(reviewed.exec.reportWritten).toBe(false);
-});
+}, BUDGET_30_S);
 
 describe("a synthetic all-pass run with an accepted review passes and emits a valid report", () => {
+  // Plain: 63 / 64 / 63 ms on Windows, 18 ms on WSL2; spawns processes.
   test("exit 0, schema-valid gate-report.json written, independent verification accepted", async () => {
     const results = allPass();
     const { exec, captured } = await runGate(results, acceptedReview(results));
@@ -120,10 +127,11 @@ describe("a synthetic all-pass run with an accepted review passes and emits a va
     // Five per-gate lines + the independent-verification line are printed.
     for (const id of GATE_IDS) expect(exec.lines.some((l) => l.startsWith(`${id}  `))).toBe(true);
     expect(exec.lines.some((l) => /^independent verification: accepted:/.test(l))).toBe(true);
-  });
+  }, BUDGET_30_S);
 });
 
 describe("a forced single-check failure exits non-zero and marks exactly that line", () => {
+  // Plain: 63 / 63 / 62 ms on Windows, 11 ms on WSL2; spawns processes.
   test("G-C failed => exit 1, only the G-C line is FAILED, no report written", async () => {
     const results = allPass();
     results[2] = gateResult("G-C", "gate G-C", [fail("boundary", "a prohibited op was PERMITTED")]);
@@ -137,18 +145,20 @@ describe("a forced single-check failure exits non-zero and marks exactly that li
     for (const id of ["G-A", "G-B", "G-D", "G-E"]) {
       expect(exec.lines.find((l) => l.startsWith(`${id}  `))).not.toMatch(/FAIL/);
     }
-  });
+  }, BUDGET_30_S);
 });
 
 describe("each independent-verification rejection fails closed with its own message", () => {
+  // Plain: 33 / 34 / 33 ms on Windows, 10 ms on WSL2; spawns processes.
   test("ABSENT review (all-pass) => exit 1, refuse, no report", async () => {
     const results = allPass();
     const { exec } = await runGate(results, { supplied: false });
     expect(exec.code).toBe(1);
     expect(exec.reportWritten).toBe(false);
     expect(exec.lines.join("\n")).toMatch(/independent verification: rejected: absent/);
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 65 / 64 / 63 ms on Windows, 10 ms on WSL2; spawns processes.
   test("SAME model family review => exit 1, refuse", async () => {
     const results = allPass();
     const { revision, digest } = binding(results);
@@ -163,8 +173,9 @@ describe("each independent-verification rejection fails closed with its own mess
     const { exec } = await runGate(results, review);
     expect(exec.code).toBe(1);
     expect(exec.lines.join("\n")).toMatch(/same model family/);
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 63 / 66 / 83 ms on Windows, 9 ms on WSL2; spawns processes.
   test("STALE review (revision mismatch) => exit 1, refuse", async () => {
     const results = allPass();
     const { digest } = binding(results);
@@ -179,8 +190,9 @@ describe("each independent-verification rejection fails closed with its own mess
     const { exec } = await runGate(results, review);
     expect(exec.code).toBe(1);
     expect(exec.lines.join("\n")).toMatch(/stale review.*boundRevision/);
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 62 / 67 / 62 ms on Windows, 9 ms on WSL2; spawns processes.
   test("STALE review (digest mismatch) => exit 1, refuse", async () => {
     const results = allPass();
     const { revision } = binding(results);
@@ -195,8 +207,9 @@ describe("each independent-verification rejection fails closed with its own mess
     const { exec } = await runGate(results, review);
     expect(exec.code).toBe(1);
     expect(exec.lines.join("\n")).toMatch(/stale review.*boundEvidenceDigest/);
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 61 / 70 / 62 ms on Windows, 8 ms on WSL2; spawns processes.
   test("FAILED verdict review => exit 1, refuse", async () => {
     const results = allPass();
     const { revision, digest } = binding(results);
@@ -211,23 +224,25 @@ describe("each independent-verification rejection fails closed with its own mess
     const { exec } = await runGate(results, review);
     expect(exec.code).toBe(1);
     expect(exec.lines.join("\n")).toMatch(/failed verdict/);
-  });
+  }, BUDGET_30_S);
 });
 
 describe("honest non-pass and structural outcomes", () => {
+  // Plain: 34 / 33 / 34 ms on Windows, 10 ms on WSL2; spawns processes.
   test("all-unsupported with no review => exit 3 (honest non-pass), no report", async () => {
     const results = allUnsupported();
     const { exec } = await runGate(results, { supplied: false });
     expect(exec.code).toBe(3);
     expect(exec.checksOutcome).toBe("unsupported");
     expect(exec.reportWritten).toBe(false);
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 34 / 35 / 32 ms on Windows, 8 ms on WSL2; spawns processes.
   test("all-unsupported WITH a supplied-but-bad review => exit 1 (active refuse)", async () => {
     const results = allUnsupported();
     const { exec } = await runGate(results, supplied({ reviewerModelFamily: "claude", observedReviewerIdentity: "x", producerIdentity: "y", verdict: "pass", boundRevision: "z", boundEvidenceDigest: "w" }));
     expect(exec.code).toBe(1);
-  });
+  }, BUDGET_30_S);
 
   test("a structural GateRegistryError => exit 2", async () => {
     const throwing = async (): Promise<AcceptanceRun> => {
@@ -240,6 +255,7 @@ describe("honest non-pass and structural outcomes", () => {
     expect(exec.checksOutcome).toBe("structural");
   });
 
+  // Plain: 33 / 33 / 33 ms on Windows, 8 ms on WSL2; spawns processes.
   test("a short result set (missing a gate) => exit 2 (structural)", async () => {
     const short = async (): Promise<AcceptanceRun> => ({
       results: allPass().slice(0, 4),
@@ -248,5 +264,5 @@ describe("honest non-pass and structural outcomes", () => {
     });
     const { exec } = await runGate(allPass(), acceptedReview(allPass()), short);
     expect(exec.code).toBe(2);
-  });
+  }, BUDGET_30_S);
 });

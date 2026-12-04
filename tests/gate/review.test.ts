@@ -38,6 +38,11 @@ import {
   type ReviewSource,
 } from "./lib/review.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 // =====================================================================================
 // Phase 0
 // =====================================================================================
@@ -325,6 +330,7 @@ function scratchDir(label: string): string {
 }
 
 describe("phase 1: the phase-range commits come from git (a throwaway repository)", () => {
+  // Plain: 606 / 586 / 554 ms on Windows, 63 ms on WSL2; spawns processes.
   test("producerCommitsOf lists every commit of base..revision with its full id and message, plus the parsed backfill", () => {
     const dir = scratchDir("producer-range");
     try {
@@ -356,7 +362,7 @@ describe("phase 1: the phase-range commits come from git (a throwaway repository
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 });
 
 describe("phase 1: the review receipt source", () => {

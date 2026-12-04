@@ -196,6 +196,7 @@ const CASES: Case[] = [
 
 describe("every decision is identical with the variable unset, usable or unusable, and a usable file gets its one line", () => {
   for (const c of CASES) {
+    // Plain (slowest of 13 cases: "no event at all (stdin never closes: the 1 s fallback deny)"): 6335 / 6392 / 6354 ms on Windows, 6191 ms on WSL2; spawns processes.
     test(c.name, async () => {
       const dir = scratch("afw-consult-");
       try {
@@ -236,6 +237,7 @@ describe("every decision is identical with the variable unset, usable or unusabl
 // ---- the rules one by one ----
 
 describe("the consultation record", () => {
+  // Plain: 62 / 57 / 80 ms on Windows, 33 ms on WSL2; spawns processes.
   test("a deny line has exactly the expected content: the target as given and every resolved path judged", () => {
     const dir = scratch("afw-consult-deny-");
     try {
@@ -257,6 +259,7 @@ describe("the consultation record", () => {
     }
   }, SHORT_MS);
 
+  // Plain: 57 / 57 / 66 ms on Windows, 31 ms on WSL2; spawns processes.
   test("an allow line has exactly the expected content", () => {
     const dir = scratch("afw-consult-allow-");
     try {
@@ -273,6 +276,7 @@ describe("the consultation record", () => {
     }
   }, SHORT_MS);
 
+  // Plain: 108 / 111 / 110 ms on Windows, 59 ms on WSL2; spawns processes.
   test("with the variable unset nothing is written, and the output is the same as with a usable file", () => {
     const dir = scratch("afw-consult-unset-");
     try {
@@ -290,6 +294,7 @@ describe("the consultation record", () => {
     }
   }, SHORT_MS);
 
+  // Plain: 111 / 108 / 115 ms on Windows, 56 ms on WSL2; spawns processes.
   test("a path that does not exist is never created", () => {
     const dir = scratch("afw-consult-missing-");
     try {
@@ -304,6 +309,7 @@ describe("the consultation record", () => {
     }
   }, SHORT_MS);
 
+  // Plain: 122 / 113 / 113 ms on Windows, 63 ms on WSL2; spawns processes.
   test("two decisions append two lines, in order (never a truncation)", () => {
     const dir = scratch("afw-consult-two-");
     try {
@@ -319,6 +325,7 @@ describe("the consultation record", () => {
     }
   }, SHORT_MS);
 
+  // Plain: 114 / 112 / 112 ms on Windows, 64 ms on WSL2; spawns processes.
   test("a file link is never written through", () => {
     if (!canSymlink) {
       // eslint-disable-next-line no-console
@@ -341,6 +348,7 @@ describe("the consultation record", () => {
     }
   }, SHORT_MS);
 
+  // Plain: 225 / 226 / 221 ms on Windows, 87 ms on WSL2; spawns processes.
   test("several hook processes at once against one file each leave exactly one well-formed line", async () => {
     const dir = scratch("afw-consult-many-");
     try {
@@ -371,6 +379,7 @@ describe("the consultation record", () => {
     }
   }, CONCURRENT_MS);
 
+  // Plain: 144 / 154 / 154 ms on Windows, 51 ms on WSL2; spawns processes.
   test("the line is capped: a long list keeps the target and the leading paths that fit, and says so", () => {
     const dir = scratch("afw-consult-cap-");
     try {

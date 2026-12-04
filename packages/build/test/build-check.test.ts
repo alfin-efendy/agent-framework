@@ -9,8 +9,14 @@ import { dirname, join } from "node:path";
 import { build, buildCheck, formatDrift, runBuild } from "../src/index.ts";
 import { FIXTURE_PLUGIN_DIR, makeTempDir } from "./helpers.ts";
 
+// The default-budget sweep: a test or hook whose slowest plain duration (three runs on Windows, one on WSL2)
+// was 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit
+// budget of at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const workspace = makeTempDir("buildcheck-");
-afterAll(() => workspace.dispose());
+// Hook budget: it removes the file's scratch tree; the file's setup and hooks together took at most 295 ms plain on Windows and 63 ms on WSL2.
+afterAll(() => workspace.dispose(), BUDGET_30_S);
 
 // A committed-style reference tree, generated once from the pristine fixture.
 const referenceDir = join(workspace.dir, "targets");

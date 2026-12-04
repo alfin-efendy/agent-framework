@@ -13,6 +13,11 @@ import { PendingDecisions } from "../src/supervisor/needs-input.ts";
 import { DecisionAuthority } from "../src/supervisor/approval.ts";
 import { validateAgainstAuthorSchema } from "../src/structured/author-schema.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 /** A recording journal that asserts every appended record is schema-valid. */
 function recordingJournal() {
   const records: JournalRecord[] = [];
@@ -37,6 +42,7 @@ function setup(runId = "run-0001") {
 }
 
 describe("needs-input questions (F45, F46)", () => {
+  // Plain: 323 / 343 / 333 ms on Windows, 34 ms on WSL2.
   test("a question suspends the call; only a bound human answer of the exact revision continues it once", async () => {
     const { cap, store, authority, journal } = setup();
     const schema = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] };
@@ -94,7 +100,7 @@ describe("needs-input questions (F45, F46)", () => {
       runCapabilityToken: cap.token, answer: { answer: "left" } });
     expect(repeat).toEqual({ status: "answered", value: { answer: "left" } });
     expect(journal.records.filter((r) => r.kind === "human-decision")).toHaveLength(2); // zero added
-  });
+  }, BUDGET_30_S);
 
   test("a decision for an operation with no pending item is refused (refusal with no question)", () => {
     const { cap, authority } = setup();

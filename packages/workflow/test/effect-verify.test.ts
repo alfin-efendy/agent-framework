@@ -234,6 +234,7 @@ const unverifiedReceipts: [string, ChangeReceipt][] = [
 ];
 
 describe("effect-receipt verification in a real Git repository", () => {
+  // Plain: 1402 / 1462 / 1355 ms on Windows, 151 ms on WSL2; spawns processes.
   test("two fresh supervisors resume the effect across clean checkout removal", async () => {
     const staged = await stageEffect("positive");
     expect(existsSync(staged.checkoutPath)).toBe(true);
@@ -252,6 +253,7 @@ describe("effect-receipt verification in a real Git repository", () => {
     expect(resumeDispatchCount(staged)).toBe(0);
   }, 30_000);
 
+  // Plain: 1027 / 1067 / 1022 ms on Windows, 116 ms on WSL2; spawns processes.
   test("rejects a substituted checkout containing the same branch and commit", async () => {
     const staged = await stageEffect("substitute");
     expect(git(["worktree", "remove", staged.checkoutPath], staged.repoDir).code).toBe(0);
@@ -263,6 +265,7 @@ describe("effect-receipt verification in a real Git repository", () => {
     expect(resumeDispatchCount(staged)).toBe(0);
   }, 30_000);
 
+  // Plain: 1013 / 1029 / 940 ms on Windows, 111 ms on WSL2; spawns processes.
   test("normal settlement and resume agree on the qualified name of the assigned branch", async () => {
     const staged = await stageEffect("qualified-ref", {
       interrupt: false,
@@ -279,6 +282,7 @@ describe("effect-receipt verification in a real Git repository", () => {
     ["final LF", "alpha\nbeta\ngamma\n"],
     ["binary", Uint8Array.of(0, 255, 128, 13, 10, 195, 40, 10)],
   ];
+  // Plain (slowest of 2 cases: "verifies the exact committed bytes at settlement and resu..."): 1120 / 1180 / 1035 ms on Windows, 119 ms on WSL2; spawns processes.
   test.each(exactArtifacts)("verifies the exact committed bytes at settlement and resume for %s", async (label, bytes) => {
     const staged = await stageEffect(label, { bytes });
     const { supervisor } = freshResumer(staged);
@@ -309,8 +313,10 @@ describe("effect-receipt verification in a real Git repository", () => {
     expect(resumeDispatchCount(staged)).toBe(0);
   }
 
+  // Plain: 1104 / 895 / 905 ms on Windows, 91 ms on WSL2; spawns processes.
   test.each(unverifiedReceipts)("resume blocks %s with no re-dispatch", expectTamperBlocks, 30_000);
 
+  // Plain (slowest of 12 cases: "settlement refuses existing unrelated branch and commit e..."): 801 / 719 / 678 ms on Windows, 76 ms on WSL2; spawns processes.
   test.each(unverifiedReceipts)("settlement refuses %s even when the script catches the error", async (label, changeReceipt) => {
     const workRoot = freshWorkRoot(label);
     const repoDir = initRepo(workRoot);
@@ -371,11 +377,13 @@ describe("trusted commit-receipt verification (section 7.4)", () => {
 
   function git2() { return new RealGitRunner(); }
 
+  // Plain: 849 / 584 / 557 ms on Windows, 49 ms on WSL2; spawns processes.
   test("accepts a published receipt that matches the retained object and the current ref tip", async () => {
     const { repoDir, receipt } = await stageCandidate("receipt-ok");
     expect(await verifyCommitReceipt(git2(), repoDir, receipt, true)).toEqual({ ok: true });
   }, 30_000);
 
+  // Plain: 622 / 579 / 554 ms on Windows, 52 ms on WSL2; spawns processes.
   test("rejects a tampered diff, tree, failing outcome, or evidence digest — each derived, not trusted", async () => {
     const { repoDir, receipt } = await stageCandidate("receipt-tamper");
     const check = async (bad: CommitReceipt) => (await verifyCommitReceipt(git2(), repoDir, bad, true)).ok;
@@ -385,6 +393,7 @@ describe("trusted commit-receipt verification (section 7.4)", () => {
     expect(await check({ ...receipt, checkerOutcome: { ...receipt.checkerOutcome, evidenceDigest: digestOf("other") } })).toBe(false);
   }, 30_000);
 
+  // Plain: 733 / 679 / 666 ms on Windows, 55 ms on WSL2; spawns processes.
   test("rejects a published receipt whose assigned ref no longer points at the candidate", async () => {
     const { repoDir, receipt, base } = await stageCandidate("receipt-moved");
     expect(git(["update-ref", "refs/heads/assigned", base, receipt.candidateId], repoDir).code).toBe(0);

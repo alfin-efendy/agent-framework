@@ -23,6 +23,11 @@ import {
 } from "@afw/schemas";
 import { PHASE1_BASE_REVISION, phaseCommitsFromGit } from "./lib/review.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const repoRoot = path.resolve(import.meta.dir, "..", "..");
 const committedPath = path.join(repoRoot, "tests", "gate", "attestations", "producer-backfill.json");
 const inCi = process.env.CI === "true" || process.env.GITHUB_ACTIONS === "true";
@@ -83,11 +88,13 @@ describe("the attestation coverage check rejects every inexact attestation", () 
 });
 
 describe.skipIf(!hasGit && !inCi)("the committed producer attestation covers the Phase-1 history", () => {
+  // Plain: 32 / 33 / 32 ms on Windows, 2 ms on WSL2; spawns processes.
   test("the history is complete (never a shallow clone)", () => {
     expect(hasGit).toBe(true);
     expect(git(["rev-parse", "--is-shallow-repository"])).toBe("false");
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 217 / 224 / 247 ms on Windows, 86 ms on WSL2; spawns processes.
   test("every trailerless commit in the phase range is attested once, and every attested row is such a commit", () => {
     const raw = readFileSync(committedPath, "utf8");
     expect(JSON.parse(raw).phaseBase).toBe(PHASE1_BASE_REVISION);
@@ -97,15 +104,16 @@ describe.skipIf(!hasGit && !inCi)("the committed producer attestation covers the
     expect(attestationCoverageProblems(commits, backfill)).toEqual([]);
     // The producer set derives (never an unknown producer); it is at least one family.
     expect(producerFamiliesFromTrailers(commits, backfill).length).toBeGreaterThan(0);
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 209 / 216 / 221 ms on Windows, 78 ms on WSL2; spawns processes.
   test("removing any attested row makes the producer set unknown (the attestation is load-bearing)", () => {
     const backfill = parseProducerBackfill(readFileSync(committedPath, "utf8"));
     const commits = phaseCommitsFromGit(repoRoot, subject());
     for (const removed of backfill) {
       expect(() => producerFamiliesFromTrailers(commits, backfill.filter((row) => row !== removed))).toThrow(/no Produced-By-Family trailer/);
     }
-  });
+  }, BUDGET_30_S);
 
   test.skipIf(!process.env.AFW_WORK_ROOT)("the work-root copy, when placed, is byte-identical to the committed file", () => {
     const copy = path.join(process.env.AFW_WORK_ROOT!, "reviews", "producer-backfill.json");

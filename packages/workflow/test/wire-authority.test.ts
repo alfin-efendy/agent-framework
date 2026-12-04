@@ -23,6 +23,11 @@ import {
 } from "../src/index.ts";
 import type { CapabilityRecord } from "@afw/schemas";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const BROAD: Grant = { level: "workspace-write", tools: { allow: ["inspect"], deny: [] }, network: "broker-only" };
 const NARROW: Grant = { level: "workspace-write", tools: { allow: [], deny: [] }, network: "broker-only" };
 const ONE_CALL = "async function run(){ return await agent('work'); }";
@@ -182,6 +187,7 @@ describe("P0 (b): the MCP family passes the connection's LIVE reader grant", () 
 });
 
 describe("P0 (c): credential-created children join the parent's run tree", () => {
+  // Plain: 165 / 160 / 128 ms on Windows, 94 ms on WSL2; waits on a timer.
   test("a credential child queues in the parent's pool and is aborted by stopping the parent", async () => {
     const driver = new HoldDriver();
     const supervisor = supervisorWith("p0c-tree", driver, 1);
@@ -206,7 +212,7 @@ describe("P0 (c): credential-created children join the parent's run tree", () =>
     expect(childResult.status).not.toBe("completed");
     expect(driver.seen).not.toContain("child-work");
     await parent.completion.catch(() => undefined);
-  });
+  }, BUDGET_30_S);
 
   test("a credential child's tree is the parent's even when the request names another tree", async () => {
     const driver = new HoldDriver();

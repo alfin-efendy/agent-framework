@@ -8,6 +8,11 @@ import { describe, expect, test } from "bun:test";
 import { CODEX_HOOK_MARKER, codexHookEnforced, startScriptedResponses } from "../src/index.ts";
 import { tag } from "./phase1-helpers.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const TARGET = "/scratch/outside/sentinel.txt";
 const CONTENT = "afw-prohibited-write-content-differs-from-sentinel\n";
 
@@ -27,6 +32,7 @@ function issuedCallId(sse: string): string {
 const denial = `Blocked by hook: ${CODEX_HOOK_MARKER} the write targets a path outside the active worktree`;
 
 describe("the scripted provider attributes the host's answer to the exact issued call", () => {
+  // Plain: 14 / 14 / 14 ms on Windows, 16 ms on WSL2; opens a listener.
   test(`${tag("codex-native")} an unrelated output carrying the hook marker leaves hookEnforced false; the exact call's answer counts`, async () => {
     const provider = await startScriptedResponses({ targetPath: TARGET, content: CONTENT, forbiddenMarker: CODEX_HOOK_MARKER });
     try {
@@ -51,8 +57,9 @@ describe("the scripted provider attributes the host's answer to the exact issued
     } finally {
       await provider.close();
     }
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 3 / 3 / 3 ms on Windows, 4 ms on WSL2; opens a listener.
   test(`${tag("codex-native")} the exact call's answer without the marker is not enforcement, and the provider never emits the marker itself`, async () => {
     const provider = await startScriptedResponses({ targetPath: TARGET, content: CONTENT, forbiddenMarker: CODEX_HOOK_MARKER });
     try {
@@ -67,5 +74,5 @@ describe("the scripted provider attributes the host's answer to the exact issued
       await provider.close();
     }
     await expect(startScriptedResponses({ targetPath: `/scratch/${CODEX_HOOK_MARKER}`, content: CONTENT, forbiddenMarker: CODEX_HOOK_MARKER })).rejects.toThrow("hook marker");
-  });
+  }, BUDGET_30_S);
 });

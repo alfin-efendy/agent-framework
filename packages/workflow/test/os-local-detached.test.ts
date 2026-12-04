@@ -32,6 +32,15 @@ import { daemonAddressPath } from "../../../scripts/daemon-address.ts";
 import { freshWorkRoot } from "./helpers.ts";
 import { spawnPrivateFixture, waitForChild } from "./support/private-fixture.ts";
 
+// The wait for a detached daemon child's address file: the whole test that waits took at most 2.0 s plain, so
+// the former 10 s was under ten times what the wait can take.
+const DAEMON_FILE_MS = 30_000;
+
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const DAEMON = fileURLToPath(new URL("./_os-daemon.ts", import.meta.url));
 const CREATOR = fileURLToPath(new URL("./_os-creator.ts", import.meta.url));
 
@@ -57,7 +66,7 @@ function spawnFixture(fixture: string, args: string[], workRoot: string, input: 
 }
 
 async function waitForFile(file: string, child: ChildProcess, label: string): Promise<string> {
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + DAEMON_FILE_MS;
   while (Date.now() < deadline) {
     if (existsSync(file)) {
       const text = readFileSync(file, "utf8");
@@ -71,6 +80,7 @@ async function waitForFile(file: string, child: ChildProcess, label: string): Pr
 const req = (id: string, op: string, params: Record<string, unknown>): IpcRequest =>
   ({ protocol: IPC_PROTOCOL, id, op, params } as IpcRequest);
 
+// Plain: 3 / 3 / 4 ms on Windows, 3 ms on WSL2; opens a listener.
 test("the dialer refuses an endpoint without owner-only access before sending private data", async () => {
   const workRoot = freshWorkRoot("os-unverified");
   const address = process.platform === "win32"
@@ -97,7 +107,7 @@ test("the dialer refuses an endpoint without owner-only access before sending pr
   }
   expect(refused).toBe(true);
   expect(received).toBe(0);
-});
+}, BUDGET_30_S);
 
 function rawPrivate(value: unknown, lane = 1): Buffer {
   const body = Buffer.from(JSON.stringify(value));
@@ -107,6 +117,7 @@ function rawPrivate(value: unknown, lane = 1): Buffer {
   return Buffer.concat([header, body]);
 }
 
+// Plain: 917 / 940 / 935 ms on Windows, 389 ms on WSL2; dials a socket.
 test("native IPC accepts maximum public payloads and contains malformed or excess private frames", async () => {
   const transport = createOsLocalTransport();
   const address = (await transport.listen(async () => {
@@ -172,6 +183,7 @@ test("the OS receiver drops a reply containing a bearer from another connection 
   }
 });
 
+// Plain: 1455 / 1531 / 1468 ms on Windows, 2007 ms on WSL2; spawns processes, dials a socket, waits on a timer.
 test("a run created in one process is driven from a SECOND process over the real OS transport; id alone and another run's capability are denied", async () => {
   const workRoot = freshWorkRoot("os-detached");
   const addressFile = daemonAddressPath(workRoot);
@@ -292,4 +304,4 @@ test("a run created in one process is driven from a SECOND process over the real
     await client?.close();
     await transport.close();
   }
-}, 30_000);
+}, DAEMON_FILE_MS + 30_000);

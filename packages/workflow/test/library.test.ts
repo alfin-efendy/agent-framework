@@ -21,10 +21,16 @@ import type {
 import { progressCard, startDetachedSupervisor } from "./support/detached-supervisor.ts";
 import type { DetachedSupervisorFixture } from "./support/detached-supervisor.ts";
 
+// The default-budget sweep: a test or hook whose slowest plain duration (three runs on Windows, one on WSL2)
+// was 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit
+// budget of at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const cleanups: Array<() => Promise<void> | void> = [];
+// Hook budget: it closes every detached supervisor the test opened; the file's setup and hooks together took at most 39 ms plain on Windows and 4 ms on WSL2.
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-});
+}, BUDGET_30_S);
 function track(fixture: DetachedSupervisorFixture): DetachedSupervisorFixture {
   cleanups.push(() => fixture.close());
   return fixture;

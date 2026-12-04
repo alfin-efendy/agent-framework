@@ -33,6 +33,11 @@ import {
   launchDeclarationOf,
 } from "./helpers.ts";
 
+// The default-budget sweep: a test or hook whose slowest plain duration (three runs on Windows, one on WSL2)
+// was 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit
+// budget of at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 /** The own timeout of the bundled resolver script run with node. */
 const RESOLVER_CHILD_MS = 10_000;
 const REQUEST = { timeout: MCP_REQUEST_MS };
@@ -54,6 +59,7 @@ const PARITY_TEST_MS = RESOLVER_CHILD_MS + 2 * MCP_REQUEST_MS + 20_000;
 const REACH_TEST_MS = 5 * MCP_REQUEST_MS + 15_000;
 
 const open: Array<() => Promise<void>> = [];
+// Hook budget: it closes every MCP client and server process the test opened; the file's setup and hooks together took at most 164 ms plain on Windows and 55 ms on WSL2.
 afterEach(async () => {
   while (open.length > 0) {
     try {
@@ -62,7 +68,7 @@ afterEach(async () => {
       // ignore teardown errors
     }
   }
-});
+}, BUDGET_30_S);
 
 /** The structured evidence shape proof_catalog returns for an in-budget catalog. */
 interface CatalogEvidence {
@@ -73,6 +79,7 @@ interface CatalogEvidence {
 
 describe("all four catalog readers return byte-identical data on the committed targets", () => {
   for (const target of COMMITTED_TARGETS) {
+    // Plain (slowest of 2 cases: "opencode: runtime, bundled script, direct read and the MCP reader agree..."): 542 / 608 / 571 ms on Windows, 354 ms on WSL2; spawns processes, waits on a timer.
     test(
       `${target.id}: runtime, bundled script, direct read and the MCP reader agree byte for byte`,
       async () => {
@@ -137,6 +144,7 @@ describe("all four catalog readers return byte-identical data on the committed t
 
 describe("the three proof tools are reachable over each committed stdio declaration", () => {
   for (const target of COMMITTED_TARGETS) {
+    // Plain (slowest of 2 cases: "portable: proof_ping, proof_fail and proof_catalog answer over a real ..."): 293 / 330 / 305 ms on Windows, 331 ms on WSL2; spawns processes, waits on a timer.
     test(
       `${target.id}: proof_ping, proof_fail and proof_catalog answer over a real stdio child`,
       async () => {

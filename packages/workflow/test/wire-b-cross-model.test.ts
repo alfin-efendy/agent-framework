@@ -166,6 +166,7 @@ async function peerWriter(label: string, observedModel: string) {
 }
 
 describe("B1: a family-refused fenced writer publishes nothing", () => {
+  // Plain: 840 / 798 / 799 ms on Windows, 93 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("a writer whose observed family differs captures nothing; its assigned ref and the destination stay unchanged", async () => {
     const refused = await peerWriter("b1-writer-refused", "openai-b");
     expect(refused.result.value).toBeNull();
@@ -176,6 +177,7 @@ describe("B1: a family-refused fenced writer publishes nothing", () => {
     expect(() => refused.run.git(["rev-parse", "--verify", "refs/heads/integration"])).toThrow();
   }, 60_000);
 
+  // Plain: 4330 / 4240 / 4252 ms on Windows, 306 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("the agreeing control publishes and merges", async () => {
     const accepted = await peerWriter("b1-writer-accepted", "anthropic-a");
     expect(accepted.result.status).toBe("completed");

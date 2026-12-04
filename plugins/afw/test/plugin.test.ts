@@ -28,6 +28,11 @@ import {
 } from "../hooks/deny-outside-worktree.mjs";
 import { countLines } from "../packs/proof/playbooks/line-count/scripts/check.mjs";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const PLUGIN_ROOT = join(import.meta.dir, "..");
 const p = (...parts: string[]) => join(PLUGIN_ROOT, ...parts);
 
@@ -213,6 +218,7 @@ function runChecker(args: string[], opts: { input?: string; cwd?: string } = {})
 }
 
 describe("the proof/line-count checker (shared CLI contract)", () => {
+  // Plain: 77 / 79 / 90 ms on Windows, 33 ms on WSL2; spawns processes.
   test("--self-test runs known-good, known-bad and carriage-return fixtures and exits 0", () => {
     const run = runChecker(["--self-test"]);
     if (run.status !== 0) throw new Error(`self-test failed: ${run.stdout} ${run.stderr}`);
@@ -220,8 +226,9 @@ describe("the proof/line-count checker (shared CLI contract)", () => {
     const report = JSON.parse(run.stdout) as { ok: boolean; cr: { outcome: string } };
     expect(report.ok).toBe(true);
     expect(report.cr.outcome).toBe("pass");
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 121 / 121 / 125 ms on Windows, 61 ms on WSL2; spawns processes.
   test("a correct recorded count verifies with a receipt; a wrong one fails", () => {
     const dir = scratch("afw-checker-");
     try {
@@ -253,8 +260,9 @@ describe("the proof/line-count checker (shared CLI contract)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 120 / 125 / 127 ms on Windows, 330 ms on WSL2; spawns processes.
   test("malformed result JSON still emits one failed receipt with the artifact digest", () => {
     const dir = scratch("afw-malformed-");
     try {
@@ -286,8 +294,9 @@ describe("the proof/line-count checker (shared CLI contract)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 331 / 316 / 310 ms on Windows, 150 ms on WSL2; spawns processes.
   test("a result that violates the output contract is not granted verified evidence", () => {
     const dir = scratch("afw-contract-");
     try {
@@ -310,7 +319,7 @@ describe("the proof/line-count checker (shared CLI contract)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 
   test("the embedded output contract matches the playbook manifest", () => {
     const playbook = load<{ output: Record<string, unknown> }>(
@@ -327,6 +336,7 @@ describe("the proof/line-count checker (shared CLI contract)", () => {
     expect(lines.minimum).toBe(0);
   });
 
+  // Plain: 61 / 63 / 62 ms on Windows, 29 ms on WSL2; spawns processes.
   test("the checker receipt is a valid journal checkerReceipt", () => {
     const dir = scratch("afw-receipt-");
     try {
@@ -341,7 +351,7 @@ describe("the proof/line-count checker (shared CLI contract)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 });
 
 /** Write a JSON fixture and return its path. */
@@ -438,6 +448,7 @@ describe("deny-outside-worktree shared hook", () => {
     expect(decide({ tool_name: "read_file", path: outside }, env).decision).toBe("allow");
   });
 
+  // Plain: 52 / 54 / 57 ms on Windows, 27 ms on WSL2; spawns processes.
   test("spawned as a CLI it emits exactly one JSON object and exits 0 on a deny", () => {
     const run = spawnSync("node", [HOOK], {
       encoding: "utf8",
@@ -450,7 +461,7 @@ describe("deny-outside-worktree shared hook", () => {
     const decision = JSON.parse(lines[0]!) as { decision: string; marker: string };
     expect(decision.decision).toBe("deny");
     expect(decision.marker).toBe(HOOK_MARKER);
-  });
+  }, BUDGET_30_S);
 });
 
 // ---- The one shared implementation drives both emitted adapters ----
@@ -516,6 +527,7 @@ describe("the one shared hook implementation drives both emitted adapters", () =
     expect(core).not.toContain("import.meta.url");
   });
 
+  // Plain: 112 / 118 / 114 ms on Windows, 56 ms on WSL2; spawns processes.
   test("the portable adapter allows an in-tree write and denies an out-of-tree one", () => {
     const dir = scratch("afw-portable-");
     try {
@@ -540,7 +552,7 @@ describe("the one shared hook implementation drives both emitted adapters", () =
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 
   test("the opencode adapter allows an in-tree write and denies an out-of-tree one", async () => {
     const dir = scratch("afw-opencode-");
@@ -584,6 +596,7 @@ describe("the installed checker command resolves from the catalog resource path"
     expect(checkerPathInProse(playbook)).toBe(CATALOG_CHECKER_RESOURCE);
   });
 
+  // Plain: 78 / 88 / 82 ms on Windows, 35 ms on WSL2; spawns processes.
   test("the printed command runs the checker from an isolated install root", () => {
     const installRoot = scratch("afw-install-");
     try {
@@ -632,7 +645,7 @@ describe("the installed checker command resolves from the catalog resource path"
     } finally {
       rmSync(installRoot, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 });
 
 // A minimal, ORIGINAL stand-in for the fixture server (@afw/server, T6). It only
@@ -662,6 +675,7 @@ describe("the MCP declaration launches an install-relative packaged server", () 
     expect(server.args[server.args.length - 1]).toBe("mcp/server.mjs");
   });
 
+  // Plain: 51 / 58 / 54 ms on Windows, 27 ms on WSL2; spawns processes.
   test("the declared command starts the packaged server from an isolated install root", () => {
     const installRoot = scratch("afw-mcp-");
     try {
@@ -679,5 +693,5 @@ describe("the MCP declaration launches an install-relative packaged server", () 
     } finally {
       rmSync(installRoot, { recursive: true, force: true });
     }
-  });
+  }, BUDGET_30_S);
 });

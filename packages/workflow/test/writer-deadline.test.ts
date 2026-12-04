@@ -23,8 +23,16 @@ import {
   type DeadlineWriterBehavior,
 } from "../../../tests/fixtures/git-double/writer-deadline-run.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_60_S = 60_000;
+const BUDGET_90_S = 90_000;
+const BUDGET_300_S = 300_000;
+
 const SCOPE = [{ path: "answer.txt", kinds: ["add"] }, { path: "partial.txt", kinds: ["add"] }];
 
+// Plain: 7254 / 6959 / 6763 ms on Windows, 528 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("concurrent writers with overlapping scopes capture and merge only their own files", async () => {
   const run = makeDeadlineRun("parallel-private", { writers: {
     first: { mode: "settle", early: { "answer.txt": "first\n" }, value: "first" },
@@ -63,7 +71,7 @@ test.if(HAVE_GIT)("concurrent writers with overlapping scopes capture and merge 
     expect(merged.merged).toBe(true);
     expect(run.pathsAt(`integration-${opId}`)).toEqual([file, "seed.txt"]);
   }
-}, 30_000);
+}, BUDGET_90_S);
 
 function writers(mode: "best-effort" | "witnessed-exit", extra: Partial<DeadlineWriterBehavior> = {}): Record<string, DeadlineWriterBehavior> {
   return {
@@ -87,6 +95,7 @@ async function runDeadline(label: string, mode: "best-effort" | "witnessed-exit"
   return { run, result, token, slowOp: `${result.runId}-call-0`, succOp: `${result.runId}-call-1` };
 }
 
+// Plain: 1632 / 1447 / 1368 ms on Windows, 282 ms on WSL2; spawns processes, waits on a timer.
 test.if(HAVE_GIT)("restart preserves a clean pending writer until a witness permits inspection", async () => {
   const run = makeDeadlineRun("pending-restart", { writers: { slow: { mode: "best-effort" } } });
   const options = writeOptions(SCOPE);
@@ -110,6 +119,7 @@ test.if(HAVE_GIT)("restart preserves a clean pending writer until a witness perm
   expect(existsSync(checkout)).toBe(false);
 }, 30_000);
 
+// Plain: 5656 / 5357 / 5200 ms on Windows, 519 ms on WSL2; spawns processes, waits on a timer.
 test.if(HAVE_GIT)("best-effort writer: revoked at the deadline, late result refused, pending until the exit witness, then quarantined and retired; the successor gets a fresh checkout", async () => {
   const { run, result, token, slowOp, succOp } = await runDeadline("be", "best-effort");
   expect(result.status).toBe("completed");
@@ -161,8 +171,9 @@ test.if(HAVE_GIT)("best-effort writer: revoked at the deadline, late result refu
   expect(resumed.status).toBe("completed");
   expect(resumed.value).toEqual({ a: null, b: "four" });
   expect(run.driver.checkouts.size).toBe(2);
-}, 30_000);
+}, BUDGET_60_S);
 
+// Plain: 3616 / 3762 / 3745 ms on Windows, 396 ms on WSL2; spawns processes, waits on a timer.
 test.if(HAVE_GIT)("witnessed-exit writer: confirmed termination proceeds to inspection immediately at the deadline", async () => {
   const { run, result, slowOp, succOp } = await runDeadline("wx", "witnessed-exit");
   expect(result.status).toBe("completed");
@@ -178,8 +189,9 @@ test.if(HAVE_GIT)("witnessed-exit writer: confirmed termination proceeds to insp
   expect(run.driver.checkouts.get(succOp)).not.toBe(run.driver.checkouts.get(slowOp));
   const tip = run.assignedTip(result.runId, succOp);
   expect(run.pathsAt(tip)).toEqual(["answer.txt", "seed.txt"]);
-}, 30_000);
+}, BUDGET_60_S);
 
+// Plain: 1950 / 2158 / 1923 ms on Windows, 324 ms on WSL2; spawns processes, waits on a timer.
 test.if(HAVE_GIT)("late inspection refuses a credential marker before writing a Git object", async () => {
   const marker = ["fixture", "private", "marker"].join("-");
   const bytes = marker + "\n";
@@ -200,6 +212,7 @@ test.if(HAVE_GIT)("late inspection refuses a credential marker before writing a 
   expect(spawnSync("git", ["cat-file", "-e", oid], { cwd: run.repo }).status).not.toBe(0);
 }, 30_000);
 
+// Plain: 1056 / 961 / 827 ms on Windows, 129 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("a stop revokes a live writer under the lock; its later result is refused and never published", async () => {
   const run = makeDeadlineRun("stop", { writers: { slow: { mode: "best-effort", early: { "partial.txt": "p\n" }, late: { "answer.txt": "late\n" } } } });
   let token = "";
@@ -222,6 +235,7 @@ test.if(HAVE_GIT)("a stop revokes a live writer under the lock; its later result
   expect(refusals.every((r) => r.refused)).toBe(true);
 }, 30_000);
 
+// Plain: 1008 / 876 / 769 ms on Windows, 85 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("stop crossing checkout preparation prevents writer dispatch", async () => {
   const entered = Promise.withResolvers<void>();
   const resumePrep = Promise.withResolvers<void>();
@@ -247,6 +261,7 @@ test.if(HAVE_GIT)("stop crossing checkout preparation prevents writer dispatch",
   expect(run.runRows(runId).some((row) => row.kind === "dispatch")).toBe(false);
 }, 30_000);
 
+// Plain: 3303 / 3369 / 3224 ms on Windows, 2246 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("stop surfaces failure to acquire the commit journal lock", async () => {
   const run = makeDeadlineRun("stop-locked", { writers: { hold: { mode: "best-effort" } } });
   const created = Promise.withResolvers<{ runId: string; runCapability: string }>();
@@ -264,8 +279,9 @@ test.if(HAVE_GIT)("stop surfaces failure to acquire the commit journal lock", as
     await run.supervisor.stop(runId, runCapability);
     await completion;
   }
-}, 30_000);
+}, BUDGET_60_S);
 
+// Plain: 3761 / 3611 / 2988 ms on Windows, 223 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("stop reconciles an applied CAS before revoking the attempt", async () => {
   const run = makeDeadlineRun("stop-before-publication", { writers: { write: { mode: "settle", early: { "answer.txt": "four\n" } } } });
   const applied = Promise.withResolvers<void>();
@@ -299,7 +315,7 @@ test.if(HAVE_GIT)("stop reconciles an applied CAS before revoking the attempt", 
   } finally {
     spy.mockRestore();
   }
-}, 30_000);
+}, BUDGET_60_S);
 
 // The writer's own deadline in the next test. The test proves what happens when the
 // deadline passes WHILE the checker runs, so the checker must be entered before it passes;
@@ -318,6 +334,7 @@ const CHECKER_DEADLINE_MS = 25_000;
 // Windows host it took up to 28.9 s, 13.9 s of it outside the deadline.
 const CHECKER_DEADLINE_TEST_MS = CHECKER_DEADLINE_MS + 95_000;
 
+// Plain: 27093 / 27133 / 27099 ms on Windows, 25186 ms on WSL2; spawns processes, waits on a timer.
 test.if(HAVE_GIT)("the writer deadline covers checker work and returns before cancellation completes", async () => {
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<ReturnType<typeof passResult>>();
@@ -341,4 +358,4 @@ test.if(HAVE_GIT)("the writer deadline covers checker work and returns before ca
     finish.resolve(passResult({ checked: true }));
     cancelled.resolve();
   }
-}, CHECKER_DEADLINE_TEST_MS);
+}, BUDGET_300_S);

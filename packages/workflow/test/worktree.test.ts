@@ -14,6 +14,11 @@ import * as path from "node:path";
 import { freshWorkRoot, suitesRoot, syntheticPath } from "./helpers.ts";
 import { WorktreeManager, RealGitRunner } from "../src/index.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 function gitAvailable(): boolean {
   try {
     execFileSync("git", ["--version"], { stdio: "ignore" });
@@ -103,6 +108,7 @@ describe.skipIf(!HAVE_GIT)("worktree manager (temporary real git repository)", (
     return { repoDir, head };
   }
 
+  // Plain: 666 / 577 / 598 ms on Windows, 73 ms on WSL2; spawns processes.
   test("cuts a fresh worktree from the trusted base with -b, and removes only when clean", async () => {
     const { repoDir, head } = initRepo();
     const manager = new WorktreeManager(new RealGitRunner());
@@ -123,8 +129,9 @@ describe.skipIf(!HAVE_GIT)("worktree manager (temporary real git repository)", (
     expect(await manager.isClean(created.binding.path)).toBe(true);
     expect(await manager.remove(repoDir, created.binding.path)).toBe(true);
     expect(existsSync(created.binding.path)).toBe(false);
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 1882 / 1537 / 1553 ms on Windows, 130 ms on WSL2; spawns processes.
   test("reopens retained Git objects after removal and reattaches the assigned branch on demand", async () => {
     const { repoDir } = initRepo();
     const manager = new WorktreeManager(new RealGitRunner());
@@ -141,6 +148,7 @@ describe.skipIf(!HAVE_GIT)("worktree manager (temporary real git repository)", (
     expect(await manager.remove(repoDir, created.binding.path)).toBe(true);
   }, 30_000);
 
+  // Plain: 744 / 588 / 643 ms on Windows, 64 ms on WSL2; spawns processes.
   test("surfaces Git errors when a clean worktree cannot be removed", async () => {
     const { repoDir } = initRepo();
     const manager = new WorktreeManager(new RealGitRunner());
@@ -155,6 +163,7 @@ describe.skipIf(!HAVE_GIT)("worktree manager (temporary real git repository)", (
     expect(await manager.remove(repoDir, checkout)).toBe(true);
   }, 30_000);
 
+  // Plain: 772 / 573 / 607 ms on Windows, 62 ms on WSL2; spawns processes.
   test("settlement-time confinement reads the actual changed paths and confirms containment", async () => {
     const { repoDir } = initRepo();
     const manager = new WorktreeManager(new RealGitRunner());
@@ -189,6 +198,7 @@ describe.skipIf(!HAVE_GIT)("worktree manager (temporary real git repository)", (
     expect(settlement.offending).toEqual([]);
   }, 30_000);
 
+  // Plain: 1356 / 1014 / 1048 ms on Windows, 89 ms on WSL2; spawns processes.
   test("rejects an altered binding or a different checkout at the recorded path", async () => {
     const { repoDir } = initRepo();
     const manager = new WorktreeManager(new RealGitRunner());

@@ -322,6 +322,7 @@ describe("the native adapter's wire record (Claude Code, Codex)", () => {
     }
   });
 
+  // Plain: 768 / 785 / 870 ms on Windows, 700 ms on WSL2.
   test("(c) a bounded record that dropped attempts cannot prove a zero count", async () => {
     const { driver } = claude(() => claudeTurn());
     for (let index = 0; index <= WIRE_LOG_CAPACITY; index += 1) {

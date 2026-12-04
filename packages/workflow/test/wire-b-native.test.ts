@@ -16,6 +16,11 @@ import { OFFLINE_REVISION, confinedLauncher } from "./_confined-doubles.ts";
 import { Supervisor, readOnlyGrant, type Grant } from "../src/index.ts";
 import type { ConfinedWorkerLauncher } from "../src/supervisor/confined-dispatch.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 // A read-only step: the native adapter is a fenced-capture writer only under a write grant.
 const READ: Grant = readOnlyGrant();
 const HOST = process.platform === "win32" ? "windows" : "linux";
@@ -64,6 +69,7 @@ const call = (effort: string) =>
   `async function run(){ return await agent('count the files', { model: '${MODEL}', effort: '${effort}' }); }`;
 
 describe("B3: a shipping native adapter through the Supervisor on the confined path", () => {
+  // Plain: 207 / 196 / 193 ms on Windows, 71 ms on WSL2; opens a listener.
   test("with valid operator-supplied route evidence the worker is opened exactly once and the call settles", async () => {
     const { fixture, supervisor, established } = scenario("b3-valid");
     const result = await supervisor.run({ script: call("medium"), scriptId: "b3", args: null, driverId: "claude-cli",
@@ -73,7 +79,7 @@ describe("B3: a shipping native adapter through the Supervisor on the confined p
     expect(fixture.opened[0]!.descriptor.executable).toBe("claude");
     expect(result.status).toBe("completed");
     expect(result.value).toBe("native-ok");
-  });
+  }, BUDGET_30_S);
 
   test("an unsupported setting is refused before establishment: zero establishments, zero opens", async () => {
     const { fixture, supervisor, established } = scenario("b3-unsupported");

@@ -37,6 +37,11 @@ import {
   type FakeAcpMode,
 } from "../../fixtures/fake-harness/transports.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 function suiteRoot(): string {
   // Resolve through the validated bootstrap resolver so every suite observation,
   // scripted-responses file and ACP session-state file lands UNDER the external
@@ -119,6 +124,7 @@ async function runAcp(
 }
 
 describe("runtime fixture slice via fake harness CLIs — claude-cli (native terminal)", () => {
+  // Plain: 736 / 704 / 730 ms on Windows, 766 ms on WSL2; spawns processes.
   test("F2/F3 via the fake claude CLI: schema-less decodes terminal text; schema decodes structured_output", async () => {
     const good = await runClaude(
       "claude-good",
@@ -171,10 +177,11 @@ describe("runtime fixture slice via fake harness CLIs — claude-cli (native ter
     // WOULD have accepted it. Requiring `native-decode-failed` is therefore a real
     // detector of scraping, not an assertion that passes because the text was invalid.
     expect(validateAgainstAuthorSchema(TEXT_SCHEMA, { text: "scraped-decoy" }).ok).toBe(true);
-  });
+  }, BUDGET_30_S);
 });
 
 describe("runtime fixture slice via fake harness CLIs — acp-generic (run/step/attempt result tool)", () => {
+  // Plain: 713 / 682 / 685 ms on Windows, 367 ms on WSL2; spawns processes.
   test("accepted closed payload: the fake agent submits { runId, stepId, attemptId, result } and it settles", async () => {
     const good = await runAcp(
       "acp-good",
@@ -229,8 +236,9 @@ describe("runtime fixture slice via fake harness CLIs — acp-generic (run/step/
     expect(broken.result.value).toBe("null");
     // The broken run never advertised the tool in session/new either (no install).
     expect(broken.transport.events[0]).toContain("injected=<none>");
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 750 / 722 / 735 ms on Windows, 360 ms on WSL2; spawns processes.
   test("a stale / superseded submission is rejected; assistant text without a submission fails", async () => {
     // The guarantee (shared): the attempt settles as a value with a receipt.
     const settlesToValue = (r: CliRef): boolean => {
@@ -263,10 +271,11 @@ describe("runtime fixture slice via fake harness CLIs — acp-generic (run/step/
     expect(settles(textOnly.records)[0]!.failure?.code).toBe("result-tool-missing-submission");
     expect(stale.result.value).toBe("null");
     expect(textOnly.result.value).toBe("null");
-  });
+  }, BUDGET_30_S);
 });
 
 describe("worker env is built from an explicit allow-list, not the whole parent env (safety non-blocking #2)", () => {
+  // Plain: 39 / 42 / 46 ms on Windows, 13 ms on WSL2; spawns processes.
   test("a synthetic secret in the parent/supervisor env does NOT reach the spawned child; launch essentials and the run-scoped credential DO", async () => {
     const probeDir = freshWorkRoot("env-probe");
     // A probe child that reports exactly which env values it can see. It is spawned
@@ -311,7 +320,7 @@ describe("worker env is built from an explicit allow-list, not the whole parent 
     } finally {
       delete process.env.AFW_TEST_SYNTHETIC_SECRET;
     }
-  });
+  }, BUDGET_30_S);
 });
 
 /** Write a scripted-responses file for the fake claude CLI under the suite root. */

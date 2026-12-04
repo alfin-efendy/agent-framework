@@ -9,6 +9,15 @@ import type { JournalRecord } from "@afw/schemas";
 import { Supervisor, recordsOfKind } from "../src/index.ts";
 import { freshWorkRoot, loadCheckedBlob, workspaceWriteGrant } from "./helpers.ts";
 
+// The wait for the origin child's stage marker: the slowest plain wait took 750 ms on Windows, so the former
+// 5 s was under ten times it.
+const EFFECT_STAGE_MS = 30_000;
+
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const CHILD_SCRIPT = fileURLToPath(new URL("./_effect-crash-child.ts", import.meta.url));
 
 function readJournal(runDir: string): JournalRecord[] {
@@ -20,6 +29,7 @@ for (const scenario of [
   { when: "before-receipt", resolution: "blocked", status: "blocked" },
   { when: "after-receipt", resolution: "done", status: "completed" },
 ] as const) {
+  // Plain (slowest of 2 cases: "kill a live origin before-receipt and recover without re-..."): 746 / 742 / 760 ms on Windows, 798 ms on WSL2; spawns processes.
   test(`kill a live origin ${scenario.when} and recover without re-dispatch`, async () => {
     const workRoot = freshWorkRoot(`effect-${scenario.when}`);
     const runId = "run-0001";
@@ -43,7 +53,7 @@ for (const scenario of [
       origin.once("exit", (code, signal) => resolve({ code, signal }));
     });
     try {
-      const deadline = Date.now() + 5_000;
+      const deadline = Date.now() + EFFECT_STAGE_MS;
       let stage: string | undefined;
       while (Date.now() < deadline && origin.exitCode === null && origin.signalCode === null) {
         if (existsSync(marker)) stage = readFileSync(marker, "utf8");
@@ -91,5 +101,5 @@ for (const scenario of [
     expect(recordsOfKind(recovered, "dispatch")).toEqual(recordsOfKind(crashed, "dispatch"));
     expect(recordsOfKind(recovered, "reconcile").map(({ opId, resolution }) => ({ opId, resolution })))
       .toEqual([{ opId: effectOp, resolution: scenario.resolution }]);
-  }, 15_000);
+  }, EFFECT_STAGE_MS + 30_000);
 }

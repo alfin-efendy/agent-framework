@@ -26,6 +26,11 @@ import {
   writerReaderDriver,
 } from "./record-journals.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 type Recording = Awaited<ReturnType<typeof recordCase>>;
 const call0 = `${FIXED_RUNID}-call-0`;
 const call1 = `${FIXED_RUNID}-call-1`;
@@ -48,6 +53,7 @@ function resumer(origin: Recording, label: string) {
 }
 
 describe("strict-prefix replay against recorded journals (fake driver, offline)", () => {
+  // Plain: 1117 / 1146 / 1203 ms on Windows, 508 ms on WSL2; spawns processes.
   test("the zero-repeat recordings stop after settling call-0", async () => {
     const current = await recordCase("interrupted");
     const previous = await recordCase("interrupted-old");
@@ -74,6 +80,7 @@ describe("strict-prefix replay against recorded journals (fake driver, offline)"
     }
   }, 30_000);
 
+  // Plain: 1622 / 1607 / 1578 ms on Windows, 223 ms on WSL2; spawns processes.
   test("two independent resumes admit one owner; only a changed driver repeats call-0", async () => {
     // A changed driver re-runs call-0 under a NEW authorization, which spec 6.1 (Input
     // identity: "A new authorization issues a distinct id") gives a distinct dispatch
@@ -112,11 +119,12 @@ describe("strict-prefix replay against recorded journals (fake driver, offline)"
     }
   }, 30_000);
 
+  // Plain: 515 / 498 / 498 ms on Windows, 71 ms on WSL2; spawns processes.
   test("the changed-writer references match a fresh recording and the documented driver change", async () => {
     const origin = await recordCase("full");
     expectReference(origin, "changed-writer/good");
     expectReference({ ...origin, records: tamperDriverVersion(origin.records) }, "changed-writer/bad");
-  });
+  }, BUDGET_30_S);
 
   async function runReplay(origin: Recording, variant: "good" | "bad", script: string, runId: string) {
     const { workRoot, repoDir, git } = origin;
@@ -132,6 +140,7 @@ describe("strict-prefix replay against recorded journals (fake driver, offline)"
     return { value: result.value, dispatched: driver.dispatchedOpIds() };
   }
 
+  // Plain: 1560 / 1510 / 1580 ms on Windows, 220 ms on WSL2; spawns processes.
   test("changing only the writer re-dispatches the writer and reader; the reader observes its new value", async () => {
     const origin = await recordCase("full");
     expect(await runReplay(origin, "good", WRITER_READER_CHANGED, "cw-good")).toEqual({
@@ -145,6 +154,7 @@ describe("strict-prefix replay against recorded journals (fake driver, offline)"
     });
   }, 30_000);
 
+  // Plain: 1569 / 1569 / 1679 ms on Windows, 216 ms on WSL2; spawns processes.
   test("both faults retain the checked artifact on the assigned branch; only the later fault leaves a receipt", async () => {
     const bytes = Buffer.from("alpha\nbeta\ngamma\n");
     for (const fault of ["effect-after", "effect-before"] as const) {
@@ -183,6 +193,7 @@ describe("strict-prefix replay against recorded journals (fake driver, offline)"
     }
   }, 30_000);
 
+  // Plain: 2146 / 2218 / 2204 ms on Windows, 279 ms on WSL2; spawns processes.
   test("a fresh supervisor reconciles the after-receipt fault as done and the before-receipt fault as blocked with zero dispatches", async () => {
     for (const fault of ["effect-after", "effect-before"] as const) {
       const origin = await recordCase(fault);

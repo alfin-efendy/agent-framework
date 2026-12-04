@@ -37,8 +37,14 @@ import {
   suiteDir,
 } from "./fixtures.ts";
 
+// The default-budget sweep: a test or hook whose slowest plain duration (three runs on Windows, one on WSL2)
+// was 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit
+// budget of at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const toClose: Array<{ close(): Promise<void> }> = [];
 
+// Hook budget: it closes every client and server the test opened; the file's setup and hooks together took at most 4 ms plain on Windows and 2 ms on WSL2.
 afterEach(async () => {
   while (toClose.length > 0) {
     try {
@@ -47,7 +53,7 @@ afterEach(async () => {
       // ignore teardown errors
     }
   }
-});
+}, BUDGET_30_S);
 
 /** Connect a client to an app over a linked in-memory transport pair. */
 async function connect(

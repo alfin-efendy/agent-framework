@@ -50,8 +50,14 @@ import {
 import { FIXTURE_PLUGIN_DIR, makeTempDir } from "./helpers.ts";
 import { fakeEnv, fakeHarness, recordingScript, scratchEnvFor, tag } from "./phase1-helpers.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const temp = makeTempDir("phase1-installs-");
-afterAll(() => temp.dispose());
+// Hook budget: it removes the file's scratch tree; the file's setup and hooks together took at most 174 ms plain on Windows and 68 ms on WSL2.
+afterAll(() => temp.dispose(), BUDGET_30_S);
 const generated = generate({ sourceDir: FIXTURE_PLUGIN_DIR, outDir: join(temp.dir, "out") });
 const rootOf = (id: string) => generated.targets.find((t) => t.id === id)!.root;
 let counter = 0;
@@ -73,6 +79,7 @@ describe("the Codex installs", () => {
     expect(readFileSync(join(dir, "plugins", "afw", "plugin.json"), "utf8")).toBe(readFileSync(join(rootOf("portable"), "plugin.json"), "utf8"));
   });
 
+  // Plain: 146 / 147 / 158 ms on Windows, 27 ms on WSL2; spawns processes.
   test(`${tag("codex-portable-install")} install adds the marketplace then adds and enables the plugin (recording double)`, async () => {
     const dir = fresh("codex-install");
     const fake = join(dir, "bin");
@@ -88,8 +95,9 @@ else console.log(JSON.stringify({ pluginId: argv[2], name: "afw", installedPath:
     const outcome = await installIntoCodex({ staged, env, cwd: dir });
     expect(outcome.status).toBe("installed");
     expect(logLines(log)).toEqual([["plugin", "marketplace", "add", staged.marketplaceRoot, "--json"], ["plugin", "add", "afw@afw-local", "--json"]]);
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 146 / 157 / 149 ms on Windows, 41 ms on WSL2; spawns processes.
   test(`${tag("codex-portable-install")} a failed or mis-identified install is a failure, an absent host is absent`, async () => {
     const dir = fresh("codex-fail");
     const fake = join(dir, "bin");
@@ -101,7 +109,7 @@ else console.log(JSON.stringify({ pluginId: "other@elsewhere", installedPath: "x
     expect(wrong.status).toBe("failed");
     const absent = await installIntoCodex({ staged, env: scratchEnvFor("codex", join(dir, "home2"), join(dir, "empty")), cwd: dir });
     expect(absent.status).toBe("absent");
-  });
+  }, BUDGET_30_S);
 });
 
 /** A structural app-server double for the trust step. */
@@ -175,6 +183,7 @@ describe("the Hermes install and install scanner", () => {
     expect(interpretHermesValidate(2, report([{ name: "security scan", ok: true }])).status).toBe("rejected");
   });
 
+  // Plain: 72 / 74 / 71 ms on Windows, 24 ms on WSL2; spawns processes.
   test(`${tag("hermes-install-scanner")} runs the host's validation with JSON output over the root (recording double); absent is absent`, async () => {
     const dir = fresh("hermes-scan");
     const fake = join(dir, "bin");
@@ -184,7 +193,7 @@ describe("the Hermes install and install scanner", () => {
     expect(outcome.status).toBe("clean");
     expect(logLines(log)).toEqual([["plugins", "validate", rootOf("hermes"), "--json"]]);
     expect((await runHermesInstallScanner({ root: rootOf("hermes"), env: scratchEnvFor("hermes", join(dir, "home2"), join(dir, "none")), cwd: dir })).status).toBe("absent");
-  });
+  }, BUDGET_30_S);
 });
 
 describe("the Cursor, Copilot CLI, Antigravity and Pi installs", () => {
@@ -213,6 +222,7 @@ describe("the Cursor, Copilot CLI, Antigravity and Pi installs", () => {
     expect(cursorGenericAcpWithheldOn({ [CURSOR_GENERIC_ACP_PATH.peer]: "codex" })).toBeUndefined();
   });
 
+  // Plain: 81 / 82 / 81 ms on Windows, 24 ms on WSL2; spawns processes.
   test(`${tag("copilot-cli-portable-install")} Copilot CLI installs from the local path under an isolated home; absent is absent`, async () => {
     const dir = fresh("copilot");
     const fake = join(dir, "bin");
@@ -225,8 +235,9 @@ describe("the Cursor, Copilot CLI, Antigravity and Pi installs", () => {
     expect(ok.status).toBe("installed");
     expect(logLines(log)).toEqual([["plugin", "install", rootOf("portable")]]);
     expect((await installIntoCopilot({ targetRoot: rootOf("portable"), env: scratchEnvFor("copilot", join(dir, "home2"), join(dir, "none")), cwd: dir })).status).toBe("absent");
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 65 / 67 / 66 ms on Windows, 17 ms on WSL2; spawns processes.
   test(`${tag("antigravity-loader")} Antigravity installs from the local directory, and the host's strict validation fails on any finding`, async () => {
     const dir = fresh("agy");
     const fake = join(dir, "bin");
@@ -238,8 +249,9 @@ describe("the Cursor, Copilot CLI, Antigravity and Pi installs", () => {
     expect(interpretAntigravityValidate(0, JSON.stringify({ findings: [{ severity: "warning", file: "x", message: "never loaded" }] })).status).toBe("invalid");
     expect(interpretAntigravityValidate(1, JSON.stringify({ findings: [{ severity: "error", file: "plugin.json", message: "bad" }] })).status).toBe("invalid");
     expect(interpretAntigravityValidate(0, "garbage").status).toBe("invalid");
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 88 / 101 / 66 ms on Windows, 14 ms on WSL2; spawns processes.
   test(`${tag("pi-loader")} Pi installs the local package into an isolated agent directory (recording double)`, async () => {
     const dir = fresh("pi");
     const fake = join(dir, "bin");
@@ -248,13 +260,14 @@ describe("the Cursor, Copilot CLI, Antigravity and Pi installs", () => {
     const agentDir = join(dir, "agent");
     expect((await installIntoPi({ targetRoot: rootOf("pi"), agentDir, env: scratchEnvFor("pi", join(dir, "home"), fake, { FAKE_LOG: log }), cwd: dir })).status).toBe("installed");
     expect(logLines(log)).toEqual([["install", rootOf("pi"), "--agent-dir", agentDir]]);
-  });
+  }, BUDGET_30_S);
 });
 
 /** The command a leg's host is started by. */
 const commandOf = (host: string) => (host === "antigravity" ? "agy" : host === "cursor" ? "cursor-agent" : host);
 
 describe("generic classification (untagged: never inventory coverage)", () => {
+  // Plain: 202 / 203 / 225 ms on Windows, 43 ms on WSL2; spawns processes.
   test("a resolved host is present only when its version probe succeeds; a resolved but broken host is broken, naming the failed fact; an empty PATH is absent", async () => {
     const dir = fresh("detect");
     const doubles = {
@@ -268,7 +281,7 @@ describe("generic classification (untagged: never inventory coverage)", () => {
     expect(await probe(join(dir, "failing"))).toEqual({ status: "broken", fact: "hostx --version exited 1" });
     expect(await probe(join(dir, "unparseable"))).toEqual({ status: "broken", fact: "hostx --version answered no parseable version" });
     expect(await probe(join(dir, "none"))).toEqual({ status: "absent" });
-  });
+  }, BUDGET_30_S);
 
   test("every leg is unsupported on exactly one item when its host is absent, and never records a fact", async () => {
     const empty = fresh("no-hosts");
@@ -285,6 +298,7 @@ describe("generic classification (untagged: never inventory coverage)", () => {
     }
   });
 
+  // Plain: 474 / 540 / 486 ms on Windows, 126 ms on WSL2; spawns processes.
   test("every leg whose host resolves but whose version probe fails is failed, naming the fact — never unsupported", async () => {
     for (const leg of PHASE1_LIVE_LEGS) {
       const fake = fresh(`broken-${leg.host}`);

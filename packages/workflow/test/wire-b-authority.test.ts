@@ -20,6 +20,7 @@ function supervisorFor(label: string, held = heldDriver()) {
 }
 
 describe("N2: verified-set membership is rechecked under the merge lock", () => {
+  // Plain: 3881 / 3523 / 3660 ms on Windows, 265 ms on WSL2; spawns processes.
   test.if(HAVE_GIT)("an assigned ref moved between the selection and the locked publication refuses the merge", async () => {
     const run = makeWriterRun("wb-n2", { writers: { write: { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "written" } } });
     const result = await run.supervisor.run({ script: writeScript("write", [{ path: "answer.txt", kinds: ["add"] }]), scriptId: "n2",

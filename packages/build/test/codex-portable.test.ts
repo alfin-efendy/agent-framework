@@ -49,8 +49,14 @@ import {
 import { FIXTURE_PLUGIN_DIR, makeTempDir } from "./helpers.ts";
 import { callsOf, fakeEnv, fakeHarness, isolationFaults, recordingHost, recordingScript, tag } from "./phase1-helpers.ts";
 
+// The default-budget sweep: a test or hook whose slowest plain duration (three runs on Windows, one on WSL2)
+// was 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit
+// budget of at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const temp = makeTempDir("codex-portable-");
-afterAll(() => temp.dispose());
+// Hook budget: it removes the file's scratch tree; the file's setup and hooks together took at most 193 ms plain on Windows and 81 ms on WSL2.
+afterAll(() => temp.dispose(), BUDGET_30_S);
 let counter = 0;
 const fresh = (label: string) => {
   const dir = join(temp.dir, `${label}-${counter++}`);
@@ -112,6 +118,7 @@ describe("no pinned Codex means no decision; the probe runs isolated", () => {
     expect(outcome).toEqual(expect.objectContaining({ status: "unsupported", prerequisites: ["harness.codex.version-pinned"] }));
   });
 
+  // Plain: 302 / 288 / 307 ms on Windows, 75 ms on WSL2; spawns processes.
   test(`${tag("codex-portable-install")} a pinned but absent, or differently versioned, Codex is unsupported on harness.codex.installed; a broken one fails naming the fact`, async () => {
     const dir = fresh("prereq");
     const absent = await codexDecisionPrerequisites({ pins: pinned("9.9.9"), sourceEnv: fakeEnv(join(dir, "none")), scratchDir: fresh("probe") });
@@ -135,6 +142,7 @@ describe("no pinned Codex means no decision; the probe runs isolated", () => {
     expect(existsSync(join(codexPortableDir(workRoot, "c".repeat(40)), "decision.json"))).toBe(false);
   }, PREREQUISITE_TEST_MS);
 
+  // Plain: 70 / 69 / 70 ms on Windows, 15 ms on WSL2; spawns processes.
   test(`${tag("codex-portable-install")} the version probe already sees an explicit CODEX_HOME and redirected homes inside the scratch directory`, async () => {
     const fake = fresh("probe-bin");
     const log = recordingHost(fake, "codex", `console.log("codex-cli 9.9.9");`);
@@ -242,6 +250,7 @@ const readerFor = (workRoot: string, over: { expected?: CodexPortableExpectation
 });
 
 describe("the install-run witness rests on the runner's independent receipt", () => {
+  // Plain: 619 / 538 / 576 ms on Windows, 93 ms on WSL2; spawns processes.
   test(`${tag("codex-portable-install")} a real runner chain (every spawn isolated) yields a receipt-backed witness naming the run`, async () => {
     const { workRoot, made, log, fake } = await runnerChain();
     expect(made.decision.decision).toBe("portable-accepted");
@@ -273,6 +282,7 @@ describe("the install-run witness rests on the runner's independent receipt", ()
     expect(reader(conformance.resultDigest)).toBeUndefined();
   });
 
+  // Plain: 2655 / 2766 / 2797 ms on Windows, 546 ms on WSL2; spawns processes.
   test(`${tag("codex-portable-install")} a receipt under a guessed key, a re-stamped record, an edited staged copy or host configuration, a foreign root or expectations, or a moved receipt is never a witness`, async () => {
     const digestOf = (made: CodexDecisionMade) => made.conformance.resultDigest;
     // A receipt MAC'd with a key other than the runner's.

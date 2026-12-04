@@ -12,6 +12,11 @@ import { createProbeSessionFactory } from "../src/supervisor/probe-session.ts";
 import { freshWorkRoot } from "./helpers.ts";
 import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher } from "./_confined-doubles.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const HOST = process.platform === "win32" ? "windows" : "linux";
 let unique = 0;
 
@@ -50,6 +55,7 @@ describe("B4: the requested probe subject is bound to the configured adapter's s
     expect(establish).toHaveBeenCalledTimes(0);
   });
 
+  // Plain: 190 / 183 / 178 ms on Windows, 53 ms on WSL2; opens a listener.
   test("the two workers are DIFFERENTLY authorized and each controller grant is the controller's own (checkBoundary distinctness)", async () => {
     const { probes } = factory("w6dim-grants");
     const outcome = await probes.openProbeAttempt(requestFor(OFFLINE_ROUTE));
@@ -63,8 +69,9 @@ describe("B4: the requested probe subject is bound to the configured adapter's s
     expect(a.controlGrantDigest).not.toBe(a.grantDigest);
     expect(b.controlGrantDigest).not.toBe(b.grantDigest);
     expect(a.confinement.spawn.grantCanonical).not.toBe(b.confinement.spawn.grantCanonical);
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 189 / 180 / 172 ms on Windows, 49 ms on WSL2; opens a listener.
   test("the matching route opens both workers on the resolved route and verifies through the default check", async () => {
     const { probes, establish } = factory("b4-match");
     const request = requestFor(OFFLINE_ROUTE);
@@ -75,5 +82,5 @@ describe("B4: the requested probe subject is bound to the configured adapter's s
     if (outcome.opened) {
       for (const worker of outcome.attempt.workers) expect(worker.confinement.spawn.route).toBe(OFFLINE_ROUTE);
     }
-  });
+  }, BUDGET_30_S);
 });

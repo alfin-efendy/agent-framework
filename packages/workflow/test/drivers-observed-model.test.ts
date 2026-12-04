@@ -32,6 +32,11 @@ import { NativePeerLauncher } from "./support/native-launcher.ts";
 import { routeContext } from "./support/route-evidence.ts";
 import { acpContext, RecordingAcpTransport, RecordingHermesTransport, RecordingOpenCodeTransport } from "./support/acp-transports.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 function request(over: Partial<DispatchRequest> = {}): DispatchRequest {
   return {
     opId: "op-1", callIdentity: "call-0", runId: "run-1", stepId: "call-0", attemptId: "op-1-a1",
@@ -102,6 +107,7 @@ describe("native routes report the transport's own model", () => {
     ["codex-exec", "exec", (l: NativePeerLauncher) => new CodexExecDriver(new CodexProtocol({ launcher: l })), undefined],
     ["claude-cli", "stream-json", (l: NativePeerLauncher) => new ClaudeCliDriver(new ClaudeStreamProtocol("claude", l)), undefined],
   ] as const) {
+    // Plain (slowest of 4 cases: "codex-exec app-server over the real wire: observed model ..."): 38 / 37 / 52 ms on Windows, 21 ms on WSL2; spawns processes.
     test(`${driver} ${mode} over the real wire: observed model ${expected ?? "absent"} (init event / confirmed thread settings / none reported)`, async () => {
       const peer = new NativePeerLauncher();
       try {
@@ -109,9 +115,10 @@ describe("native routes report the transport's own model", () => {
         expect(settlement.outcome).toBe("value");
         expect(settlement.observedModel).toBe(expected);
       } finally { await peer.close(); }
-    });
+    }, BUDGET_30_S);
   }
 
+  // Plain: 46 / 38 / 38 ms on Windows, 22 ms on WSL2; spawns processes.
   test("an Antigravity init event reporting another model fails the attempt and records the observed id", async () => {
     const peer = new NativePeerLauncher("model-conflict");
     try {
@@ -119,7 +126,7 @@ describe("native routes report the transport's own model", () => {
       const settlement = await driver.dispatch(request({ worktree: { path: peer.dir, owner: "run-1", baseCommit: "b".repeat(40) } }), routeContext("agy-cli", "stream-json", "native", "m"));
       expect([settlement.failure?.code, settlement.observedModel]).toEqual(["setting-receipt-conflict", "different"]);
     } finally { await peer.close(); }
-  });
+  }, BUDGET_30_S);
 });
 
 describe("ACP routes report the peer's confirmed or terminal model", () => {
@@ -204,6 +211,7 @@ describe("named routes report the model their own events or HTTP acceptance carr
     expect([settlement.value, settlement.observedModel]).toEqual(["done", "demo"]);
   });
 
+  // Plain: 11 / 12 / 10 ms on Windows, 12 ms on WSL2; opens a listener.
   test("OpenCode HTTP: the accepted assistant message's provider and model", async () => {
     const req = request({ model: "provider/demo", effort: "high", prompt: "do it" });
     const server = Bun.serve({
@@ -223,7 +231,7 @@ describe("named routes report the model their own events or HTTP acceptance carr
       const settlement = await new Http(undefined, { route: "opencode-http" }).dispatch(req, routeContext("opencode", "opencode-http", "tool", "provider/demo", "high"));
       expect([settlement.value, settlement.observedModel]).toEqual(["done", "provider/demo"]);
     } finally { server.stop(true); }
-  });
+  }, BUDGET_30_S);
 });
 
 describe("tool-process routes report the worker transport's model", () => {

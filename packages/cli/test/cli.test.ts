@@ -22,6 +22,11 @@ import {
 } from "@afw/workflow";
 import { Cli, parseArgs, type CliDeps } from "../src/runner.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const controlCredential = randomBytes(32).toString("hex");
 
 function suitesRoot(): string {
@@ -369,6 +374,7 @@ describe("afw CLI", () => {
     expect(readdirSync(path.join(dir, "runs"))).toEqual([runId]);
   });
 
+  // Plain (slowest of 3 cases: "the executable refuses all control verbs with a worker ma..."): 462 / 515 / 542 ms on Windows, 636 ms on WSL2; spawns processes.
   test.each([
     { label: "without either credential or worker marker", marker: false, child: false, error: "no-run-capability" },
     { label: "with a worker marker but no receiver", marker: true, child: false, error: "unsupported-unimplemented" },
@@ -395,7 +401,7 @@ describe("afw CLI", () => {
       [marker || child ? error : "daemon-unavailable", error, error, error].map((kind) => ({ code: 1, out: "", kind })),
     );
     expect(readdirSync(path.join(dir, "runs"))).toEqual([runId]);
-  });
+  }, BUDGET_30_S);
 
   test("the CLI redacts a scoped worker credential from structured errors and captured stderr", async () => {
     const dir = suiteDir("redacted-stderr");

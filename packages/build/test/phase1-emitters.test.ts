@@ -33,6 +33,11 @@ import {
   ADAPTER_CHILD_MS, PYTHON3_PREREQUISITE, PYTHON_PROBE_MS, childFailure, fakeEnv, python3Prerequisite, pythonTest, runAdapter, tag,
 } from "./phase1-helpers.ts";
 
+// The default-budget sweep: a test or hook whose slowest plain duration (three runs on Windows, one on WSL2)
+// was 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit
+// budget of at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 // Budgets of the tests that spawn a process. Each is at least three times the slowest
 // duration measured under load (several runs alone, several beside a second full
 // `bun test packages`, and a heavier pass beside it plus 16 CPU-bound processes) AND
@@ -59,7 +64,8 @@ const ADAPTER_TEST_MS = 3 * ADAPTER_CHILD_MS + 10_000;
 const NO_PYTHON_TEST_MS = 2 * PYTHON_PROBE_MS + 5_000;
 
 const temp = makeTempDir("phase1-emitters-");
-afterAll(() => temp.dispose());
+// Hook budget: it removes the file's scratch tree; the file's setup and hooks together took at most 531 ms plain on Windows and 224 ms on WSL2.
+afterAll(() => temp.dispose(), BUDGET_30_S);
 const generated = generate({ sourceDir: FIXTURE_PLUGIN_DIR, outDir: join(temp.dir, "out") });
 const rootOf = (id: string) => generated.targets.find((t) => t.id === id)!.root;
 // The fixture plugin's hook is a minimal stand-in, so the generated hook bindings
@@ -122,6 +128,7 @@ describe("the Hermes native root", () => {
     expect(existsSync(join(root, "__init__.py"))).toBe(true);
   });
 
+  // Plain: 463 / 484 / 497 ms on Windows, 150 ms on WSL2; spawns processes.
   pythonTest(`${tag("hermes")} the module registers path-object skills and a hook that blocks an outside write (Python)`, (python) => {
     const root = realRootOf("hermes");
     const { worktree, inside, outside } = worktreePair("hermes");
@@ -172,6 +179,7 @@ print(json.dumps({
     expect(out["read"]).toBeNull();
   }, PYTHON_TEST_MS);
 
+  // Plain: 1 / 1 / 1 ms on Windows, 1 ms on WSL2; spawns processes.
   test("without a Python 3 interpreter the Python exercise reports the named prerequisite tool.python3 (unsupported), never a failure or a pass", () => {
     const none = join(temp.dir, "no-python");
     mkdirSync(none, { recursive: true });
@@ -216,6 +224,7 @@ describe("the Antigravity native root", () => {
     expect(hooks["afw"]!.PreToolUse[0]!.hooks[0]!.command).toBe("node ./hooks/deny-outside-worktree.mjs");
   });
 
+  // Plain: 166 / 168 / 175 ms on Windows, 96 ms on WSL2; spawns processes.
   test(`${tag("antigravity")} the adapter denies an outside write_file (PascalCase args) and allows the rest`, () => {
     const adapter = join(realRootOf("antigravity"), "hooks", "deny-outside-worktree.mjs");
     const { worktree, inside, outside } = worktreePair("agy");
@@ -295,6 +304,7 @@ describe("the native Codex root", () => {
     expect(mcp.mcpServers["sample-fixture-server"]!.cwd).toBe(".");
   });
 
+  // Plain: 166 / 167 / 171 ms on Windows, 85 ms on WSL2; spawns processes.
   test(`${tag("codex-native")} the adapter answers an outside apply-patch with EXACTLY the strict deny object and stays silent otherwise`, () => {
     const adapter = join(realRootOf("codex"), "hooks", "deny-outside-worktree.mjs");
     const { worktree, outside } = worktreePair("codex");
@@ -323,6 +333,7 @@ describe("the native Codex root", () => {
 });
 
 describe("the portable root's Copilot CLI and Cursor pieces", () => {
+  // Plain: 114 / 116 / 114 ms on Windows, 65 ms on WSL2; spawns processes.
   test(`${tag("copilot-cli-portable-install")} the Copilot vendor adapter denies an outside create from a JSON-string toolArgs and is silent otherwise`, () => {
     const root = realRootOf("portable");
     const hooks = JSON.parse(readFileSync(join(root, COPILOT_HOOKS_CONFIG), "utf8")) as { version: number; hooks: { preToolUse: { bash: string; powershell: string }[] } };
@@ -335,6 +346,7 @@ describe("the portable root's Copilot CLI and Cursor pieces", () => {
     expect(runAdapter(join(root, COPILOT_HOOK_ADAPTER), { toolName: "create", toolArgs: JSON.stringify({ path: inside, file_text: "x" }), cwd: worktree })).toBe("");
   }, ADAPTER_TEST_MS);
 
+  // Plain: 114 / 116 / 117 ms on Windows, 61 ms on WSL2; spawns processes.
   test(`${tag("cursor-portable-install")} the Cursor manifest names its own hook file and the adapter always answers a permission`, () => {
     const root = realRootOf("portable");
     const manifest = JSON.parse(readFileSync(join(root, CURSOR_MANIFEST), "utf8")) as { hooks: string; mcpServers: Record<string, { cwd: string; args: string[] }> };

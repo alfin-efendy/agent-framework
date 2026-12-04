@@ -32,6 +32,12 @@ import type { AgentDriver } from "../src/index.ts";
 import { WRITER_GRANT } from "../../../tests/fixtures/git-double/writer-run.ts";
 import { committedScript, replacementRun } from "../../../tests/fixtures/git-double/writer-replacement.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+const BUDGET_90_S = 90_000;
+
 const WRITE: Grant = workspaceWriteGrant();
 const HOST = process.platform === "win32" ? "windows" : "linux";
 const uid = () => "wb-" + randomUUID().replace(/-/g, "").slice(0, 16);
@@ -92,6 +98,7 @@ function seamWith(fixture: ReturnType<typeof confinedLauncher>, recovery?: Retur
 }
 
 describe("item 1: provider-acceptance recovery through the live confined dispatch", () => {
+  // Plain: 205 / 205 / 167 ms on Windows, 66 ms on WSL2; opens a listener.
   test("a verified probe report binds the plan before dispatch; resume looks the acceptance up read-only with zero redispatch", async () => {
     const fixture = confinedLauncher();
     const driver = new RecoverableDriver(fixture.launcher, { work: { value: "done" } });
@@ -116,8 +123,9 @@ describe("item 1: provider-acceptance recovery through the live confined dispatc
     expect(driver.lookups[0]!.handles.map((handle) => handle.value)).toEqual(["job-1"]);
     expect(resumer.operationRecoveryOf(origin.runId, origin.capabilityToken, opId)).toMatchObject({
       plan: { state: "prepared", providerKey: true }, lookup: { status: "unique", acceptanceId: "job-1" } });
-  });
+  }, BUDGET_30_S);
 
+  // Plain: 193 / 187 / 164 ms on Windows, 49 ms on WSL2; opens a listener.
   test("an unprobed route dispatches and honestly reports its probe prerequisite (never a pass)", async () => {
     const fixture = confinedLauncher();
     const driver = new RecoverableDriver(fixture.launcher, { work: { value: "done" } });
@@ -128,7 +136,7 @@ describe("item 1: provider-acceptance recovery through the live confined dispatc
     expect(driver.requestKeys).toEqual([undefined]);
     expect(supervisor.operationRecoveryOf(result.runId, result.capabilityToken, `${result.runId}-call-0`)).toMatchObject({
       plan: { state: "prerequisite", prerequisite: `probe:confined/${OFFLINE_ROUTE}` } });
-  });
+  }, BUDGET_30_S);
 
   test("probe evidence that does not verify for the dispatch refuses it: zero establishments, zero dispatch", async () => {
     const fixture = confinedLauncher();
@@ -156,11 +164,12 @@ describe("item 6: the fallback requiring a tool the step grant does not carry", 
     return { ...outcome, fixture, driver };
   };
 
+  // Plain: 180 / 172 / 155 ms on Windows, 52 ms on WSL2; opens a listener.
   test("the authorized control: a step grant carrying the tool dispatches the fallback", async () => {
     const authorized = await run("wb-fallback-ok", "async function run(){ return await agent('work'); }");
     expect(authorized.value).toBe("fallback-ok");
     expect(authorized.driver.dispatched).toHaveLength(1);
-  });
+  }, BUDGET_30_S);
 
   test("a step narrowed to drop the tool is refused before establishment, with zero dispatch", async () => {
     const narrowed = await run("wb-fallback-denied",
@@ -195,6 +204,7 @@ describe("M1: binary identity at each launch and the complete issued binding", (
     ["checkout", (spawn: Record<string, unknown>) => override(spawn, "checkout", path.join(String(spawn["checkout"]), "elsewhere"))],
     ["egress", (spawn: Record<string, unknown>) => override(spawn, "egress", { mode: "default-deny", allow: ["127.0.0.1:1"] })],
   ] as const) {
+    // Plain (slowest of 3 cases: "an issued binding with a mismatched checkout is refused b..."): 143 / 153 / 122 ms on Windows, 48 ms on WSL2; opens a listener.
     test(`an issued binding with a mismatched ${field} is refused before driver dispatch`, async () => {
       const fixture = confinedLauncher();
       const driver = new ConfinedRecordingDriver(fixture.launcher, { work: { value: "never" } });
@@ -207,13 +217,14 @@ describe("M1: binary identity at each launch and the complete issued binding", (
       await expect(supervisor.run({ script: ONE, scriptId: "m1", args: null, driverId: "confined", callerGrant: WRITE, runId: uid() }, WRITE))
         .rejects.toMatchObject({ envelope: { code: "execution-boundary-failed" } });
       expect(driver.dispatched).toHaveLength(0);
-    });
+    }, BUDGET_30_S);
   }
 });
 
 describe("M7 (transport half): an invalid launcher binding stays failed, never provisioning", () => {
   for (const [code, expected] of [["launcher-unconfined-refused", "execution-boundary-failed"],
     ["launcher-boundary-unprovisioned", "execution-boundary-unavailable"]] as const) {
+    // Plain (slowest of 2 cases: "a launcher refusal launcher-unconfined-refused maps to ex..."): 142 / 158 / 119 ms on Windows, 44 ms on WSL2; opens a listener.
     test(`a launcher refusal ${code} maps to ${expected}`, async () => {
       const fixture = confinedLauncher();
       const driver = new ConfinedRecordingDriver(fixture.launcher, {});
@@ -222,13 +233,14 @@ describe("M7 (transport half): an invalid launcher binding stays failed, never p
         gitRunner: new RecordingGitRunner("c".repeat(40)), hostOS: HOST, launcher: seamWith(fixture) });
       await expect(supervisor.run({ script: ONE, scriptId: "m7", args: null, driverId: "confined", callerGrant: WRITE, runId: uid() }, WRITE))
         .rejects.toMatchObject({ envelope: { code: expected } });
-    });
+    }, BUDGET_30_S);
   }
 });
 
 type Approval = { kind?: string; approval?: { kind?: string; opId?: string; target?: { gateId?: string } } };
 
 describe("item 3 (iv): a pending replacement survives a supervisor restart", () => {
+  // Plain: 7940 / 7304 / 7688 ms on Windows, 576 ms on WSL2; spawns processes.
   test("a fresh supervisor re-gates the same item, never raises a duplicate row, and accepts its decision", async () => {
     const { run } = replacementRun("wb-replacement-reload");
     const original = await run.supervisor.run({ script: committedScript("writer-v1"), scriptId: "rr", args: null, driverId: "fake",
@@ -259,5 +271,5 @@ describe("item 3 (iv): a pending replacement survives a supervisor restart", () 
     expect(continued.status).toBe("completed");
     expect(pendingRows()).toHaveLength(1);
     expect(decisions().filter((row) => row.approval?.kind === "decision" && row.approval.opId === pending.opId)).toHaveLength(1);
-  }, 60_000);
+  }, BUDGET_90_S);
 });

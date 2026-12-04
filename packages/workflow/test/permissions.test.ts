@@ -22,6 +22,11 @@ import {
   type Grant,
 } from "../src/index.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const READ_ONLY: Grant = readOnlyGrant();
 const WRITE: Grant = workspaceWriteGrant();
 const FULL: Grant = { level: "full", tools: { allow: [], deny: [] }, network: "on" };
@@ -66,6 +71,7 @@ describe("grant intersection", () => {
 });
 
 describe("trusted project policy", () => {
+  // Plain: 12 / 2708 / 9 ms on Windows, 7 ms on WSL2.
   test("project policy is read from the on-disk afw.policy.yaml, not a request arg", () => {
     const dir = mkdtempSync(path.join(suitesRoot(), "policy-"));
     const policyPath = path.join(dir, "afw.policy.yaml");
@@ -73,7 +79,7 @@ describe("trusted project policy", () => {
     const grant = readProjectPolicy(policyPath);
     expect(grant.level).toBe("workspace-write");
     expect(grant.network).toBe("broker-only");
-  });
+  }, BUDGET_30_S);
 
   test("a malformed policy fails closed", () => {
     expect(() => parseProjectPolicy({ level: "root" })).toThrow();

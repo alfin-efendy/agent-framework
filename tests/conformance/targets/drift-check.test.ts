@@ -67,6 +67,7 @@ function buildCli(sourceDir: string): Cli {
 const editedRoot = suiteDir("edited-src");
 
 describe("afw build --check is read-only and detects drift on the committed targets", () => {
+  // Plain: 447 / 490 / 460 ms on Windows, 253 ms on WSL2; spawns processes.
   test("exits 0 on the committed roots (no drift from the real plugin source)", async () => {
     const cli = buildCli(PLUGIN_SOURCE_DIR);
     const result = await cli.exec(["build", "--check"]);

@@ -35,8 +35,14 @@ import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import { FIXTURE_PLUGIN_DIR, makeTempDir } from "./helpers.ts";
 import { callsOf, fakeEnv, isolationFaults, recordingHost, scratchEnvFor } from "./phase1-helpers.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const temp = makeTempDir("harness-isolation-");
-afterAll(() => temp.dispose());
+// Hook budget: it removes the file's scratch tree; the file's setup and hooks together took at most 181 ms plain on Windows and 72 ms on WSL2.
+afterAll(() => temp.dispose(), BUDGET_30_S);
 const generated = generate({ sourceDir: FIXTURE_PLUGIN_DIR, outDir: join(temp.dir, "out") });
 const rootOf = (id: string) => generated.targets.find((t) => t.id === id)!.root;
 let counter = 0;
@@ -111,6 +117,7 @@ describe("no spawn without a validated scratch environment", () => {
     expect(callsOf(log)).toEqual([]);
   });
 
+  // Plain: 89 / 71 / 76 ms on Windows, 19 ms on WSL2; spawns processes.
   test("a version probe with a non-isolated home (the bare allowlist, as discovery used it) is refused before the double starts", async () => {
     const fake = fresh("probe");
     const log = recordingHost(fake, "codex", versionDouble);
@@ -126,7 +133,7 @@ describe("no spawn without a validated scratch environment", () => {
     const calls = callsOf(log);
     expect(calls.map((c) => c.argv)).toEqual([["--version"]]);
     expect(isolationFaults(calls[0]!, home, fake, ["CODEX_HOME"])).toEqual([]);
-  });
+  }, BUDGET_30_S);
 
   test("the app server refuses a non-isolated Codex home before it starts", async () => {
     const fake = fresh("app");
@@ -140,6 +147,7 @@ describe("no spawn without a validated scratch environment", () => {
   for (const leg of PHASE1_LIVE_LEGS) {
     const command = leg.host === "antigravity" ? "agy" : leg.host === "cursor" ? "cursor-agent" : leg.host;
     const configKeys = leg.host === "codex" ? ["CODEX_HOME"] : leg.host === "hermes" ? ["HERMES_HOME"] : leg.host === "copilot" ? ["COPILOT_HOME"] : [];
+    // Plain (slowest of 7 cases: "pi/loader: the recording double sees scratch configuratio..."): 302 / 372 / 310 ms on Windows, 43 ms on WSL2; spawns processes.
     test(`${leg.host}/${leg.leg}: the recording double sees scratch configuration paths on --version and on every later invocation`, async () => {
       const fake = fresh(`leg-${leg.host}`);
       const log = recordingHost(fake, command, versionDouble);
@@ -156,6 +164,7 @@ describe("no spawn without a validated scratch environment", () => {
 });
 
 describe("an install with a non-isolated home stops before any spawn or write", () => {
+  // Plain: 94 / 133 / 75 ms on Windows, 20 ms on WSL2; spawns processes.
   test("Antigravity: a HOME at the operator's profile, or outside the work root, is refused and the double never starts", async () => {
     const fake = fresh("agy");
     const log = recordingHost(fake, "agy", "process.exit(0);");
@@ -170,7 +179,7 @@ describe("an install with a non-isolated home stops before any spawn or write", 
     // The validated scratch environment installs.
     expect((await installIntoAntigravity({ targetRoot: rootOf("antigravity"), env, cwd: home })).status).toBe("installed");
     expect(callsOf(log).map((c) => c.argv)).toEqual([["plugin", "install", rootOf("antigravity")]]);
-  });
+  }, BUDGET_30_S);
 
   test("Codex, Copilot CLI and Pi: a configuration home outside the work root is refused and the double never starts", async () => {
     const fake = fresh("cfg");

@@ -38,6 +38,11 @@ import { RecordingAcpTransport, RecordingHermesTransport, RecordingOpenCodeTrans
 import { RecordingAgyTransport, RecordingClaudeTransport, RecordingCodexTransport } from "./support/native.ts";
 import { routeContext } from "./support/route-evidence.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 /**
  * The provisioning item a named acp-generic peer requires, derived from the VOCABULARY
  * (independently of the enumerator under test): the peer's own item when the vocabulary
@@ -114,6 +119,7 @@ describe("the concrete route enumerator lists every driver's shipped table", () 
     expect(() => listDriverRoutes("fake" as Phase1DriverId)).toThrow("not a Phase-1 driver");
   });
 
+  // Plain: 44 / 46 / 42 ms on Windows, 4 ms on WSL2; spawns processes.
   test("every entry's pin-key harness resolves through the COMMITTED pins at HEAD (readPhase1PinsAtRevision)", () => {
     const repoRoot = join(import.meta.dir, "..", "..", "..");
     const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
@@ -125,7 +131,7 @@ describe("the concrete route enumerator lists every driver's shipped table", () 
         expect(Object.hasOwn(pins.models, key!) && Object.hasOwn(pins.harnesses, key!)).toBe(true);
       }
     }
-  });
+  }, BUDGET_30_S);
 
   test("an exercised subject completed from an entry with the runner tuple and filled pins passes the pin check", () => {
     const pins = parsePhase1Pins({

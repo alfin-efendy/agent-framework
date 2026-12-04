@@ -21,6 +21,12 @@ import {
   WRITER_GRANT,
 } from "../../../tests/fixtures/git-double/writer-run.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_60_S = 60_000;
+const BUDGET_90_S = 90_000;
+
 const PERMIT = [{ path: "answer.txt", kinds: ["add"] as const }];
 /**
  * The per-test budget of this suite's real git and child-process work: explicit, so it never
@@ -28,6 +34,7 @@ const PERMIT = [{ path: "answer.txt", kinds: ["add"] as const }];
  */
 const REAL_GIT_TIMEOUT_MS = 30_000;
 
+// Plain: 621 / 566 / 536 ms on Windows, 66 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("an unresolved checker pin refuses even a clean writer before dispatch", async () => {
   const run = makeWriterRun("missing-checker", { writers: {} });
   await expect(run.supervisor.run({ script: writeScript("clean", PERMIT, "sha-256:" + "0".repeat(64)),
@@ -36,6 +43,7 @@ test.if(HAVE_GIT)("an unresolved checker pin refuses even a clean writer before 
   expect(run.driver.dispatched).toEqual([]);
 }, REAL_GIT_TIMEOUT_MS);
 
+// Plain: 3917 / 3760 / 3686 ms on Windows, 566 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("a structured writer durably binds the repair rung and exact author schema", async () => {
   const payload = { answer: "four" };
   const schema = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] };
@@ -54,8 +62,9 @@ test.if(HAVE_GIT)("a structured writer durably binds the repair rung and exact a
   const resumed = await run.freshSupervisor().resume(result.runId, result.capabilityToken, WRITER_GRANT);
   expect(resumed.value).toEqual(payload);
   expect(run.driver.dispatched).toHaveLength(1);
-}, REAL_GIT_TIMEOUT_MS);
+}, BUDGET_60_S);
 
+// Plain: 4728 / 3995 / 4358 ms on Windows, 331 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("publication recovery preserves the accepted result-tool receipt", async () => {
   const value = { answer: "four" };
   const outputDigest = createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -87,8 +96,9 @@ test.if(HAVE_GIT)("publication recovery preserves the accepted result-tool recei
   expect(run.runRecords(first.runId).find((row) => row.kind === "settle")).toMatchObject({
     outputSource: "result-tool", resultToolReceipt: { attemptId: `${opId}-a1`, outputDigest },
   });
-}, REAL_GIT_TIMEOUT_MS);
+}, BUDGET_60_S);
 
+// Plain: 4028 / 3652 / 3607 ms on Windows, 280 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("trusted capture overrides a false no-effect claim and publishes the verified commit", async () => {
   const run = makeWriterRun("int-pass", { writers: { "write the answer": { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "none" } } });
   const result = await run.supervisor.run(
@@ -107,8 +117,9 @@ test.if(HAVE_GIT)("trusted capture overrides a false no-effect claim and publish
   if (merge.merged) {
     expect(revList(run.repo, `${run.base}..${merge.commit}`).filter((c) => c !== merge.commit)).toEqual([tip]);
   }
-}, REAL_GIT_TIMEOUT_MS);
+}, BUDGET_60_S);
 
+// Plain: 2422 / 2131 / 2223 ms on Windows, 171 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("a failing checker (despite a worker pass claim) issues no receipt and leaves the ref at base", async () => {
   const run = makeWriterRun("int-fail", {
     writers: { "write": { files: { "answer.txt": "four\n" }, value: "four", sideEffect: "written" } },
@@ -124,6 +135,7 @@ test.if(HAVE_GIT)("a failing checker (despite a worker pass claim) issues no rec
   expect(run.assignedTip(runId)).toBe(run.base);
 }, REAL_GIT_TIMEOUT_MS);
 
+// Plain: 6904 / 5456 / 5842 ms on Windows, 403 ms on WSL2; spawns processes.
 test.if(HAVE_GIT)("an unexpected in-checkout file denies the whole candidate before the checker; a valid sibling still merges", async () => {
   const run = makeWriterRun("int-scope", {
     writers: {
@@ -167,4 +179,4 @@ test.if(HAVE_GIT)("an unexpected in-checkout file denies the whole candidate bef
   expect(show(run.repo, "integration:answer.txt")).toBe("four");
   // The quarantined, denied candidate never reaches the integration tree.
   expect(run.git(["ls-tree", "-r", "--name-only", "integration"]).split("\n")).not.toContain("sneak.txt");
-}, REAL_GIT_TIMEOUT_MS);
+}, BUDGET_90_S);

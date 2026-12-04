@@ -22,8 +22,14 @@ import {
 import type { Emitter } from "../src/index.ts";
 import { FIXTURE_PLUGIN_DIR, makeTempDir } from "./helpers.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const temp = makeTempDir("generate-");
-afterAll(() => temp.dispose());
+// Hook budget: it removes the file's scratch tree; the file's setup and hooks together took at most 84 ms plain on Windows and 64 ms on WSL2.
+afterAll(() => temp.dispose(), BUDGET_30_S);
 
 describe("generate produces both Phase 0 targets", () => {
   const result = generate({ sourceDir: FIXTURE_PLUGIN_DIR, outDir: temp.dir });
@@ -134,6 +140,7 @@ describe("generate produces both Phase 0 targets", () => {
     }
   });
 
+  // Plain: 105 / 106 / 105 ms on Windows, 60 ms on WSL2; spawns processes.
   test("the portable hook adapter denies an out-of-worktree write and allows an in-worktree one", () => {
     const portable = result.targets.find((t) => t.id === "portable")!;
     const adapter = join(portable.root, portable.contract.hook.path);
@@ -153,7 +160,7 @@ describe("generate produces both Phase 0 targets", () => {
     const allow = run({ path: "/work/tree/src/a.txt", worktree: "/work/tree" });
     expect(allow.hookSpecificOutput.permissionDecision).toBe("allow");
     expect(JSON.stringify(allow)).not.toContain("afw-hook-denied");
-  });
+  }, BUDGET_30_S);
 
   test("the opencode plugin export registers the stdio server and pre-execution hook, and denies", async () => {
     const opencode = result.targets.find((t) => t.id === "opencode")!;
@@ -208,6 +215,7 @@ describe("generate produces both Phase 0 targets", () => {
     expect(() => hook({ path: "/work/tree/x", worktree: "/work/tree" })).not.toThrow();
   });
 
+  // Plain: 308 / 333 / 331 ms on Windows, 180 ms on WSL2; spawns processes.
   test("the declared MCP launch command resolves and starts in each target root", () => {
     for (const target of result.targets) {
       const decl = target.contract.mcpDeclaration;
@@ -223,7 +231,7 @@ describe("generate produces both Phase 0 targets", () => {
       expect(announced.server).toBe("sample-fixture-server");
       expect(announced.status).toBe("ready");
     }
-  });
+  }, BUDGET_30_S);
 
   test("the declared playbook variant is copied into both targets", () => {
     for (const target of result.targets) {

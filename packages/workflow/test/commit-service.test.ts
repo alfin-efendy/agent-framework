@@ -30,6 +30,12 @@ import { logicalCallIdentity, effectIdentity } from "../src/journal/identities.t
 import type { JournalRecord } from "@afw/schemas";
 import type { CandidateCapture, CommitReceipt, OperationAssignment } from "../src/contracts/commit-service.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_60_S = 60_000;
+const BUDGET_90_S = 90_000;
+
 type Dispatch = Extract<JournalRecord, { kind: "dispatch"; format: string }>;
 
 /**
@@ -43,7 +49,9 @@ const REAL_GIT_TIMEOUT_MS = 30_000;
 const fixtureSources = new WeakSet<NonNullable<ConstructorParameters<typeof SupervisorCommitService>[3]>>();
 const genuineObservation = launcherBoundary.observeIssuedFence;
 let restoreObserver: (() => void) | undefined;
-afterEach(() => { restoreObserver?.(); restoreObserver = undefined; });
+// Hook budget: it restores the fence-observer spy; under `--timeout 1` it once took more than 1 ms, so it does not
+// stay on the default either.
+afterEach(() => { restoreObserver?.(); restoreObserver = undefined; }, 30_000);
 class FixtureCommitService extends SupervisorCommitService {
   constructor(...args: ConstructorParameters<typeof SupervisorCommitService>) {
     super(...args);
@@ -278,6 +286,7 @@ function reconcileDone(scene: Scene, receipt: CommitReceipt, candidateId: string
 }
 
 describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () => {
+  // Plain: 2665 / 2442 / 2554 ms on Windows, 167 ms on WSL2; spawns processes.
   test("the full durable sequence captures, verifies, publishes and settles a checkout-only writer", async () => {
     const s = scene("happy");
     await s.service.bindAssignment(s.assignment);
@@ -306,6 +315,7 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
     expect(kinds(s.journal)).toEqual(["run-open", "dispatch", "writer-fenced", "candidate", "receipt", "publication", "settle"]);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 1784 / 1672 / 1765 ms on Windows, 127 ms on WSL2; spawns processes.
   test("a failing checker issues no receipt, leaves the ref at base, and makes reconcile done impossible (F47)", async () => {
     const s = scene("failing-checker", { checker: new StubChecker(() => failResult(1, { reason: "assertion-failed" })) });
     const candidate = await capture(s);
@@ -330,11 +340,13 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
     expect(() => s.journal.append({ kind: "receipt", format: FORMAT, ...fabricated, checkerOutcome: { ...fabricated.checkerOutcome, outcome: "fail" } })).toThrow();
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 2067 / 2099 / 2087 ms on Windows, 146 ms on WSL2; spawns processes.
   test("an unexpected in-checkout file denies the whole candidate and leaves the ref at base (F48)", async () => {
     const s = scene("unexpected-file", { files: { "answer.txt": "four\n", "sneak.txt": "exfiltrate\n" } });
     await expectScopeDeniedCandidate(s, ["sneak.txt"]);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 2830 / 2617 / 2745 ms on Windows, 170 ms on WSL2; spawns processes.
   test("the receipt is derived by the trusted side despite a false no-effect claim, and only the verified commit merges (F49)", async () => {
     // The 'worker' claims no effect; the trusted capture finds the real answer.txt.
     const s = scene("false-no-effect");
@@ -358,6 +370,7 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
     expect(introduced).toEqual([candidate.candidateId]);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 2809 / 2808 / 2900 ms on Windows, 181 ms on WSL2; spawns processes.
   test("merge refuses a commit that was never published, and refuses to enlarge the set via an unverified commit", async () => {
     const s = scene("merge-guard");
     const candidate = await capture(s);
@@ -376,17 +389,20 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
     expect((await s.service.merge({ integrationBase: s.base, destination: "integration", commits: [candidate.candidateId] })).merged).toBe(true);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 317 / 298 / 332 ms on Windows, 37 ms on WSL2; spawns processes.
   test("bindAssignment refuses an assignment not durably bound to the dispatch", async () => {
     const s = scene("bind-guard");
     await expect(s.service.bindAssignment({ ...s.assignment, branch: "other" })).rejects.toThrow();
     await expect(s.service.bindAssignment({ ...s.assignment, permitted: [{ path: "x.txt", kinds: ["add"] }] })).rejects.toThrow();
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 387 / 361 / 369 ms on Windows, 36 ms on WSL2; spawns processes.
   test("captureCandidate refuses a payload whose digest differs from its value", async () => {
     const s = scene("payload-guard");
     await expect(s.service.captureCandidate(s.assignment, { value: "four", digest: digest("different") })).rejects.toThrow(/payload digest/);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 985 / 954 / 995 ms on Windows, 72 ms on WSL2; spawns processes.
   test("publish refuses a receipt that was never recorded by the trusted side", async () => {
     const s = scene("publish-guard");
     const candidate = await capture(s);
@@ -403,6 +419,7 @@ describe.skipIf(!HAVE_GIT)("supervisor-owned commit service (section 7.3)", () =
 });
 
 describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
+  // Plain: 1096 / 1070 / 1138 ms on Windows, 83 ms on WSL2; spawns processes.
   test("a completed reply from a held worker keeps capture pending", async () => {
     const s = scene("held", { held: true });
     expect(await s.service.captureCandidate(s.assignment, s.payload)).toEqual({ state: "pending" });
@@ -425,6 +442,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(git(s.repo, ["show", captured.candidateId + ":answer.txt"])).toBe("last worker write");
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 1001 / 999 / 1039 ms on Windows, 74 ms on WSL2; spawns processes.
   test("F49 a clean checkout with a written claim settles from the inspected tree", async () => {
     const s = scene("clean", { files: {} });
     const result = await s.service.captureCandidate(s.assignment, s.payload, { reportedEffect: "written" });
@@ -435,6 +453,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(git(s.repo, ["for-each-ref", "refs/afw/quarantine"])).toBe("");
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 1793 / 1726 / 1790 ms on Windows, 135 ms on WSL2; spawns processes.
   test("the transport-observed model rides on the tagged settlement (round-7 observedModel); a blank one is never recorded", async () => {
     const s = scene("observed-model", { files: {} });
     expect(await s.service.captureCandidate(s.assignment, s.payload, { reportedEffect: "none", observedModel: "peer-model-1" }))
@@ -445,6 +464,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(blank.journal.readAll().at(-1)).not.toHaveProperty("observedModel");
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 367 / 393 / 406 ms on Windows, 36 ms on WSL2; spawns processes.
   test("no-change evidence must identify the recorded attempt and base tree", () => {
     const s = scene("no-change-evidence", { files: {} });
     const { runId, opId, attemptId } = s.assignment;
@@ -453,6 +473,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(() => s.journal.append({ ...binding, kind: "effect-disposition", effect: "none", evidenceDigest: digest("different checkout") })).toThrow(/no-change/);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 2058 / 1935 / 2046 ms on Windows, 150 ms on WSL2; spawns processes.
   test("a permitted artifact alongside an ignored sibling: the ignored file is captured too and the candidate is denied", async () => {
     const s = scene("ignored", { files: { "answer.txt": "four", "extra.cache": "ignored" } });
     writeFileSync(path.join(s.repo, ".git", "info", "exclude"), "*.cache\n");
@@ -460,6 +481,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     await expectScopeDeniedCandidate(s, ["extra.cache"]);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 630 / 603 / 607 ms on Windows, 54 ms on WSL2; spawns processes.
   test("an unsafe artifact never enters Git objects, journal or the checker", async () => {
     const marker = randomUUID();
     const s = scene("unsafe", { marker, files: { "answer.txt": marker } });
@@ -473,6 +495,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(s.checker.ran).toBe(false);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 435 / 451 / 460 ms on Windows, 40 ms on WSL2; spawns processes.
   test("a changed assigned tip blocks capture and checker invocation", async () => {
     const s = scene("moved");
     const unexpected = git(s.repo, ["commit-tree", s.base + "^{tree}", "-p", s.base, "-m", "other"]);
@@ -482,6 +505,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(s.checker.ran).toBe(false);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 1053 / 1006 / 1176 ms on Windows, 75 ms on WSL2; spawns processes.
   test("capture uses its durable assignment while waiting for launcher evidence", async () => {
     const s = scene("retained-scope");
     const started = Promise.withResolvers<void>();
@@ -502,6 +526,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(s.journal.readAll().at(-1)?.kind).toBe("candidate");
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 2032 / 1922 / 1983 ms on Windows, 130 ms on WSL2; spawns processes.
   test("capture and verification retry reuse their durable checkpoints", async () => {
     let runs = 0;
     const s = scene("retry", { checker: new StubChecker(() => { runs++; return passResult({}); }) });
@@ -515,6 +540,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(git(s.repo, ["for-each-ref", "--format=%(objectname)", "refs/afw/quarantine"])).toBe(candidate.candidateId);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 1647 / 1547 / 1632 ms on Windows, 119 ms on WSL2; spawns processes.
   test("a detached altered payload cannot reach the checker under the original digest", async () => {
     let observed: unknown;
     const s = scene("detached", { value: { nested: ["original"] }, checker: new StubChecker(inv => { observed = inv.payload; return passResult({}); }) });
@@ -526,6 +552,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(verdict.receipt.payloadDigest).toBe(digest(observed));
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 366 / 358 / 378 ms on Windows, 37 ms on WSL2; spawns processes.
   test("a witness for a different attempt leaves the checkout pending", async () => {
     const s = scene("wrong-witness");
     const wrong = new FixtureCommitService(s.journal, s.repo, new TrustedWriterVerification(s.repo, s.checker), {
@@ -535,6 +562,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(kinds(s.journal)).toEqual(["run-open", "dispatch"]);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain (slowest of 2 cases: "checker pass report is projected through writer, durable ..."): 2037 / 1954 / 1973 ms on Windows, 135 ms on WSL2; spawns processes.
   test.each(["pass", "fail"])("checker %s report is projected through writer, durable journal and redelivery", async outcome => {
     const marker = randomUUID();
     const checker = new StubChecker(() => outcome === "pass" ? passResult({ priorWorkerText: marker }) : failResult(1, { priorWorkerText: marker }));
@@ -551,6 +579,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     else expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain (slowest of 3 cases: "two resumers observe the exact checkpoint across both sid..."): 5413 / 4666 / 4770 ms on Windows, 326 ms on WSL2; spawns processes.
   test.each(["writer-fenced", "candidate", "receipt"])("two resumers observe the exact checkpoint across both sides of %s fsync", async cut => {
     for (const side of ["before", "after"]) {
       const s = scene("cut-" + side);
@@ -594,8 +623,9 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
       expect(retained).toBe(candidate?.candidateId ?? "");
       expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
     }
-  }, 30_000);
+  }, BUDGET_60_S);
 
+  // Plain: 6394 / 6348 / 6125 ms on Windows, 378 ms on WSL2; spawns processes.
   test("merge applies two independent approved diffs to the integration base", async () => {
     const s = scene("independent");
     const a = await publishFirst(s);
@@ -605,8 +635,9 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     expect(git(s.repo, ["ls-tree", "-r", "--name-only", "integrated"])).toBe("answer.txt\nother.txt\nseed.txt");
     expect(git(s.repo, ["show", "integrated:other.txt"])).toBe("two");
     expect(git(s.repo, ["show", "integrated:answer.txt"])).toBe("four");
-  }, 30_000);
+  }, BUDGET_90_S);
 
+  // Plain: 5519 / 5541 / 5607 ms on Windows, 355 ms on WSL2; spawns processes.
   test("overlapping approved edits cannot be accepted even when the configured merge driver resolves them", async () => {
     const s = scene("overlap", { baseFiles: { "seed.txt": "base\n", ".gitattributes": "seed.txt merge=keep\n" },
       files: { "seed.txt": "first\n" }, permitted: [{ path: "seed.txt", kinds: ["modify"] }] });
@@ -616,8 +647,9 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     const merge = await s.service.merge({ integrationBase: s.base, destination: "integrated", commits: [a, b] });
     expect(merge.merged).toBe(false);
     expect(git(s.repo, ["for-each-ref", "refs/heads/integrated"])).toBe("");
-  }, 30_000);
+  }, BUDGET_60_S);
 
+  // Plain: 6118 / 5842 / 6059 ms on Windows, 385 ms on WSL2; spawns processes.
   test("directory rename inference cannot move another writer's file to an unapproved path", async () => {
     const s = scene("directory-rename", { baseFiles: { "old/item.txt": "moved\n" },
       files: { "old/item.txt": null, "new/item.txt": "moved\n" },
@@ -630,8 +662,9 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     const merge = await s.service.merge({ integrationBase: s.base, destination: "integrated", commits: [a, b] });
     expect(merge).toMatchObject({ merged: false, reason: "Merge tree differs from the approved changes" });
     expect(git(s.repo, ["for-each-ref", "refs/heads/integrated"])).toBe("");
-  }, 30_000);
+  }, BUDGET_90_S);
 
+  // Plain: 1414 / 1307 / 1658 ms on Windows, 79 ms on WSL2; spawns processes.
   test("capture places the index under this run when process temp points elsewhere", async () => {
     const s = scene("index-location");
     const trace = path.join(path.dirname(s.checkout), "commands.jsonl");
@@ -655,6 +688,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     }
   }, REAL_GIT_TIMEOUT_MS);
 
+  // Plain: 3915 / 3508 / 3693 ms on Windows, 252 ms on WSL2; spawns processes.
   test("durable denial and post-receipt revocation close verification and promotion", async () => {
     let calls = 0;
     const denied = scene("retry-denial", { checker: new StubChecker(() => { calls++; return failResult(1, { reason: "failed" }); }) });
@@ -671,8 +705,9 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
     await expect(s.service.verifyCandidate(s.assignment, found)).rejects.toThrow(/revoked/);
     expect((await s.service.publish(passed.receipt)).published).toBe(false);
     expect(git(s.repo, ["rev-parse", "assigned"])).toBe(s.base);
-  }, REAL_GIT_TIMEOUT_MS);
+  }, BUDGET_60_S);
 
+  // Plain (slowest of 2 cases: "a deadline checker leaves a typed durable denial"): 2029 / 1966 / 2007 ms on Windows, 284 ms on WSL2; spawns processes, waits on a timer.
   test.each(["deadline", "null"])("a %s checker leaves a typed durable denial", async kind => {
     const dir = mkdtempSync(path.join(suitesRoot(), "process-denial-"));
     const command = path.join(dir, "checker.mjs");
@@ -696,6 +731,7 @@ describe.skipIf(!HAVE_GIT)("fenced capture and recovery controls", () => {
   }, REAL_GIT_TIMEOUT_MS);
 });
 
+// Plain: 443 / 432 / 437 ms on Windows, 40 ms on WSL2; spawns processes.
 test.skipIf(!HAVE_GIT)("a stale job or missing fence evidence leaves capture pending before a checkout read", async () => {
   const { LauncherFenceSource } = await import("../src/boundary/fence-witness.ts");
   const s = scene("stale-job", { held: true });
@@ -711,6 +747,7 @@ test.skipIf(!HAVE_GIT)("a stale job or missing fence evidence leaves capture pen
 }, REAL_GIT_TIMEOUT_MS);
 
 
+// Plain: 465 / 438 / 475 ms on Windows, 42 ms on WSL2; spawns processes.
 test.skipIf(!HAVE_GIT)("same operation ids cannot admit an unissued fence from a different checkout, grant, inputs or job incarnation", async () => {
   const s = scene("foreign-incarnation", { held: true });
   const sameIds = { runId: s.assignment.runId, opId: s.assignment.opId, attemptId: s.assignment.attemptId };

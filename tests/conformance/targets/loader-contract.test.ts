@@ -150,6 +150,7 @@ describe("the portable hook: one PreToolUse command over one shared implementati
     expect(adapterText).toMatch(/import\s*\{\s*\w+\s+as\s+evaluateHook\s*\}\s*from/);
   });
 
+  // Plain: 167 / 166 / 166 ms on Windows, 114 ms on WSL2; spawns processes.
   test("the committed node adapter denies an out-of-worktree write and allows a read (exit 0, one decision)", () => {
     const adapter = join(PORTABLE, "hooks", "deny-outside-worktree.mjs");
     const { worktree, insideFile, outsideFile } = worktreeFixture();

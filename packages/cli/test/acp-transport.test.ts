@@ -11,6 +11,11 @@ import { bootstrapEnv } from "../../../scripts/env-bootstrap.ts";
 import { ProbeAcpTransport } from "../../../tests/acceptance/lib/acp-probe-receiver.ts";
 import { OpenCodeAcpTransport, type AcpHost, type AcpObservation } from "../src/acp-transport.ts";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const binding = { runId: "run", stepId: "step", attemptId: "attempt" };
 const envelope = { ...binding, result: { count: 5 } };
 const model = "opencode/example-free";
@@ -105,6 +110,7 @@ async function exchange(scenario: Scenario, booleanSchema?: boolean) {
   }
 }
 
+// Plain: 239 / 262 / 310 ms on Windows, 365 ms on WSL2; opens a listener.
 test("the ACP client persists the terminal host call matched to the authenticated worker receipt", async () => {
   const { settlement, requests, observations, mountedEndpoint, broker } = await exchange("valid");
   expect(mountedEndpoint).toBe("http://" + broker.endpoint + "/");
@@ -114,30 +120,34 @@ test("the ACP client persists the terminal host call matched to the authenticate
   const event = observations.at(-1)!;
   expect(event.toolCallId).toBe("call");
   expect(JSON.parse(readFileSync(event.receiptPath!, "utf8"))).toMatchObject({ ...binding, ...settlement.resultToolReceipt });
-});
+}, BUDGET_30_S);
 
+// Plain: 20 / 28 / 25 ms on Windows, 32 ms on WSL2; opens a listener.
 test("the ACP peer must list the injected tool before any prompt", async () => {
   const { settlement, requests } = await exchange("unlisted");
   expect(settlement.failure?.code).toBe("result-tool-absent");
   expect(requests).not.toContain("session/prompt");
-});
+}, BUDGET_30_S);
 
+// Plain: 18 / 21 / 21 ms on Windows, 33 ms on WSL2; opens a listener.
 test("assistant JSON without an MCP submission cannot settle", async () => {
   expect((await exchange("text")).settlement.failure?.code).toBe("result-tool-missing-submission");
-});
+}, BUDGET_30_S);
 
+// Plain (slowest of 5 cases: "a invalid exchange fails without an acceptance receipt"): 27 / 33 / 34 ms on Windows, 44 ms on WSL2; opens a listener.
 test.each(["wrong-session", "wrong-id", "wrong-receipt", "stale", "invalid"] as const)(
   "a %s exchange fails without an acceptance receipt", async scenario => {
     const { settlement } = await exchange(scenario);
     expect(settlement.outcome).toBe("failure");
     expect(settlement.resultToolReceipt).toBeUndefined();
-  });
+  }, BUDGET_30_S);
 
+// Plain: 27 / 34 / 33 ms on Windows, 38 ms on WSL2; opens a listener.
 test("the worker rejects the second submission and settles the first digest", async () => {
   const { settlement } = await exchange("duplicate");
   expect(settlement.value).toEqual({ count: 5 });
   expect(settlement.resultToolReceipt?.outputDigest).toBe(new Bun.CryptoHasher("sha256").update(JSON.stringify({ count: 5 })).digest("hex"));
-});
+}, BUDGET_30_S);
 
 test("the shipping transport has no unconfined workflow launch", async () => {
   const transport = new OpenCodeAcpTransport(bootstrapEnv().dirs.tmp);
@@ -240,6 +250,7 @@ test("permission replies select once, reject a target outside the worktree, and 
   expect(result.reportedChanges).toEqual(["notes.txt"]);
 });
 
+// Plain (slowest of 2 cases: "explicit boolean true installs the real broker tool"): 11 / 15 / 13 ms on Windows, 11 ms on WSL2; opens a listener.
 test.each([true, false])("explicit boolean %p installs the real broker tool", async schema => {
   const { settlement, requests, mountedEndpoint, broker } = await exchange("valid", schema);
   expect(requests).toContain("session/prompt");
@@ -252,7 +263,7 @@ test.each([true, false])("explicit boolean %p installs the real broker tool", as
     expect(settlement.failure?.code).toBe("result-invalid");
     expect(settlement.resultToolReceipt).toBeUndefined();
   }
-});
+}, BUDGET_30_S);
 
 test("cancelling during the initialize handshake closes the owned peer", async () => {
   const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();

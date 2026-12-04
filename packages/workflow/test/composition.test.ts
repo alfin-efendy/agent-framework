@@ -37,12 +37,18 @@ import {
   type WorkflowDaemon,
 } from "../src/index.ts";
 
+// The default-budget sweep: a test or hook whose slowest plain duration (three runs on Windows, one on WSL2)
+// was 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit
+// budget of at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 const WRITE: Grant = workspaceWriteGrant();
 
 const daemons: WorkflowDaemon[] = [];
+// Hook budget: it closes every daemon the test opened; the file's setup and hooks together took at most 1 ms plain on Windows and 0 ms on WSL2.
 afterEach(async () => {
   for (const daemon of daemons.splice(0)) await daemon.close();
-});
+}, BUDGET_30_S);
 function track(daemon: WorkflowDaemon): WorkflowDaemon {
   daemons.push(daemon);
   return daemon;

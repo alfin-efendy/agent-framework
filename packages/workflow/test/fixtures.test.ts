@@ -13,11 +13,71 @@ import { makeHarness, workspaceWriteGrant } from "./helpers.ts";
 import { Journal, recordsOfKind, type RunResult } from "../src/index.ts";
 import type { JournalRecord } from "@afw/schemas";
 
+// The default-budget sweep: a test whose slowest plain duration (three runs on Windows, one on WSL2) was
+// 300 ms or more, or that spawns a process, opens or dials a listener or waits on a timer, has an explicit budget of
+// at least ten times that duration and never below 30 s; its plain durations are in the comment beside it.
+const BUDGET_30_S = 30_000;
+
 function journalOf(workRoot: string, runId: string): JournalRecord[] {
   return new Journal(path.join(workRoot, "runs", runId, "journal.jsonl")).readAll();
 }
 
 type Ref = { result: RunResult; harness: ReturnType<typeof makeHarness>; records: JournalRecord[] };
+type Harness = ReturnType<typeof makeHarness>;
+
+// The limit of each explicit hold below. A hold whose condition is never met (a product that
+// breaks the ordering or the concurrency it holds for) is released at this limit, so the test
+// still reports through its own assertions rather than hanging.
+const HOLD_LIMIT_MS = 10_000;
+
+async function holdUntil(ready: () => boolean): Promise<void> {
+  const until = Date.now() + HOLD_LIMIT_MS;
+  while (!ready() && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+/**
+ * Settlement order by events: each named prompt's dispatch is held at the fake driver until the
+ * run journal has recorded the settlement of every prompt it waits for.
+ */
+function settleAfter(harness: Harness, order: Record<string, readonly string[]>): void {
+  const opOf = new Map<string, string>();
+  const dispatch = harness.driver.dispatch.bind(harness.driver);
+  harness.driver.dispatch = async (req, ...rest) => {
+    opOf.set(req.prompt, req.opId);
+    const prior = order[req.prompt] ?? [];
+    await holdUntil(() => {
+      let rows: JournalRecord[];
+      try { rows = journalOf(harness.workRoot, req.runId); } catch { return false; }
+      return prior.every((p) => rows.some((row) => row.kind === "settle" && row.opId === opOf.get(p)));
+    });
+    return dispatch(req, ...rest);
+  };
+}
+
+/**
+ * Concurrency by events: every dispatch is held at the fake driver until `width` dispatches (or
+ * all that remain of `total`) are in flight together, so the journal's dispatch/settle
+ * interleaving shows how many calls the product admits at once, never how fast each settled.
+ */
+function holdInFlight(harness: Harness, width: number, total: number): void {
+  let wave: Array<() => void> = [];
+  let remaining = total;
+  let limit: ReturnType<typeof setTimeout> | undefined;
+  const open = () => {
+    clearTimeout(limit);
+    remaining -= wave.length;
+    for (const release of wave.splice(0)) release();
+  };
+  const dispatch = harness.driver.dispatch.bind(harness.driver);
+  harness.driver.dispatch = async (req, ...rest) => {
+    await new Promise<void>((resolve) => {
+      wave.push(resolve);
+      if (wave.length === 1) limit = setTimeout(open, HOLD_LIMIT_MS);
+      if (wave.length >= Math.min(width, remaining)) open();
+    });
+    return dispatch(req, ...rest);
+  };
+}
 
 async function run(
   label: string,
@@ -25,8 +85,10 @@ async function run(
   opts: Parameters<typeof makeHarness>[1] = {},
   args: unknown = null,
   supervisorOverrides: Parameters<typeof makeHarness>[2] = {},
+  prepare?: (harness: Harness) => void,
 ): Promise<Ref> {
   const harness = makeHarness(label, opts, supervisorOverrides);
+  prepare?.(harness);
   const result = await harness.supervisor.run(
     { script, scriptId: label, args, driverId: "fake", callerGrant: workspaceWriteGrant() },
     workspaceWriteGrant(),
@@ -92,14 +154,19 @@ describe("normative runtime fixtures (fake driver): good AND bad reference per f
     expect(good.result.value).toBe("null");
   });
 
+  // b is held at the driver until the journal has recorded a's and c's settlements, so b
+  // settles last by construction rather than by a 30 ms delay racing two 2 ms ones (the
+  // journal writes between the dispatches could outlast that margin).
+  // Above the hold's own limit, so a b that is never held last is reported by the assertions.
   test("F5: parallel fills slots in input order even when b is slowest (bad: reordered thunks)", async () => {
     const responses = {
-      a: { kind: "value" as const, value: "A", delayMs: 2 },
-      b: { kind: "value" as const, value: "B", delayMs: 30 },
-      c: { kind: "value" as const, value: "C", delayMs: 2 },
+      a: { kind: "value" as const, value: "A" },
+      b: { kind: "value" as const, value: "B" },
+      c: { kind: "value" as const, value: "C" },
     };
     const guarantee = (r: Ref) => JSON.stringify(r.result.value) === JSON.stringify(["A", "B", "C"]);
-    const good = await run("f5-good", "async function run(){ return await parallel([()=>agent('a'),()=>agent('b'),()=>agent('c')]); }", { responses });
+    const good = await run("f5-good", "async function run(){ return await parallel([()=>agent('a'),()=>agent('b'),()=>agent('c')]); }", { responses },
+      null, {}, (harness) => settleAfter(harness, { b: ["a", "c"] }));
     // Bad reference: the same calls in a different INPUT order produce a different
     // slot ordering, so the input-order guarantee fails (proving the check is real).
     const bad = await run("f5-bad", "async function run(){ return await parallel([()=>agent('c'),()=>agent('a'),()=>agent('b')]); }", { responses });
@@ -108,7 +175,7 @@ describe("normative runtime fixtures (fake driver): good AND bad reference per f
     // Settlement order differs from input order: b (slowest) settles last.
     const settleOrder = settles(good).slice().sort((x, y) => x.settlementOrder - y.settlementOrder).map((s) => s.opId);
     expect(settleOrder[settleOrder.length - 1]).toBe(`${good.result.runId}-call-1`);
-  });
+  }, HOLD_LIMIT_MS + 20_000);
 
   test("F6: invalid schema throws before dispatch; no dispatch written (bad: a valid schema dispatches)", async () => {
     const guarantee = (r: Ref) => r.result.status === "failed" && r.harness.driver.dispatchCount() === 0;
@@ -150,6 +217,7 @@ describe("normative runtime fixtures (fake driver): good AND bad reference per f
     expect(defaulted.precedence[Object.keys(defaulted.precedence)[0]!]!.model.rule).toBe("default");
   });
 
+  // Plain: 456 / 435 / 309 ms on Windows, 135 ms on WSL2.
   test("F8: nondeterminism rejected before dispatch, incl. INDIRECT clock access (bad: no clock)", async () => {
     const guarantee = (r: Ref) => r.result.status === "failed" && r.harness.driver.dispatchCount() === 0;
     // Direct, indirect (constructor escape), argless Date, timers, crypto: all rejected.
@@ -168,7 +236,7 @@ describe("normative runtime fixtures (fake driver): good AND bad reference per f
     }
     expect(guarantee(bad)).toBe(false);
     expect(bad.harness.driver.dispatchCount()).toBe(1);
-  });
+  }, BUDGET_30_S);
 
   test("F9: args passed verbatim and recorded in run-open (bad: returns something else)", async () => {
     const args = { n: 7, tags: ["a", "b"] };
@@ -181,13 +249,17 @@ describe("normative runtime fixtures (fake driver): good AND bad reference per f
     expect(guarantee(bad)).toBe(false);
   });
 
+  // Every dispatch is held at the driver until as many calls as the cap under test admits are
+  // in flight together (holdInFlight), so the peak below is the number of calls the product ran
+  // at once, not an artefact of each 15 ms call outlasting the next dispatch's journal write.
+  // Above the four waves the two runs can hold (three of the capped run, one of the wide run), each at most HOLD_LIMIT_MS.
   test("F10: concurrency cap queues excess; none dropped (bad: a cap wide enough shows no queueing)", async () => {
     const responses = {
-      j0: { kind: "value" as const, value: 0, delayMs: 15 },
-      j1: { kind: "value" as const, value: 1, delayMs: 15 },
-      j2: { kind: "value" as const, value: 2, delayMs: 15 },
-      j3: { kind: "value" as const, value: 3, delayMs: 15 },
-      j4: { kind: "value" as const, value: 4, delayMs: 15 },
+      j0: { kind: "value" as const, value: 0 },
+      j1: { kind: "value" as const, value: 1 },
+      j2: { kind: "value" as const, value: 2 },
+      j3: { kind: "value" as const, value: 3 },
+      j4: { kind: "value" as const, value: 4 },
     };
     const script = "async function run(){ return await parallel([()=>agent('j0'),()=>agent('j1'),()=>agent('j2'),()=>agent('j3'),()=>agent('j4')]); }";
     // Dispatch is journalled after acquiring the slot, and settlement before
@@ -201,15 +273,15 @@ describe("normative runtime fixtures (fake driver): good AND bad reference per f
       }
       return r.harness.driver.dispatchCount() === 5 && peak === 2 && outstanding === 0;
     };
-    const good = await run("f10-good", script, { responses }, null, { maxConcurrency: 2 });
+    const good = await run("f10-good", script, { responses }, null, { maxConcurrency: 2 }, (harness) => holdInFlight(harness, 2, 5));
     // Bad reference: with a cap >= the fan-out, every call starts at once, so the
     // two-slot limit is observably exceeded.
-    const bad = await run("f10-bad", script, { responses }, null, { maxConcurrency: 5 });
+    const bad = await run("f10-bad", script, { responses }, null, { maxConcurrency: 5 }, (harness) => holdInFlight(harness, 5, 5));
     expect(guarantee(good)).toBe(true);
     expect(guarantee(bad)).toBe(false);
     expect(good.result.value).toEqual([0, 1, 2, 3, 4]);
     expect(bad.harness.driver.dispatchCount()).toBe(5); // none dropped either way
-  });
+  }, 4 * HOLD_LIMIT_MS + 20_000);
 
   test("F11: validation cases incl. a genuine driver refusal → no guessed value (bad: the refusal guesses)", async () => {
     const script = `

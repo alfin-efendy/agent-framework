@@ -9,7 +9,7 @@ import { assert, assertEqual } from "./_assert.ts";
 import { dispatches, runFake, settles, type Ref } from "../_harness.ts";
 import { journalOf } from "../_harness.ts";
 import { engineGroupOutcomes, GatedDriver, makeSupervisor, WRITE, type GroupOutcome, type RunResult } from "../_support.ts";
-import type { FakeResponse } from "../../../../packages/workflow/src/drivers/fake.ts";
+import { FakeDriver, type FakeResponse } from "../../../../packages/workflow/src/drivers/fake.ts";
 import type { JournalRecord } from "@afw/schemas";
 
 interface GatedRun {
@@ -79,6 +79,25 @@ async function withOutcomes(label: string, script: string, config: Parameters<ty
   return { ...ref, memberOutcomes: outcomeKeys((await engineGroupOutcomes(script)).outcomes) };
 }
 
+/**
+ * `withOutcomes` with the members' completion order held by the test: every member in
+ * `completionOrder` enters the gated driver, then they complete strictly in that order — so a
+ * "settles after" observation is decided by events, never by one delay outlasting another.
+ */
+async function withOutcomesGated(label: string, script: string, responses: Record<string, FakeResponse>,
+  completionOrder: readonly string[]): Promise<GroupRef> {
+  const driver = new GatedDriver(responses, completionOrder);
+  const { supervisor, workRoot } = makeSupervisor(label, { fake: driver }, { maxConcurrency: 3 });
+  const runP = supervisor.run({ script, scriptId: label, args: null, driverId: "fake", callerGrant: WRITE }, WRITE);
+  await Promise.all(completionOrder.map((p) => driver.waitEntered(p)));
+  driver.release();
+  const result = await runP;
+  return {
+    result, harness: { supervisor, driver: new FakeDriver({}), workRoot }, records: journalOf(workRoot, result.runId),
+    memberOutcomes: outcomeKeys((await engineGroupOutcomes(script)).outcomes),
+  };
+}
+
 const F15_SCRIPT = "async function run(){ return await parallel([()=>agent('a'), ()=>{ throw new Error('boom'); }]); }";
 const F36_SCRIPT = "async function run(){ return await parallel([()=>agent('a'), ()=>Promise.reject(new Error('r')), ()=>agent('c')]); }";
 
@@ -126,10 +145,10 @@ export const f36: Fixture = defineFixture<GroupRef>({
   guarantee: (r) =>
     r.result.status === "completed" && JSON.stringify(r.result.value) === JSON.stringify(["fake:a", null, "fake:c"]) &&
     JSON.stringify(r.memberOutcomes) === JSON.stringify(["parallel:0:-:value", "parallel:1:-:failed", "parallel:2:-:value"]),
-  // `c` is held (delayed) until after `a` settles, so the held sibling cannot win a race.
+  // `c` is held at the driver until `a` has completed, so the held sibling cannot win a race.
   good: () =>
-    withOutcomes("f36-good", F36_SCRIPT,
-      { responses: { a: { kind: "value", value: "fake:a", delayMs: 2 }, c: { kind: "value", value: "fake:c", delayMs: 30 } } }),
+    withOutcomesGated("f36-good", F36_SCRIPT,
+      { a: { kind: "value", value: "fake:a" }, c: { kind: "value", value: "fake:c" } }, ["a", "c"]),
   // Bad: all three members are agent calls, so slot 1 is a value, not null.
   bad: () => withOutcomes("f36-bad", "async function run(){ return await parallel([()=>agent('a'), ()=>agent('b'), ()=>agent('c')]); }"),
   expected: ([good]) => {
