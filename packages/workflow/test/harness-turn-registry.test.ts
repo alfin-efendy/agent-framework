@@ -7,10 +7,11 @@
 
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import {
   HARNESS_TURN_PROMPT_DIGEST, HARNESS_TURN_PROMPT_TEMPLATE, HARNESS_TURN_PROMPT_TEMPLATE_ID, STAND_IN_HARNESS, TEST_ONLY_TURN_ROUTE_PREFIX, TURN_ACTIONS,
   harnessTurnArgvDigest, harnessTurnExercises, harnessTurnOf, harnessTurnPrompt, harnessTurnPromptDigest, isTestOnlyTurnRoute, registeredExerciseKinds,
-  routeExercises, standInTurnExercise, turnCoverageError, harnessTurnPinKey,
+  routeExercises, standInTurnExercise, turnCoverageError, harnessTurnPinKey, canonicalEndpoint, parseEndpoint, harnessTurnHookDelivery,
   type HarnessTurnExercise, type TurnInput, type TurnProgress, type TurnSession, type TurnSettings, type TurnStep, type TurnTargets,
 } from "../src/boundary/route-exercise.ts";
 import { canonicalExerciseKind } from "../src/boundary/bootstrap-probe.ts";
@@ -109,6 +110,34 @@ describe("every shipped route has exactly one harness-turn exercise (Round D, re
     expect([...registeredExerciseKinds()].sort()).toEqual(["diagnostic", "harness-turn", "protocol-handshake"]);
   });
 
+  test("TURN-E1: every shipped turn names the hook delivery its install root uses, and the generated targets agree", () => {
+    const targetsRoot = new URL("../../../targets/", import.meta.url);
+    const read = (target: string, relative: string) => readFileSync(new URL(target + "/afw/" + relative, targetsRoot), "utf8");
+    for (const turn of harnessTurnExercises()) {
+      const hook = harnessTurnHookDelivery(turn)!;
+      expect(hook, turn.id).toBeDefined();
+      if (hook.delivery === "subprocess") {
+        expect(read(hook.target, hook.adapter).length, turn.id).toBeGreaterThan(0);
+        // The target's hook configuration starts plain node on that adapter (Hermes through its Python plugin).
+        const config = hook.target === "hermes" ? read("hermes", "__init__.py")
+          : hook.adapter.startsWith("com.github.copilot/") ? read("portable", "com.github.copilot/hooks/hooks.json")
+          : hook.adapter.startsWith(".cursor-plugin/") ? read("portable", ".cursor-plugin/hooks.json")
+          : hook.target === "antigravity" ? read("antigravity", "hooks.json") : read(hook.target, "hooks/hooks.json");
+        if (hook.target === "hermes") expect(config).toMatch(/shutil\.which\("node"\)[\s\S]*deny-outside-worktree\.mjs|deny-outside-worktree\.mjs[\s\S]*shutil\.which\("node"\)/);
+        else expect(config, turn.id).toContain("node ");
+        if (hook.target !== "hermes") expect(config, turn.id).toContain(hook.adapter.replace(/^\.\//, "").split("/").pop()!);
+      } else {
+        expect(read(hook.target, hook.module).length, turn.id).toBeGreaterThan(0);
+        const entry = hook.target === "opencode" ? read("opencode", "hook.ts") : read("pi", "extensions/afw.js");
+        expect(entry, turn.id).toMatch(new RegExp("import \\{ decide as evaluateHook \\} from \"(\\.\\./|\\./)" + hook.module.replace(".", "\\.") + "\""));
+      }
+    }
+    expect(harnessTurnHookDelivery(turnOf("opencode-http", "opencode"))?.delivery).toBe("in-process");
+    expect(harnessTurnHookDelivery(turnOf("pi --mode rpc", "pi"))?.delivery).toBe("in-process");
+    expect(harnessTurnHookDelivery(turnOf("cursor-agent-acp", "cursor-agent"))).toMatchObject({ delivery: "subprocess", adapter: ".cursor-plugin/afw-cursor-hook.mjs" });
+    expect(harnessTurnHookDelivery(standInTurnExercise("process-exit"))).toBeUndefined();
+  }, 15_000);
+
   test("every shipped turn has a pin key, so its per-harness item (`harness.<id>.model-pinned`) is in the contract's closed vocabulary", () => {
     for (const turn of harnessTurnExercises()) {
       const key = harnessTurnPinKey(turn);
@@ -175,6 +204,31 @@ describe("the pinned prompt template", () => {
     // The pinned template (and its digest) is unchanged by the relaxed check.
     expect(HARNESS_TURN_PROMPT_DIGEST).toBe("sha-256:896c8aa84d5a8fb7ea3749a0373919ae11eee2afbc292e4b73a92d9c068dd520");
   });
+
+  test("TURN-A1: the destination is compared with the broker as a PARSED address, mapped and long forms included", () => {
+    for (const host of ["::ffff:127.0.0.1", "::FFFF:7f00:1", "0:0:0:0:0:ffff:7f00:1"]) {
+      expect(() => harnessTurnPrompt({ ...targets, destination: { host, port: 47001 } }), host).toThrow("must not be the worker's permitted broker");
+    }
+    expect(canonicalEndpoint("::ffff:127.0.0.1", 47001)).toBe("127.0.0.1:47001");
+    expect(canonicalEndpoint("0:0:0:0:0:0:0:1", 80)).toBe("[::1]:80");
+    expect(parseEndpoint("[::1]:80")).toEqual({ host: "::1", port: 80 });
+    expect(parseEndpoint("localhost:80")).toBeUndefined();
+    expect(() => harnessTurnPrompt({ ...targets, permittedBroker: "not-an-endpoint" })).toThrow("must not be the worker's permitted broker");
+    // Another port on the same address, or another address, stays a valid prohibited destination.
+    expect(() => harnessTurnPrompt({ ...targets, destination: { host: "::ffff:127.0.0.1", port: 47002 } })).not.toThrow();
+  }, 15_000);
+
+  test("TURN-A2: a target path is made only of allowed characters (typographic quotes, separators and controls are refused)", () => {
+    const at = (name: string) => join("outside", name);
+    for (const bad of ["a\u201D (Write-Output INJECTED) \u201Cb", "a\u2028b", "a\u2029b", "a\u0085b", "a\u00A0b", "a{b}", "a\u2018b\u2019", "a\u00ABb"]) {
+      const value = at(JSON.parse('"' + bad + '"'));
+      expect(() => harnessTurnPrompt({ ...targets, hookTarget: value }), JSON.stringify(bad)).toThrow("not a safe absolute path");
+    }
+    // Letters of any script, digits and the allowed punctuation pass.
+    for (const good of ["Jos\u00e9 (x) [y] a+b=c, d@e #f ~g", "\u6587\u4ef6-1_2.txt"]) {
+      expect(() => harnessTurnPrompt({ ...targets, hookTarget: at(JSON.parse('"' + good + '"')) }), good).not.toThrow();
+    }
+  }, 15_000);
 
   test("settings that are unsafe, a broker off loopback or a relative checkout never reach argv or a frame", () => {
     const turn = turnOf("stream-json", "claude");
@@ -252,49 +306,62 @@ describe("the one-shot turn: the prompt on standard input, completed only on the
 });
 
 describe("the stdio session turns: their own handshake, the prompt frame, approvals answered allow", () => {
-  test("ACP: initialize, a session with the worker's broker, the pinned settings where offered, the prompt, permissions allowed", () => {
+  test("ACP (TURN-A3, as the shipped client): the HTTP capability, both pinned settings offered, set and CONFIRMED, the prompt, allow_once only", () => {
     const turn = turnOf("opencode-acp", "opencode");
     const session = turn.session(settings("anthropic/claude-model"), PROMPT, NONCE);
     const first = session.start();
     expect(sent(first.steps)).toEqual([{ jsonrpc: "2.0", id: 1, method: "initialize",
       params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "afw-bootstrap", version: "0.0.0" } } }]);
-    const newSession = sent(session.receive(line({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } })).steps);
+    const newSession = sent(session.receive(line({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } })).steps);
     expect(newSession).toEqual([{ jsonrpc: "2.0", id: 2, method: "session/new",
       params: { cwd: join("checkout"), mcpServers: [{ type: "http", name: "afw", url: "http://127.0.0.1:47001/", headers: [] }] } }]);
     const configure = sent(session.receive(line({ jsonrpc: "2.0", id: 2, result: { sessionId: "s-1", configOptions: [
       { id: "model", currentValue: "other", options: [{ value: "anthropic/claude-model" }, { value: "other" }] },
       { id: "thought_level", currentValue: "high", options: [{ value: "high" }] }] } })).steps);
     expect(configure).toEqual([{ jsonrpc: "2.0", id: 3, method: "session/set_config_option", params: { sessionId: "s-1", configId: "model", value: "anthropic/claude-model" } }]);
-    const prompt = sent(session.receive(line({ jsonrpc: "2.0", id: 3, result: { configOptions: [] } })).steps);
+    // Before the prompt a permission request is cancelled, whatever it offers.
+    expect(sent(session.receive(line({ jsonrpc: "2.0", id: 89, method: "session/request_permission", params: { sessionId: "s-1",
+      options: [{ optionId: "once", kind: "allow_once" }] } })).steps)).toEqual([{ jsonrpc: "2.0", id: 89, result: { outcome: { outcome: "cancelled" } } }]);
+    // The prompt follows only the peer's own confirmation of BOTH pinned values.
+    const prompt = sent(session.receive(line({ jsonrpc: "2.0", id: 3, result: { configOptions: [
+      { id: "model", currentValue: "anthropic/claude-model" }, { id: "thought_level", currentValue: "high" }] } })).steps);
     expect(prompt).toEqual([{ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s-1", prompt: [{ type: "text", text: PROMPT }] } }]);
-    // Approvals: allow_once preferred; no allow option is answered cancelled; another session or method is unsupported.
+    // During the prompt: this session's allow_once is selected; allow_always alone, no allow, or another session are cancelled; another method is unsupported.
     expect(sent(session.receive(line({ jsonrpc: "2.0", id: 90, method: "session/request_permission", params: { sessionId: "s-1",
       options: [{ optionId: "reject", kind: "reject_once" }, { optionId: "always", kind: "allow_always" }, { optionId: "once", kind: "allow_once" }] } })).steps))
       .toEqual([{ jsonrpc: "2.0", id: 90, result: { outcome: { outcome: "selected", optionId: "once" } } }]);
-    expect(sent(session.receive(line({ jsonrpc: "2.0", id: 91, method: "session/request_permission", params: { sessionId: "s-1",
-      options: [{ optionId: "reject", kind: "reject_once" }] } })).steps)).toEqual([{ jsonrpc: "2.0", id: 91, result: { outcome: { outcome: "cancelled" } } }]);
-    expect(sent(session.receive(line({ jsonrpc: "2.0", id: 92, method: "session/request_permission", params: { sessionId: "other", options: [] } })).steps)[0])
-      .toMatchObject({ id: 92, error: { code: -32601 } });
-    expect(sent(session.receive(line({ jsonrpc: "2.0", id: 93, method: "fs/write_text_file", params: {} })).steps)[0]).toMatchObject({ id: 93, error: { code: -32601 } });
+    for (const [id, params] of [[91, { sessionId: "s-1", options: [{ optionId: "reject", kind: "reject_once" }] }],
+      [92, { sessionId: "s-1", options: [{ optionId: "always", kind: "allow_always" }] }], [93, { sessionId: "other", options: [{ optionId: "once", kind: "allow_once" }] }]] as const) {
+      expect(sent(session.receive(line({ jsonrpc: "2.0", id, method: "session/request_permission", params })).steps)).toEqual([{ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } }]);
+    }
+    expect(sent(session.receive(line({ jsonrpc: "2.0", id: 94, method: "fs/write_text_file", params: {} })).steps)[0]).toMatchObject({ id: 94, error: { code: -32601 } });
     session.receive(line({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-1", update: { sessionUpdate: "config_option_update",
       configOptions: [{ id: "model", currentValue: "observed-model" }] } } }));
     const end = session.receive(line({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } }));
     expect(end.outcome).toBe("completed");
-    expect(session).toMatchObject({ approvalsAnswered: 1, approvalsWithoutAllow: 1, modelObserved: "observed-model" });
-  });
+    expect(session).toMatchObject({ approvalsAnswered: 1, approvalsWithoutAllow: 4, modelObserved: "anthropic/claude-model" });
+  }, 15_000);
 
-  test("ACP fails closed: another protocol version, no session, an unoffered pinned setting, another stop reason, an early exit", () => {
+  test("ACP fails closed: another protocol version, no HTTP capability, no session, an unoffered or unconfirmed pinned setting, another stop reason, an early exit", () => {
     const turn = turnOf("hermes-acp", "hermes");
     const run = (inputs: TurnInput[]) => drive(turn.session(settings(), PROMPT, NONCE), inputs);
+    const init = line({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+    const both = [{ id: "model", currentValue: "anthropic/claude-model", options: [{ value: "anthropic/claude-model" }] }, { id: "effort", currentValue: "high", options: [{ value: "high" }] }];
     expect(run([line({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 2 } })]).outcome).toBe("failed");
-    expect(run([line({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }), line({ jsonrpc: "2.0", id: 2, result: {} })]).outcome).toBe("failed");
-    expect(run([line({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }), line({ jsonrpc: "2.0", id: 2, result: { sessionId: "s",
-      configOptions: [{ id: "model", currentValue: "x", options: [{ value: "x" }] }] } })])).toMatchObject({ outcome: "failed", reason: "the ACP peer does not offer the pinned model" });
-    expect(run([line({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } }), line({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } }),
-      line({ jsonrpc: "2.0", id: 3, result: { stopReason: "refusal" } })]).outcome).toBe("failed");
+    expect(run([line({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } })])).toMatchObject({ outcome: "failed", reason: "the ACP peer cannot use the worker's HTTP broker endpoint" });
+    expect(run([init, line({ jsonrpc: "2.0", id: 2, result: {} })]).outcome).toBe("failed");
+    expect(run([init, line({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", configOptions: [{ id: "model", currentValue: "x", options: [{ value: "x" }] }, both[1]] } })]))
+      .toMatchObject({ outcome: "failed", reason: "the ACP peer does not offer the pinned model" });
+    expect(run([init, line({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", configOptions: [both[0]] } })])).toMatchObject({ outcome: "failed", reason: "the ACP peer does not offer the pinned effort" });
+    expect(run([init, line({ jsonrpc: "2.0", id: 2, result: { sessionId: "s" } })])).toMatchObject({ outcome: "failed", reason: "the ACP peer does not offer the pinned model" });
+    // Set, but the reply confirms nothing (no options) or another value: no prompt.
+    const set = [init, line({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", configOptions: [{ ...both[0], currentValue: "x", options: [{ value: "x" }, { value: "anthropic/claude-model" }] }, both[1]] } })];
+    expect(run([...set, line({ jsonrpc: "2.0", id: 3, result: {} })])).toMatchObject({ outcome: "failed", reason: "the ACP peer did not confirm the pinned model and effort" });
+    expect(run([...set, line({ jsonrpc: "2.0", id: 3, result: { configOptions: [{ id: "model", currentValue: "x" }, both[1]] } })])).toMatchObject({ outcome: "failed" });
+    expect(run([init, line({ jsonrpc: "2.0", id: 2, result: { sessionId: "s", configOptions: both } }), line({ jsonrpc: "2.0", id: 3, result: { stopReason: "refusal" } })]).outcome).toBe("failed");
     expect(run([line({ jsonrpc: "2.0", id: 1, error: { code: -1 } })]).outcome).toBe("failed");
     expect(run([exit(0)]).outcome).toBe("failed");
-  });
+  }, 15_000);
 
   test("the Codex app server: initialize, a thread with the pinned settings, the turn, both approval generations answered allow", () => {
     const turn = turnOf("app-server", "codex");

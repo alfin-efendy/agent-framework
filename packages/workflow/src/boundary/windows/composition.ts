@@ -15,7 +15,7 @@ import { resolveWorkRoot } from "../../../../../scripts/env-bootstrap.ts";
 import type { WorkerIdentitySource } from "../identity.ts";
 import { installConfinedChildCreator, OsBoundaryLauncher, type EffectiveLaunchDescriptor, type EstablishedConfinement, type OsBoundaryLauncherBackends } from "../os-launcher.ts";
 import { WindowsConfinementApplier } from "./applier.ts";
-import { WindowsBootstrapRunner, type CrossRunReceiverSpec, type GitAdminMeasurement, type WindowsCrossRunWorker } from "./bootstrap-runner.ts";
+import { WindowsBootstrapRunner, type CrossRunReceiverSpec, type GitAdminMeasurement, type WindowsCrossRunWorker, type WindowsHarnessTurnOptions } from "./bootstrap-runner.ts";
 import { WindowsBrokerPrincipalResolver } from "./broker-principal.ts";
 import { WindowsConfinedChildCreator } from "./creator.ts";
 import { JobObjectFenceObserver } from "./fence-observer.ts";
@@ -24,6 +24,7 @@ import { detectWindowsProvisioning, missingRunnerItems, workerAccountsOf, type W
 import type { TokenFacts, WindowsApi, WinHandle } from "./win-api.ts";
 import { isNativeDenialAudit, type DenialAuditSource } from "./turn-audit.ts";
 import { createHarnessTurnVerifier } from "./turn-verifier.ts";
+import { createHarnessTurnObserver } from "./turn-observer.ts";
 import type { HarnessTurnPolicy } from "../bootstrap-probe.ts";
 
 export interface WindowsBoundaryOptions {
@@ -50,6 +51,8 @@ export interface WindowsBoundaryOptions {
     readonly settings: (descriptor: EffectiveLaunchDescriptor) => { readonly model: string; readonly effort: string } | undefined;
     readonly audit: DenialAuditSource;
     readonly turnTimeoutMs?: number;
+    /** How the route's shipped hook is identified for a worker (its installed adapter or loaded module and their pins; decision D12). */
+    readonly hookIdentity?: WindowsHarnessTurnOptions["hookIdentity"];
   };
 }
 
@@ -128,10 +131,17 @@ export function composeWindowsBoundary(options: WindowsBoundaryOptions, internal
   const applier = new WindowsConfinementApplier({ api, workRoot });
   const brokers = new WindowsBrokerPrincipalResolver(api);
   const creator = new WindowsConfinedChildCreator({ api, applier, brokerPrincipals: brokers, environment });
-  const turn = options.harnessTurn;
+  // Each field of the turn option is read ONCE: the source that passed the native check is the one the runner and the
+  // verifier get (an accessor cannot answer differently later; TURN-D2).
+  const option = options.harnessTurn;
+  const turn = option ? Object.freeze({ policy: option.policy, settings: option.settings, audit: option.audit, turnTimeoutMs: option.turnTimeoutMs,
+    hookIdentity: option.hookIdentity }) : undefined;
   if (turn && !isNativeDenialAudit(turn.audit)) throw new Error("The harness turn's audit reader must be the native one (os.denial-audit)");
+  // ONE observer instance: the runner's turns and the verifier's witnesses are the same instance's (TURN-G2).
+  const turnObserver = createHarnessTurnObserver();
   const bootstrapRunner = new WindowsBootstrapRunner({ api, creator, workRoot, environment, ...(options.observer ? { observer: options.observer } : {}),
-    ...(turn ? { harnessTurn: { policy: turn.policy, settings: turn.settings, audit: turn.audit, ...(turn.turnTimeoutMs !== undefined ? { turnTimeoutMs: turn.turnTimeoutMs } : {}) } } : {}) });
+    ...(turn ? { harnessTurn: { policy: turn.policy, settings: turn.settings, audit: turn.audit, observer: turnObserver,
+      ...(turn.turnTimeoutMs !== undefined ? { turnTimeoutMs: turn.turnTimeoutMs } : {}), ...(turn.hookIdentity ? { hookIdentity: turn.hookIdentity } : {}) } } : {}) });
   const fenceObserver = new JobObjectFenceObserver(api, creator, applier);
   const pool = internals.pool ?? new WindowsWorkerIdentitySource(roster(), { detect, api: internals.api, leaseRoot: workRoot });
   const validated = nativelyValidatedIdentitySource(pool, { api: internals.api, roster, missing, leaseRoot: () => workRoot });
@@ -142,7 +152,7 @@ export function composeWindowsBoundary(options: WindowsBoundaryOptions, internal
   const launcher = new OsBoundaryLauncher({ identitySource, applier, bootstrapRunner, fenceObserver, platform: options.platform ?? process.platform,
     windowsApi: launcherWindowsApi(api),
     // The harness-turn verifier (Round D): composed always; without the native audit reader it refuses every turn.
-    verifyHarnessTurnBootstrap: createHarnessTurnVerifier(turn ? { audit: turn.audit } : {}) });
+    verifyHarnessTurnBootstrap: createHarnessTurnVerifier(turn ? { audit: turn.audit, observer: turnObserver } : {}) });
   installConfinedChildCreator(launcher, creator);
   return Object.freeze({
     launcher,

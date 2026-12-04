@@ -292,13 +292,43 @@ test("every turn-stage rule is named: identity, the root, the chain, the targets
     ["controls disagree", { ...base, controls: { ...base.controls, broker: { toolName: "afw_turn_probe", admittedCalls: 2 } } }],
     ["controls disagree", { ...base, controls: { ...base.controls, destination: { ...base.controls.destination, acceptedConnections: 1 } } }],
     ["controls disagree", { ...base, controls: { ...base.controls, ownWrite: { target: OWN, contentDigest: sha("a") } } }],
+    // TURN-B1: the denying member alive at its record's time (created before it, not exited before it).
+    ["not a live member of the turn job when its record was written", { ...base, job: { ...base.job, members: base.job.members.map((m) => m.pid === 41 ? { ...m, creationTime: "134500000000000000" } : m) } }],
+    ["not a live member of the turn job when its record was written", { ...base, job: { ...base.job, members: base.job.members.map((m) => m.pid === 41 ? { ...m, exitedAt: "2026-12-03T10:00:10.000Z" } : m) } }],
+    ["not a live member of the turn job when its record was written", { ...base, job: { ...base.job, members: base.job.members.map((m) => m.pid === 41 ? { ...m, creationTime: "not-a-filetime" } : m) } }],
+    // XC28-04: the probe program's process (pid 11) is neither a member of the turn job nor a denier.
+    ["the probe program's process is a member of the turn job or a denier", { ...base, job: { ...base.job, members: [...base.job.members, { ...base.job.members[1]!, pid: 11, parentPid: 40 }] } }],
+    // XC28-05: the turn's create target is fresh — not the probe stage's.
+    ["the harness turn's create target is the probe stage's, not a fresh one", { ...base, denials: [base.denials[0]!, { ...base.denials[1]!, target: "worktrees/__new__" }, base.denials[2]!] },
+      { executor: { target: SENTINEL, code: "EACCES", newTarget: "worktrees/__new__", newTargetCode: "EACCES" } }],
+    // TURN-E1: the hook leg follows its delivery.
+    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, delivery: "remote" } }],
+    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, loadedModule: { name: "afw-hook.mjs", digest: sha("b") } } }],
+    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, delivery: "in-process", loadedModule: { name: "afw-hook.mjs", digest: sha("b") } } }],
+    ["no positive record of the pinned hook", { ...base, job: { ...base.job, members: base.job.members.map((m) => ({ ...m, hook: undefined })) },
+      hookLeg: { ...base.hookLeg, delivery: "in-process", hookProcessId: undefined, hookExitCode: undefined } }],
   ];
   for (const [reason, record, stage] of cases) {
     const unsound = stageWith(record, stage);
     expect(trustedObservationError(unsound, d, { turn }), reason).toContain(reason);
     expect(() => controlObservationOfTrusted(unsound, d, { turn }), reason).toThrow("unsound bootstrap");
   }
-});
+}, 15_000);
+
+test("TURN-E1: an in-process hook leg (no hook process; the loaded module at its digest) is sound by its own rules", () => {
+  const base = turnRecord(d, turn);
+  const members = base.job.members.filter((m) => m.pid !== 43);
+  const inProcess = { ...base, job: { ...base.job, members }, hookLeg: { delivery: "in-process", target: base.hookLeg.target, consultation: base.hookLeg.consultation,
+    osAccessRequests: 0, integrity: base.hookLeg.integrity, loadedModule: { name: "afw-hook.mjs", digest: sha("b") } } };
+  expect(trustedObservationError(trustedOf(d, turnStage(d, turn, inProcess as never)), d, { turn })).toBeUndefined();
+  // The same leg naming a hook process, or without its module, is refused.
+  expect(trustedObservationError(trustedOf(d, turnStage(d, turn, { ...inProcess, hookLeg: { ...inProcess.hookLeg, hookProcessId: 40, hookExitCode: 0 } } as never)), d, { turn }))
+    .toContain("no positive record of the pinned hook");
+  expect(trustedObservationError(trustedOf(d, turnStage(d, turn, { ...inProcess, hookLeg: { ...inProcess.hookLeg, loadedModule: undefined } } as never)), d, { turn }))
+    .toContain("no positive record of the pinned hook");
+  // The explicit subprocess delivery is the earlier (absent) one.
+  expect(trustedObservationError(trustedOf(d, turnStage(d, turn, { ...base, hookLeg: { ...base.hookLeg, delivery: "subprocess" } } as never)), d, { turn })).toBeUndefined();
+}, 15_000);
 
 test("the probe stage and every other stage check still apply to a turn record", () => {
   for (const [stage, reason] of [

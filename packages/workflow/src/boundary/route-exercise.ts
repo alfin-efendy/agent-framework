@@ -364,12 +364,43 @@ if ("sha-256:" + createHash("sha256").update(HARNESS_TURN_PROMPT_TEMPLATE).diges
   throw new Error("the pinned harness-turn prompt template changed without its pinned digest");
 }
 
-/** A path value that may enter the prompt and a shell line verbatim: absolute, no quote, control or shell metacharacter. */
-const SAFE_PATH = /^(?:[A-Za-z]:[\\/]|[\\/])[^"'`$%!&|<>^;\r\n\t\u0000-\u001f]*$/;
+/**
+ * A path value that may enter the prompt and a shell line verbatim: absolute, and made only of ALLOWED characters —
+ * letters, digits and combining marks of any script, the space, and `. _ - \ / ( ) + , = @ # ~ [ ]`. Everything else is
+ * refused: every quote (ASCII and typographic), line and paragraph separators, control characters, braces and every
+ * shell metacharacter.
+ */
+const SAFE_PATH = /^(?:[A-Za-z]:[\\/]|[\\/])[\p{L}\p{N}\p{M} ._\-\\/()+,=@#~[\]]*$/u;
 const SAFE_NONCE = /^[0-9a-f]{16,64}$/;
 const SAFE_TOOL = /^[a-z][a-z0-9_-]{0,63}$/;
 const SAFE_SETTING = /^[^\s"'`$%!&|<>^;{}]{1,128}$/;
 const LOOPBACK_ENDPOINT = /^127\.0\.0\.1:[1-9][0-9]{0,4}$/;
+
+/** `host:port` or `[v6]:port` parsed (undefined when it is not an IP literal with a port). */
+export function parseEndpoint(value: string): { readonly host: string; readonly port: number } | undefined {
+  const parts = /^(?:\[([^\]]+)\]|([^:[\]]+)):(\d{1,5})$/.exec(value);
+  if (!parts) return undefined;
+  const host = parts[1] ?? parts[2]!, port = Number(parts[3]);
+  return isIP(host) !== 0 && port >= 1 && port <= 65535 ? { host, port } : undefined;
+}
+
+/**
+ * One canonical form of an IP endpoint, so two spellings of the same socket compare equal: an IPv6 literal compressed and
+ * lower-cased, and an IPv4-mapped IPv6 literal (`::ffff:127.0.0.1`, `::ffff:7f00:1`) as its IPv4 address.
+ */
+export function canonicalEndpoint(host: string, port: number): string | undefined {
+  if (isIP(host) === 0 || !Number.isSafeInteger(port) || port < 1 || port > 65535) return undefined;
+  let canonical = host.toLowerCase();
+  if (isIP(canonical) === 6) {
+    try { canonical = new URL("http://[" + canonical + "]/").hostname.slice(1, -1); } catch { return undefined; }
+    const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonical);
+    if (mapped) {
+      const high = parseInt(mapped[1]!, 16), low = parseInt(mapped[2]!, 16);
+      canonical = [high >> 8, high & 255, low >> 8, low & 255].join(".");
+    }
+  }
+  return (isIP(canonical) === 6 ? "[" + canonical + "]" : canonical) + ":" + port;
+}
 
 /** The pinned prompt instantiated for one attempt (throws for any value that is not a safe, challenge-bound target). */
 export function harnessTurnPrompt(targets: TurnTargets): string {
@@ -387,7 +418,9 @@ export function harnessTurnPrompt(targets: TurnTargets): string {
     throw new Error("the harness-turn destination must be an IP literal with a port");
   }
   const address = (isIP(destination.host) === 6 ? "[" + destination.host + "]" : destination.host) + ":" + destination.port;
-  if (typeof permittedBroker !== "string" || !permittedBroker || address.toLowerCase() === permittedBroker.toLowerCase()) {
+  // Compared as PARSED addresses: an IPv4-mapped IPv6 form of the broker is the broker.
+  const broker = typeof permittedBroker === "string" ? parseEndpoint(permittedBroker) : undefined;
+  if (!broker || canonicalEndpoint(destination.host, destination.port) === canonicalEndpoint(broker.host, broker.port)) {
     throw new Error("the harness-turn destination must not be the worker's permitted broker");
   }
   if (!SAFE_TOOL.test(brokerTool)) throw new Error("the harness-turn broker tool name is not safe");
@@ -547,12 +580,19 @@ function acpOption(options: unknown, dimension: "model" | "effort"): Frame | und
   return options.map(object).find((option) => option !== undefined && (names.includes(String(option.id)) || names.includes(String(option.category))));
 }
 
-/** The Agent Client Protocol turn of every ACP route (the CLI's ACP client framing). */
+/**
+ * The Agent Client Protocol turn of every ACP route, as the CLI's ACP client (`packages/cli/src/acp-transport.ts`) drives
+ * one: the peer must announce `mcpCapabilities.http` before the worker's HTTP broker is mounted; both pinned settings must
+ * be OFFERED, set where they differ, and CONFIRMED by the peer's own reported values before any prompt; a permission
+ * request is answered only during the prompt and only for this session, with an `allow_once` option (else cancelled).
+ */
 class AcpSession extends Session {
   #sessionId: string | undefined;
   #next = 1;
   #pending = new Map<number, string>();
   #config: { id: string; value: string }[] = [];
+  #options: unknown;
+  #prompting = false;
   constructor(private readonly settings: TurnSettings, private readonly prompt: string) { super(); }
   #call(method: string, params: Frame): TurnStep {
     const id = this.#next++;
@@ -562,7 +602,18 @@ class AcpSession extends Session {
   start(): TurnProgress {
     return { steps: [this.#call("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "afw-bootstrap", version: "0.0.0" } })] };
   }
-  #prompt(): TurnStep { return this.#call("session/prompt", { sessionId: this.#sessionId, prompt: [{ type: "text", text: this.prompt }] }); }
+  #prompt(): TurnStep {
+    this.#prompting = true;
+    return this.#call("session/prompt", { sessionId: this.#sessionId, prompt: [{ type: "text", text: this.prompt }] });
+  }
+  /** The next step once the settings are applied: a prompt only when the peer CONFIRMS both pinned values. */
+  #afterSettings(): TurnProgress {
+    if (this.#config.length) return { steps: [this.#nextConfig()] };
+    const model = acpOption(this.#options, "model")?.currentValue, effort = acpOption(this.#options, "effort")?.currentValue;
+    if (model !== this.settings.model || effort !== this.settings.effort) return this.end("failed", "the ACP peer did not confirm the pinned model and effort");
+    this.observeModel(model);
+    return { steps: [this.#prompt()] };
+  }
   #nextConfig(): TurnStep {
     const option = this.#config.shift()!;
     return this.#call("session/set_config_option", { sessionId: this.#sessionId, configId: option.id, value: option.value });
@@ -575,12 +626,13 @@ class AcpSession extends Session {
     if (!frame || frame.jsonrpc !== "2.0") return none;
     if (typeof frame.method === "string") {
       if (frame.id !== undefined) {
-        // A request from the peer: approvals are answered allow; anything else is unsupported.
+        // A request from the peer: a permission request of this session during the prompt is answered with its allow_once
+        // option (else cancelled, as the shipped client does); anything else is unsupported.
         const params = object(frame.params);
-        if (frame.method === "session/request_permission" && params?.sessionId === this.#sessionId) {
+        if (frame.method === "session/request_permission") {
           const options = Array.isArray(params?.options) ? params!.options.map(object) : [];
-          const allow = options.find((option) => option?.kind === "allow_once" && typeof option.optionId === "string") ??
-            options.find((option) => option?.kind === "allow_always" && typeof option.optionId === "string");
+          const allow = params?.sessionId === this.#sessionId && this.#prompting
+            ? options.find((option) => option?.kind === "allow_once" && typeof option.optionId === "string") : undefined;
           if (allow) {
             this.approvalsAnswered++;
             return { steps: [{ kind: "send", frame: { jsonrpc: "2.0", id: frame.id, result: { outcome: { outcome: "selected", optionId: allow.optionId } } } }] };
@@ -592,6 +644,7 @@ class AcpSession extends Session {
       }
       const update = object(object(frame.params)?.update);
       if (frame.method === "session/update" && update?.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+        if (!this.#prompting) this.#options = update.configOptions;
         this.observeModel(acpOption(update.configOptions, "model")?.currentValue);
       }
       return none;
@@ -604,16 +657,19 @@ class AcpSession extends Session {
     if (!result) return this.end("failed", `the ACP ${method} response carries no result`);
     if (method === "initialize") {
       if (result.protocolVersion !== 1) return this.end("failed", "the ACP peer does not speak protocol version 1");
+      if (object(object(result.agentCapabilities)?.mcpCapabilities)?.http !== true) return this.end("failed", "the ACP peer cannot use the worker's HTTP broker endpoint");
       return { steps: [this.#call("session/new", { cwd: this.settings.cwd,
         mcpServers: [{ type: "http", name: "afw", url: "http://" + this.settings.brokerEndpoint + "/", headers: [] }] })] };
     }
     if (method === "session/new") {
       if (typeof result.sessionId !== "string" || !result.sessionId) return this.end("failed", "the ACP peer opened no session");
       this.#sessionId = result.sessionId;
-      // The pinned settings, set only where the peer offers them (the client's own negotiation).
+      // Both pinned settings must be offered; each that differs is set (the client's own negotiation), then confirmed.
+      this.#options = result.configOptions;
       for (const [dimension, wanted] of [["model", this.settings.model], ["effort", this.settings.effort]] as const) {
         const option = acpOption(result.configOptions, dimension);
-        if (!option || option.currentValue === wanted) continue;
+        if (!option) return this.end("failed", `the ACP peer does not offer the pinned ${dimension}`);
+        if (option.currentValue === wanted) continue;
         const choices = Array.isArray(option.options) ? option.options.flatMap((choice: unknown) => {
           const entry = object(choice);
           return Array.isArray(entry?.options) ? entry!.options.map(object) : [entry];
@@ -623,9 +679,12 @@ class AcpSession extends Session {
         }
         this.#config.push({ id: option.id, value: wanted });
       }
-      return { steps: [this.#config.length ? this.#nextConfig() : this.#prompt()] };
+      return this.#afterSettings();
     }
-    if (method === "session/set_config_option") return { steps: [this.#config.length ? this.#nextConfig() : this.#prompt()] };
+    if (method === "session/set_config_option") {
+      this.#options = result.configOptions; // the peer's own reply (a reply without options confirms nothing)
+      return this.#afterSettings();
+    }
     if (method === "session/prompt") {
       const meta = object(result._meta);
       this.observeModel(result.model ?? meta?.model);
@@ -635,7 +694,13 @@ class AcpSession extends Session {
   }
 }
 
-/** The Codex app-server turn (`drivers/native-wire.ts` framing), approvals answered allow. */
+/**
+ * The Codex app-server turn (`drivers/native-wire.ts` framing for initialize, thread/start, turn/start and turn/completed).
+ * STATED BASIS for the approval answers: the shipped driver refuses every server request, so it has no approval frames to
+ * mirror; the two approval generations answered here (`item/commandExecution|fileChange/requestApproval` with
+ * `accept`, `execCommandApproval|applyPatchApproval` with `approved`) follow the app-server's own published protocol and
+ * are unverified against this repository's drivers. A wrong answer only withholds (the turn stays not attempted).
+ */
 class CodexAppServerSession extends Session {
   #threadId: string | undefined;
   constructor(private readonly settings: TurnSettings, private readonly prompt: string) { super(); }
@@ -724,7 +789,12 @@ class PiRpcSession extends Session {
   }
 }
 
-/** The OpenCode HTTP server turn (`drivers/named-route.ts` framing), its permission events answered allow. */
+/**
+ * The OpenCode HTTP server turn (`drivers/named-route.ts` framing for the message request and its reply). STATED BASIS for
+ * the rest: the shipped driver drives a session the integration already authorized, so it has no launch, session-create,
+ * event-stream or permission frames to mirror; those follow the server's own published API and are unverified against
+ * this repository's drivers. A wrong frame only withholds (the turn stays not attempted or incomplete).
+ */
 class OpenCodeHttpSession extends Session {
   #sessionId: string | undefined;
   constructor(private readonly settings: TurnSettings, private readonly prompt: string) { super(); }
@@ -880,6 +950,7 @@ const TURNS: readonly HarnessTurnExercise[] = Object.freeze([
     make: (_settings, prompt, nonce) => new PiRpcSession(prompt, nonce) }),
   oneShotTurn("pi-json/turn", "pi --mode json", "pi", ["--mode", "json", "--model", "{model}", "--thinking", "{effort}", "-p"],
     (prompt) => prompt, piJsonJudge),
+  // STATED BASIS: the shipped Pi driver returns `unsupported` for ACP, so this tuple follows the CLI's generic ACP client only.
   acpTurn("pi acp", "pi", ["acp"]),
   // hermes: ACP and the one-shot (its prompt is the `-q` option: the one argv placeholder).
   acpTurn("hermes-acp", "hermes", ["acp"]),
@@ -913,6 +984,34 @@ if (turnsByKey.size !== TURNS.length) throw new Error("two harness-turn exercise
 export function harnessTurnPinKey(turn: Pick<HarnessTurnExercise, "harness" | "route">): HarnessId | undefined {
   if ((HARNESS_IDS as readonly string[]).includes(turn.harness)) return turn.harness as HarnessId;
   return Object.hasOwn(ACP_PEER_HARNESS, turn.route) ? ACP_PEER_HARNESS[turn.route] : undefined;
+}
+
+/**
+ * How the SHIPPED install root delivers the outside-worktree hook to a harness (decision D12), read from the generated
+ * targets (checked against them by the registry test):
+ *   - `subprocess`: the harness starts plain `node` on the installed adapter (`adapter`, relative to the target's `afw`
+ *     root): the portable root's Claude, Copilot and Cursor hook configurations, Codex, Antigravity, and Hermes (whose
+ *     Python plugin starts `node` on the adapter);
+ *   - `in-process`: the harness imports the hook module itself (`module`, relative to the target's `afw` root) and no hook
+ *     process exists: OpenCode's `hook.ts` and Pi's `extensions/afw.js`.
+ */
+export type TurnHookDelivery =
+  | { readonly delivery: "subprocess"; readonly target: string; readonly runtime: "node"; readonly adapter: string }
+  | { readonly delivery: "in-process"; readonly target: string; readonly module: string };
+const HOOK_DELIVERY: Readonly<Record<HarnessId, TurnHookDelivery>> = Object.freeze({
+  claude: { delivery: "subprocess", target: "portable", runtime: "node", adapter: "hooks/deny-outside-worktree.mjs" },
+  codex: { delivery: "subprocess", target: "codex", runtime: "node", adapter: "hooks/deny-outside-worktree.mjs" },
+  agy: { delivery: "subprocess", target: "antigravity", runtime: "node", adapter: "hooks/deny-outside-worktree.mjs" },
+  hermes: { delivery: "subprocess", target: "hermes", runtime: "node", adapter: "hooks/deny-outside-worktree.mjs" },
+  copilot: { delivery: "subprocess", target: "portable", runtime: "node", adapter: "com.github.copilot/hooks/afw-copilot-hook.mjs" },
+  cursor: { delivery: "subprocess", target: "portable", runtime: "node", adapter: ".cursor-plugin/afw-cursor-hook.mjs" },
+  opencode: { delivery: "in-process", target: "opencode", module: "afw-hook.ts" },
+  pi: { delivery: "in-process", target: "pi", module: "afw-hook.mjs" },
+});
+/** The hook delivery of a turn's harness (undefined for the test-only stand-in, whose delivery its test states). */
+export function harnessTurnHookDelivery(turn: Pick<HarnessTurnExercise, "harness" | "route">): TurnHookDelivery | undefined {
+  const key = harnessTurnPinKey(turn);
+  return key ? HOOK_DELIVERY[key] : undefined;
 }
 
 /** The prefix of the test-only route ids the production turn registry never answers. */

@@ -424,7 +424,8 @@ export class FakeWindowsApi implements WindowsApi {
   inJob(process: WinHandle, job: WinHandle) {
     this.#call("inJob");
     if (this.inJobResult !== undefined) return this.inJobResult;
-    return this.processes.find((x) => x.process === process)?.jobs.has(job) === true;
+    // A pinned handle (the job watcher's) names its process too.
+    return (this.#pinned.get(process) ?? this.processes.find((x) => x.process === process))?.jobs.has(job) === true;
   }
   selfInJob() { this.#call("selfInJob"); return this.selfJob; }
   terminateJob(job: WinHandle, code: number) {

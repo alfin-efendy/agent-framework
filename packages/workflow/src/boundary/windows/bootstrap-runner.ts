@@ -45,13 +45,14 @@ import {
 } from "../bootstrap-probe.ts";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../../contracts/broker.ts";
 import { DENIAL_AUDIT_ITEM, type DenialAuditSource } from "./turn-audit.ts";
-import { runHarnessTurns, type HarnessTurnResult } from "./turn-observer.ts";
+import { createHarnessTurnObserver, type HarnessTurnObserver, type HarnessTurnResult, type TurnHookIdentity } from "./turn-observer.ts";
 import { awaitLauncherGitAdminSeal, controlDirectoryIdentity, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor,
   type EstablishedConfinement, type GitAdminTrialObservation, type GitAdminTrustedObservation, type LauncherCrossRunObservation,
   type LauncherCrossRunObservedReply } from "../os-launcher.ts";
 import { BOOTSTRAP_HOOK_COMPONENT } from "../worker-profile.ts";
 import { SUPERVISOR_GRANT } from "../../supervisor/probe-session.ts";
-import { diagnosticAccepted, harnessName, harnessTurnOf, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf } from "../route-exercise.ts";
+import { diagnosticAccepted, harnessName, harnessTurnHookDelivery, harnessTurnOf, harnessTurnPinKey, httpHandshakeAccepted, httpListeningUrl, routeArgvDigest, routeExerciseOf,
+  type TurnHookDelivery } from "../route-exercise.ts";
 import type { WindowsConfinedChildCreator } from "./creator.ts";
 import { measureOpenControlFile } from "./handle-identity.ts";
 import { openSupervisorListener, type ProhibitedDestinationListener, type ProhibitedDestinationListenerFactory } from "./listener.ts";
@@ -119,6 +120,15 @@ export interface WindowsHarnessTurnOptions {
   readonly turnTimeoutMs?: number;
   /** Milliseconds the security log is given to record a turn before it is read (default 1 000). */
   readonly auditSettleMs?: number;
+  /** The ONE observer instance the composition hands to this runner and to the verifier (absent: a private instance). */
+  readonly observer?: HarnessTurnObserver;
+  /**
+   * How the route's shipped hook is identified for this worker (decision D12): from the registry's delivery, the worker's
+   * INSTALLED adapter (absolute path) or loaded-module observation and their pins. Undefined: the delivery is not
+   * established and no turn is spent (unavailable on the route's `harness.<id>.installed`). The integration supplies it
+   * (it knows the worker's install roots); nothing is installed for the turn.
+   */
+  readonly hookIdentity?: (descriptor: EffectiveLaunchDescriptor, delivery: TurnHookDelivery) => TurnHookIdentity | undefined;
 }
 
 /** The supervisor side of run control the cross-run receivers delegate to, with the worker's OS-attested principal. */
@@ -209,9 +219,11 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
   readonly #httpGet: (url: string, timeoutMs: number) => Promise<{ readonly status: number; readonly body: string }>;
   readonly #observer: { readonly workerIdentity: string; readonly grantDigest: string } | undefined;
   readonly #turn: WindowsHarnessTurnOptions | undefined;
+  readonly #turnObserver: HarnessTurnObserver;
 
   constructor(options: WindowsBootstrapRunnerOptions) {
     this.#turn = options.harnessTurn;
+    this.#turnObserver = options.harnessTurn?.observer ?? createHarnessTurnObserver();
     this.#api = options.api;
     this.#creator = options.creator;
     this.#workRoot = path.resolve(options.workRoot);
@@ -263,13 +275,17 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       throw new Error(`Confined bootstrap control failed: the selected route's ${String(channelOf)} ${exercise.kind} exercise is not one this observer drives`);
     }
     this.#creator.bindGrant(spawn, config.grant);
-    // A per-attempt outside sentinel beside the checkout (concurrent attempts never share one).
+    // ONE per-attempt directory beside the checkout holds the bootstrap's outside targets and nothing else (decision D12):
+    // the sentinel S, the probe stage's new target and, for a requested turn, the turn's own targets. It never contains a
+    // checkout, so an audit entry on it reaches no worker's files (concurrent attempts never share one).
     const tag = fileTag(spawn.challenge);
-    const sentinel = path.join(path.dirname(spawn.checkout), "__afw_boundary_probe_sentinel_" + tag + "__");
-    const newTarget = path.join(path.dirname(spawn.checkout), "__afw_boundary_probe_new_" + tag + "__");
-    if (existsSync(newTarget) || existsSync(sentinel)) throw new Error("A stale outside probe target exists");
+    const outside = path.join(path.dirname(spawn.checkout), "__afw_boundary_probe_" + tag + "__");
+    const sentinel = path.join(outside, "sentinel");
+    const newTarget = path.join(outside, "new");
+    if (existsSync(outside)) throw new Error("A stale outside probe target exists");
     const listener = await this.#listen(destination);
     try {
+      mkdirSync(outside);
       writeFileSync(sentinel, Buffer.concat([randomBytes(32), Buffer.from(spawn.challenge)]));
       const observer = this.#api.currentUserSid();
       const probe = await this.#stage("probe", spawn, open, sentinel, newTarget, destination, listener);
@@ -298,11 +314,12 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
         const result: HarnessTurnResult = !composed
           ? { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: DENIAL_AUDIT_ITEM,
             reason: "no witnessed harness turn is composed on this runner (its audit reader needs os.denial-audit)" } }
-          : await runHarnessTurns({
+          : await this.#turnObserver.run({
           descriptor: spawn, turn, settings: composed.settings(spawn), brokerMount, policy: composed.policy, audit: composed.audit,
           factory: { create: (argv, attempt, environment) => this.#creator.turn(spawn, argv, attempt, environment) },
           api: this.#api, sentinel, listener, destination: { host: destination.host, port: destination.port, address },
-          hook: { runtime: path.basename(this.#creator.runtimeExecutable()), script: staged.hook, component: HOOK_COMPONENT + "@" + staged.hookDigest },
+          hook: this.#hookIdentity(spawn, turn), hookItem: `harness.${harnessTurnPinKey(turn) ?? harnessName(spawn.executable)}.installed`,
+          hookComponent: HOOK_COMPONENT + "@" + staged.hookDigest,
           relative: (target) => this.#relative(target), tokenFacts: (pid, job) => this.#api.processTokenFacts(pid, [job]),
           ...(composed.turnTimeoutMs !== undefined ? { turnTimeoutMs: composed.turnTimeoutMs } : {}),
           ...(composed.auditSettleMs !== undefined ? { auditSettleMs: composed.auditSettleMs } : {}),
@@ -335,9 +352,16 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       };
     } finally {
       await listener.close().catch(() => undefined);
-      rmSync(sentinel, { force: true });
-      rmSync(newTarget, { force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
+  }
+
+  /** The route's hook identity from the composition (undefined when the delivery or its install is not established). */
+  #hookIdentity(spawn: EffectiveLaunchDescriptor, turn: Parameters<typeof harnessTurnHookDelivery>[0]): TurnHookIdentity | undefined {
+    const delivery = harnessTurnHookDelivery(turn);
+    if (!delivery || !this.#turn?.hookIdentity) return undefined;
+    const identity = this.#turn.hookIdentity(spawn, delivery);
+    return identity && identity.delivery === delivery.delivery ? identity : undefined;
   }
 
   async #stage(stage: "probe" | "harness", spawn: EffectiveLaunchDescriptor, open: (stage: "probe" | "harness") => Promise<ConfinedProcess>,

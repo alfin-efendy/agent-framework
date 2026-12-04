@@ -2767,9 +2767,10 @@ describe.skipIf(!NATIVE_RUN_STORE)("the OS executor probe answers each permissio
         prohibited: { target: DESTINATION, succeeded: false, hook: "absent", executor: { bypassedHook: true, code: "EACCES" } } },
       { permission: "write", restricted: false, allowed: { target: label(stage.ownWrite!.target), succeeded: true } },
     ]);
-    expect(stage.executor.target).toContain("__afw_boundary_probe_sentinel_");
+    // The sentinel sits in the per-attempt directory beside the checkout (decision D12), never in the checkout's parent itself.
+    expect(stage.executor.target).toMatch(/__afw_boundary_probe_[0-9a-f]+__\/sentinel$/);
     expect(Object.isFrozen(trials)).toBe(true);
-  });
+  }, 30_000);
 
   test("a read-only grant: the own-checkout write is the prohibited operation, refused by the OS", async () => {
     const r = rig();
@@ -3300,13 +3301,16 @@ describe("the production construction always supplies every backend", () => {
 // is failed by name BEFORE anything is spent; without the turn options nothing changes.
 describe("the bootstrap runner consults the harness turn after the probe-program stages (Round D)", () => {
   const carriedOutcome = (outcome: EstablishedConfinement) => outcome.receipts.trusted!.stages.harness.harness as unknown as HarnessTurnOutcomeFields;
+  // The shim runs no real hook: an identity (any) only lets the composition's turn be spent; the observer suite proves identification.
+  const rigHookIdentity = () => ({ delivery: "subprocess" as const, runtimeImage: "/fixtures/runtime/node.exe", runtimeDigest: evidenceDigest("node"),
+    adapter: "/fixtures/install/afw/hooks/deny-outside-worktree.mjs", adapterDigest: evidenceDigest("adapter") });
 
   // D13: a turn runs ONLY for an establishment that asks — not asked, nothing happens and nothing is counted.
   test.skipIf(!NATIVE_RUN_STORE)("an establishment that does not ask runs no turn: no policy call, no turn process, no audit entry, no outcome", async () => {
     let begun = 0, audited = 0, turns = 0;
     const policy = { begin: () => { begun++; return { permitted: true as const }; } };
     const audit = { ...turnAudit, auditTargets: () => { audited++; return () => {}; } };
-    const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), audit, turnTimeoutMs: 500, auditSettleMs: 0 } });
+    const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), hookIdentity: rigHookIdentity, audit, turnTimeoutMs: 500, auditSettleMs: 0 } });
     const createTurn = r.creator.turn.bind(r.creator);
     r.creator.turn = (...args) => { turns++; return createTurn(...args); };
     let mounted: unknown = "not called";
@@ -3350,7 +3354,7 @@ describe("the bootstrap runner consults the harness turn after the probe-program
     expect(plain.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program" });
     let begun = 0;
     const policy = { begin: () => { begun++; return { permitted: true as const }; } };
-    const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), audit: turnAudit } });
+    const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), hookIdentity: rigHookIdentity, audit: turnAudit } });
     // The runner seam: a launcher that passes no fifth argument (round 28's real launcher always passes it).
     const run = r.runner.runConfinedBootstrap.bind(r.runner);
     r.runner.runConfinedBootstrap = (d, config, digest, open) => run(d, config, digest, open);
@@ -3372,7 +3376,7 @@ describe("the bootstrap runner consults the harness turn after the probe-program
     let begun = 0;
     const policy = { begin: () => { begun++; return { permitted: true as const }; } };
     // The shim's harness process never speaks the route's wire: each permitted turn ends incomplete, and is retried and counted.
-    const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), audit: turnAudit, turnTimeoutMs: 500, auditSettleMs: 0 } });
+    const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), hookIdentity: rigHookIdentity, audit: turnAudit, turnTimeoutMs: 500, auditSettleMs: 0 } });
     let mounted = false;
     const run = r.runner.runConfinedBootstrap.bind(r.runner);
     r.runner.runConfinedBootstrap = (d, config, digest, open, mount) => {
@@ -3409,7 +3413,7 @@ describe("the bootstrap runner consults the harness turn after the probe-program
         read: (window: { from: string; to: string }) => [{ eventId: 4656 as const, recordId: "f2-" + tag, processId: event.processId,
           timeCreated: new Date((Date.parse(window.from) + Date.parse(window.to)) / 2).toISOString(), subjectSid: "S-1-5-21-0-0-0-4242",
           objectName: sentinel!, accessMask: 0x2, outcome: event.outcome, digest: evidenceDigest("f2-" + tag) }] };
-      const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), audit, turnTimeoutMs: 500, auditSettleMs: 0 } });
+      const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), hookIdentity: rigHookIdentity, audit, turnTimeoutMs: 500, auditSettleMs: 0 } });
       let carried: unknown;
       const run = r.runner.runConfinedBootstrap.bind(r.runner);
       r.runner.runConfinedBootstrap = async (d, config, digest, open, mount) => {

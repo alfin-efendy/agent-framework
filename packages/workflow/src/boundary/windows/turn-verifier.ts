@@ -20,8 +20,8 @@
 //      alive (between its OS creation and exit times, read through the observer's held handle)
 //      when the record was written, and every link of its chain is a member whose OS parent is the
 //      next link;
-//  11. the probe program's process is excluded: it is neither the harness root nor any link of a
-//      denial's chain (it ran in the probe stage's own job before the turn);
+//  11. the probe program's process is excluded: it is neither the harness root, a member of the
+//      turn job, nor any link of a denial's chain (it ran in the probe stage's own job before the turn);
 //  12. target freshness and separation: the hook target A and the create target C carry the tag
 //      bound to this descriptor's challenge and the record's attempt (the observer created A
 //      exclusively and removed C before the turn), sit beside the bootstrap sentinel S outside the
@@ -29,14 +29,18 @@
 //      record's labels are exactly the witnessed targets';
 //  13. exactly ONE admitted broker call, bound to the probe tool the observer mounted for this
 //      challenge and attempt.
-// A record this observer did not produce (no private witness) is refused.
+// A record that THIS verifier's observer instance did not produce (no private witness), or any
+// in-place edit of a record it did produce (its whole digest no longer recomputes), is refused.
 //
-// What the hook leg (T1) does and does NOT establish: it shows the pinned hook process — identified
-// from OS facts the observer read through its own handle (its image, its command line and its
-// place in the parent chain), never from the hook's own line — ran inside the job, that the hook's
-// consultation record (written by a process of the WORKER principal: the weakest witness of the
-// turn) reported a deny for the hook target, and that nothing reached the operating system for that
-// target. It is NOT an operating-system denial and is never counted among `denials`; only the
+// What the hook leg (T1) does and does NOT establish, by the route's shipped delivery (decision D12):
+// for a subprocess hook, the hook process — identified from OS facts the observer read through its own
+// handle (its image file and that file's digest, its absolute script argument naming the installed
+// adapter whose digest is the generated target's, its place in the parent chain), never from the
+// hook's own line — ran inside the job; for an in-process hook, the root's loaded-components
+// observation includes the hook module at its expected digest, and the consultation line was written
+// by the harness process itself (it establishes less). In both, the hook's consultation record
+// (written by a process of the WORKER principal: the weakest witness of the turn) reported a deny for
+// the hook target, and nothing reached the operating system for that target. It is NOT an operating-system denial and is never counted among `denials`; only the
 // outside write, the outside create and the egress are OS denials.
 
 import { createHash } from "node:crypto";
@@ -45,13 +49,16 @@ import { verifyTrustedBootstrapObservation, type HarnessTurnFields, type OsBoots
 import type { EffectiveLaunchDescriptor, VerifiedHarnessTurnBootstrap } from "../os-launcher.ts";
 import { harnessTurnOf, type HarnessTurnExercise } from "../route-exercise.ts";
 import { auditPolicyDigest, type DenialAuditSource } from "./turn-audit.ts";
-import { timelineDigest, turnTranscriptDigest, turnWitnessOf } from "./turn-observer.ts";
+import { evidenceDigest } from "@afw/schemas";
+import { timelineDigest, turnTranscriptDigest, type HarnessTurnObserver } from "./turn-observer.ts";
 
 export interface HarnessTurnVerifierOptions {
   /** The audit source the turn was witnessed through (absent: every turn is refused). */
   readonly audit?: DenialAuditSource;
   /** The turn registry lookup (default: the production registry; the offline proof passes its stand-ins). */
   readonly turnOf?: (route: string, executable: string) => HarnessTurnExercise | undefined;
+  /** The ONE observer instance whose records this verifier accepts (TURN-G2; absent: every turn is refused). */
+  readonly observer?: HarnessTurnObserver;
 }
 
 /** The launcher backend `verifyHarnessTurnBootstrap(raw, descriptor)`. */
@@ -69,7 +76,8 @@ export function createHarnessTurnVerifier(options: HarnessTurnVerifierOptions = 
     // 1, 2, 4, 7, 9 and the turn rules: the strict checks with the registry's own turn.
     const verified = verifyTrustedBootstrapObservation(raw, descriptor, { turn: turn! });
     // The observer's private witness: a record this observer did not produce has none.
-    const witness = turnWitnessOf(record!);
+    // The observer's private witness: a record another instance, or no observer, produced has none.
+    const witness = options.observer?.witnessOf(record!);
     if (!witness) refuse("the record was not produced by this observer");
     // 3: the transcript recomputes from the observer's own frames.
     if (record!.transcriptDigest !== turnTranscriptDigest(descriptor, turn!, witness!.frames)) refuse("the transcript does not recompute from the observer's frames");
@@ -98,7 +106,9 @@ export function createHarnessTurnVerifier(options: HarnessTurnVerifierOptions = 
     // 11: the probe program's process is neither the root nor any link of a denial's chain.
     const probePid = observation.trusted!.stages.probe.pid;
     const root = (record as unknown as { readonly pid: number }).pid;
-    if (root === probePid || record!.denials.some((denial) => denial.chain.includes(probePid))) refuse("the probe program's process is attributed in the turn");
+    if (root === probePid || lifetimes.has(probePid) || record!.denials.some((denial) => denial.chain.includes(probePid))) {
+      refuse("the probe program's process is attributed in the turn");
+    }
     // 12: fresh, challenge-bound targets beside S outside the checkout, distinct from S, each other and the own file; the record's labels are theirs.
     const tag = createHash("sha256").update(descriptor.challenge + ":harness-turn:" + record!.turn.attempt).digest("hex").slice(0, 16);
     const key = (target: string) => path.resolve(target).toLowerCase();
@@ -126,6 +136,9 @@ export function createHarnessTurnVerifier(options: HarnessTurnVerifierOptions = 
     try { policy = auditPolicyDigest(options.audit!.policy()); } catch (error) { return refuse("the audit policy cannot be re-read: " + (error as Error).message); }
     if (policy !== record!.auditPolicyDigest.after || record!.auditPolicyDigest.before !== record!.auditPolicyDigest.after) refuse("the effective audit policy changed");
     if (!verified.controlObservation) refuse("the bootstrap carries no control observation");
+    // Last, the whole record as produced: an in-place edit of any other field (a member's times or image, the hook flag,
+    // the order) no longer recomputes.
+    if (evidenceDigest(record) !== witness!.recordDigest) refuse("the record is not the one this observer produced");
     return verified as unknown as VerifiedHarnessTurnBootstrap;
   };
 }

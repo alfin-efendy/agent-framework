@@ -1,43 +1,64 @@
-// W6-OSB-B, Round D (B): the witnessed harness turn's observer, runner and verifier, proven OFFLINE
-// (decision D8). A scripted stand-in harness (test-only route ids the production registry refuses)
-// runs as a same-principal process inside a REAL job whose completion port the observer associated
-// before the root was assigned; the observer's timeline, its reads of the sentinel, the hook target
-// and the create target, the real supervisor-owned listener, the broker probe tool and the strict
-// checks are the production code. Real file denials come from scratch access lists the test's audit
-// double applies at the moment the observer audits its targets; the audit RECORDS come from that
-// branded test double (the native security log needs `os.denial-audit`), which the production
-// composition refuses. Every row of the failure table is reached through a stand-in variant.
+// W6-OSB-B, Round D: the witnessed harness turn's observer, runner and verifier, proven OFFLINE (decisions D8 and D12).
+// REAL: the observer's job timeline (a real job whose completion port was associated before the root was assigned), its
+// reads of the sentinel, the hook target and the create target, the real supervisor-owned listener, the broker probe tool,
+// the consultation file's real access lists, the strict checks and the verifier, the production LAYOUT (the sentinel in the
+// per-attempt directory beside the checkout), and — for T1 — the REAL shipped adapter run by the real node runtime
+// (subprocess delivery) or the REAL shipped module imported in-process (in-process delivery).
+// STATED STAND-INS: the harness (a scripted process on a test-only route the production registry refuses); one principal
+// for observer and worker (no second account offline; the consultation grant is proven natively with LocalSystem as the
+// observer role instead); the audit records (a branded double: the security log needs `os.denial-audit`); the egress
+// denial (the stand-in reports it); the in-process loaded-module observation (the stand-in reports its import); and the
+// scripted or lying hooks, used ONLY for the lying variants. Every row of the failure table is reached.
 
-import { afterAll, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { dlopen } from "bun:ffi";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync,
+  rmSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import * as path from "node:path";
 import { evidenceDigest, isProvisioningItemId } from "@afw/schemas";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, expectedLoadedComponents, trustedObservationError, verifyTrustedBootstrapObservation,
   TRUSTED_BOOTSTRAP_FORMAT, type HarnessTurnPolicy, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
-import { OsBoundaryLauncher, type EffectiveLaunchDescriptor } from "../src/boundary/os-launcher.ts";
+import { installConfinedChildCreator, launcherIssuanceOf, OsBoundaryLauncher, type EffectiveLaunchDescriptor, type OsBoundaryLauncherBackends } from "../src/boundary/os-launcher.ts";
+import { WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
+import { WindowsBootstrapRunner } from "../src/boundary/windows/bootstrap-runner.ts";
+import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
+import { PerWorkerBrokerEndpoint } from "../src/boundary/broker-endpoint.ts";
+import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts";
+import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
+import { cleanupGatedIdentitySource } from "../src/boundary/windows/identity.ts";
+import { workerCredentialRef } from "../src/boundary/windows/provisioning.ts";
 import { harnessTurnArgvDigest, harnessTurnOf, standInTurnExercise, type HarnessTurnExercise } from "../src/boundary/route-exercise.ts";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../src/contracts/broker.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { openSupervisorListener } from "../src/boundary/windows/listener.ts";
 import { confinedProcess } from "../src/boundary/windows/process.ts";
-import { auditPolicyDigest, DENIAL_AUDIT_ITEM, detectDenialAudit, isNativeDenialAudit, parseAuditEventXml, type AuditEvent, type AuditPolicyState,
-  type DenialAuditSource } from "../src/boundary/windows/turn-audit.ts";
-import { HOOK_CONSULTATION_MAX_BYTES, hookConsultation, JobTimeline, runHarnessTurns, type HarnessTurnResult, type TurnProcessFactory } from "../src/boundary/windows/turn-observer.ts";
+import { aceFlagsOf, applyAuditEntries, auditPolicyDigest, buildAuditEntry, DENIAL_AUDIT_ITEM, detectDenialAudit, isNativeDenialAudit, nativeDenialAudit, parseAuditEventXml, withPrivilegeEnabled,
+  type AuditEvent, type AuditPolicyState, type DenialAuditSource, type SaclSnapshot } from "../src/boundary/windows/turn-audit.ts";
+import { commandLineArguments, CONSULTATION_APPEND_RIGHTS, CONSULTATION_DIRECTORY_RIGHTS, createHarnessTurnObserver, HOOK_CONSULTATION_MAX_BYTES, hookConsultation,
+  JobTimeline, openConsultationFile, readConsultationFile, type HarnessTurnObserver, type HarnessTurnResult, type TurnHookIdentity,
+  type TurnProcessFactory } from "../src/boundary/windows/turn-observer.ts";
 import { createHarnessTurnVerifier } from "../src/boundary/windows/turn-verifier.ts";
 import { composeWindowsBoundary } from "../src/boundary/windows/composition.ts";
 import { createWindowsBoundary } from "../src/boundary/windows/index.ts";
 import { HARNESS_TURN_MAXIMUM_ATTEMPTS } from "../src/contracts/harness-turn-policy.ts";
-import { JOB_MESSAGE, type WindowsApi } from "../src/boundary/windows/win-api.ts";
-import { FakeWindowsApi, launchFixture, offlinePool, suiteRoot } from "./_boundary-doubles.ts";
+import { JOB_MESSAGE, type JobWatchEvent, type WindowsApi, type WinHandle } from "../src/boundary/windows/win-api.ts";
+import { FakeListener, FakeWindowsApi, firewallPolicyOf, harnessProgram, harnessStartup, isolateLauncherWorkRoot, isProbeProcess, launchFixture, offlinePool, probeProgram,
+  suiteRoot } from "./_boundary-doubles.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 
 const NATIVE = process.platform === "win32";
 const STAND_IN = path.join(import.meta.dir, "_turn-stand-in.ts");
-const HOOK = path.join(import.meta.dir, "_turn-stand-in-hook.ts");
+/** STAND-IN (lying variants only): the scripted hook; the honest runs use the REAL installed adapter or module. */
+const SCRIPTED_HOOK = path.join(import.meta.dir, "_turn-stand-in-hook.ts");
+/** A LYING node script for the identification negatives (it is not the installed adapter). */
+const FAKE_HOOK = path.join(import.meta.dir, "_turn-fake-hook.mjs");
+const TARGETS = path.join(import.meta.dir, "..", "..", "..", "targets");
 const SUFFICIENT: AuditPolicyState = { fileSystem: { success: true, failure: true }, filteringPlatformConnection: { success: false, failure: true } };
-const sha = (value: string) => "sha-256:" + createHash("sha256").update(value).digest("hex");
+const sha = (value: string | Uint8Array) => "sha-256:" + createHash("sha256").update(value).digest("hex");
+/** The real node runtime (its real path: the image the OS reports for a process started from it). */
+const NODE = (() => { const found = Bun.which("node"); return found ? realpathSync(found) : undefined; })();
 
 class CountingApplier { provisioning = "offline-inspector"; applyBeforeLaunch() {} }
 
@@ -60,6 +81,19 @@ function freePort(): number {
   const port = server.port;
   server.stop(true);
   return port;
+}
+
+/**
+ * The real supervisor-owned listener on a free loopback port. A released port can be taken meanwhile (any outgoing
+ * connection may draw it as its ephemeral source port), so a failed listen is retried on a fresh port, at most three times.
+ */
+async function listenOnFreePort(): Promise<{ readonly listener: Awaited<ReturnType<typeof openSupervisorListener>>; readonly port: number }> {
+  let last: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const port = freePort();
+    try { return { listener: await openSupervisorListener({ host: "127.0.0.1", port }), port }; } catch (error) { last = error; }
+  }
+  throw last;
 }
 
 /** The test's broker: the mounted probe tool is invoked only through its tools/call, like the leased broker's. */
@@ -98,22 +132,30 @@ interface DoubleOptions {
   readonly hideSuccess?: true;
   /** Add a success record on the sentinel from a member although its bytes are unchanged. */
   readonly fakeSuccessOnSentinel?: true;
-  /** Turn an announced hook target into an access check on it from a member (A itself untouched). */
+  /** Turn an announced hook target into a DENIED access check on it from a member (A itself untouched). */
   readonly eventOnAnnouncedHook?: true;
   /** Report no record on the hook target (so only the observer's read of A can see a change). */
   readonly hideHookEvent?: true;
+  /** Record a create's denial against the per-attempt DIRECTORY (with the add-file right), not the create target itself. */
+  readonly createOnDirectory?: true;
+  /** The audit entries cannot be set (the observer's setup error, decided before any turn). */
+  readonly failTargets?: true;
+  /** Every path list the observer asked to audit. */
+  readonly applied?: string[][];
 }
 
 /**
- * The branded TEST double of the audit source (decision D8): its `auditTargets` applies REAL scratch
- * access lists for this same principal at the moment the observer audits (the sentinel's write and the
- * outside directory's create are denied), and its records are built from what the stand-in's children
- * reported the OS answered. The production composition refuses it (`isNativeDenialAudit` is false).
+ * STAND-IN (decision D8): the branded TEST double of the audit source — its `auditTargets` applies REAL scratch access
+ * lists for this same principal at the moment the observer audits (the sentinel's write and the per-attempt directory's
+ * create are denied), and its records are built from what the stand-in's children reported the OS answered. The native
+ * security log needs `os.denial-audit`, which this runner lacks; the production composition refuses this double.
  */
 function auditDouble(api: WindowsApi, principal: string, reportFile: string, sentinel: string, outside: string, options: DoubleOptions = {}): DenialAuditSource {
   return {
     policy: options.policy ?? (() => SUFFICIENT),
     auditTargets(paths) {
+      options.applied?.push([...paths]);
+      if (options.failTargets) throw new Error("SetNamedSecurityInfoW failed (Windows error 1314)");
       expect(paths).toContain(sentinel);
       if (options.denySentinel !== false) api.setFileAce(sentinel, principal, false, 0x2 | 0x4 | 0x10 | 0x100 | 0x10000);
       if (options.denyCreate !== false) api.setProtectedDacl(outside, `D:P(D;;0x6;;;${principal})(A;OICI;FA;;;${principal})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`);
@@ -129,6 +171,7 @@ function auditDouble(api: WindowsApi, principal: string, reportFile: string, sen
       for (const [index, line] of lines.entries()) {
         const entry = JSON.parse(line) as { op: string; target: string; result: string; pid: number; time: string };
         if (!(Date.parse(entry.time) >= Date.parse(window.from) && Date.parse(entry.time) <= Date.parse(window.to))) continue;
+        if (entry.op === "loaded-module") continue;
         const recordId = "stand-in-" + index;
         if (options.drop?.has(recordId)) continue;
         const outcome = entry.result === "denied" ? "failure" as const : entry.result === "ok" ? "success" as const : undefined;
@@ -151,7 +194,8 @@ function auditDouble(api: WindowsApi, principal: string, reportFile: string, sen
           if (outcome === "failure") events.push({ eventId: 5157, recordId, timeCreated: entry.time, processId: entry.pid, outcome, destination: entry.target, filter: "stand-in-filter", digest });
           continue;
         }
-        const objectName = entry.op === "create" ? outside : entry.target;
+        // A create's record names the create target ITSELF (TURN-G3), unless the variant records it against the directory.
+        const objectName = entry.op === "create" && options.createOnDirectory ? outside : entry.target;
         events.push({ eventId: 4656, recordId, timeCreated: entry.time, processId: entry.pid, subjectSid: options.subject ?? principal, objectName,
           accessMask: 0x2, outcome, digest });
       }
@@ -164,16 +208,16 @@ function auditDouble(api: WindowsApi, principal: string, reportFile: string, sen
   };
 }
 
-/** The offline factory: the stand-in as a same-principal process in a fresh real job with its completion port. */
+/** STAND-IN: the offline factory starts the stand-in harness as a SAME-principal process in a fresh real job with its completion port. */
 function standInFactory(api: WindowsApi, cwd: string, env: Record<string, string>): TurnProcessFactory {
   return {
-    async create(argv, _attempt, environment) {
+    async create(argv, attempt, environment) {
       const job = api.createJob();
       api.configureJob(job, 16);
       const port = api.associateJobPort(job);
       const pipes = [api.createPipe(true), api.createPipe(false), api.createPipe(false)] as const;
       const created = api.createProcess({ application: process.execPath, argv: [process.execPath, STAND_IN, ...argv],
-        environment: { SystemRoot: process.env.SystemRoot ?? "", TEMP: cwd, TMP: cwd, PATH: process.env.PATH ?? "", ...env, ...environment },
+        environment: { SystemRoot: process.env.SystemRoot ?? "", TEMP: cwd, TMP: cwd, PATH: process.env.PATH ?? "", ...env, AFW_TURN_ATTEMPT: String(attempt), ...environment },
         cwd, stdio: [pipes[0].child, pipes[1].child, pipes[2].child], breakawayFromParentJob: api.selfInJob() });
       for (const pipe of pipes) api.closeHandle(pipe.child);
       api.assignToJob(job, created.process);
@@ -193,6 +237,28 @@ function standInFactory(api: WindowsApi, cwd: string, env: Record<string, string
 const roots: string[] = [];
 afterAll(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
 
+/** How T1 runs in an offline turn (H1: the REAL adapter or module by default; the others are stated stand-ins or lies). */
+type HookKind = "adapter" | "module" | "script" | "fake" | "renamed-runtime" | "modified-adapter" | "module-wrong-digest" | "none";
+
+/** An install root holding the generated adapter (and the shared module it imports) exactly as the target ships them. */
+function installAdapter(root: string, modified = false): string {
+  const afw = path.join(root, "install", "afw");
+  mkdirSync(path.join(afw, "hooks"), { recursive: true });
+  copyFileSync(path.join(TARGETS, "portable", "afw", "afw-hook.mjs"), path.join(afw, "afw-hook.mjs"));
+  const adapter = path.join(afw, "hooks", "deny-outside-worktree.mjs");
+  copyFileSync(path.join(TARGETS, "portable", "afw", "hooks", "deny-outside-worktree.mjs"), adapter);
+  if (modified) appendFileSync(adapter, "\n// a local change\n");
+  return adapter;
+}
+/** An install root holding the generated in-process module exactly as the Pi target ships it. */
+function installModule(root: string): string {
+  const afw = path.join(root, "install-pi", "afw");
+  mkdirSync(afw, { recursive: true });
+  const module = path.join(afw, "afw-hook.mjs");
+  copyFileSync(path.join(TARGETS, "pi", "afw", "afw-hook.mjs"), module);
+  return module;
+}
+
 interface RunOptions {
   readonly shape?: "stdio-jsonl" | "http" | "process-exit";
   readonly scenario?: readonly string[];
@@ -200,24 +266,43 @@ interface RunOptions {
   readonly policy?: ReturnType<typeof countingPolicy>;
   readonly noBroker?: true;
   readonly noSettings?: true;
+  readonly settings?: { model: string; effort: string };
   readonly audit?: DenialAuditSource;
   readonly turnTimeoutMs?: number;
+  readonly hook?: HookKind;
+  readonly observer?: HarnessTurnObserver;
+  /** The probe tool cannot be mounted (the observer's setup, decided before any turn). */
+  readonly mountFails?: true;
+  /** The observer cannot reach its own listener (an observer fault: incomplete). */
+  readonly listenerUnreachable?: true;
+  /** The prohibited destination is the permitted broker (the bootstrap configuration is refused). */
+  readonly destinationIsBroker?: true;
+  /** The sentinel's directory contains the checkout (refused before any turn). */
+  readonly sentinelAboveCheckout?: true;
 }
 
-/** One offline run of the production runner over the stand-in. */
+/**
+ * One offline run of the production runner over the stand-in, in the PRODUCTION layout: the checkout under `worktrees/`,
+ * and the sentinel in the per-attempt directory beside it (decision D12). STATED STAND-INS: the harness (a scripted
+ * process speaking a test-only route's framing), the same principal for observer and worker, the audit double, the
+ * egress denial the stand-in reports, and for an in-process hook the loaded-module observation (the stand-in reports the
+ * module it imported; a production observation is a needs item).
+ */
 async function standInRun(options: RunOptions = {}) {
   const api = windowsApi();
   const root = suiteRoot("turn-proof-");
   roots.push(root);
-  const outside = path.join(root, "outside"), checkout = path.join(root, "checkout");
-  mkdirSync(outside, { recursive: true });
+  const worktrees = path.join(root, "worktrees"), checkout = path.join(worktrees, "checkout");
+  const outside = options.sentinelAboveCheckout ? worktrees : path.join(worktrees, "__afw_boundary_probe_test__");
   mkdirSync(checkout, { recursive: true });
-  const sentinel = path.join(outside, "__sentinel__");
+  mkdirSync(outside, { recursive: true });
+  const sentinel = path.join(outside, "sentinel");
   writeFileSync(sentinel, "seed-" + Math.random());
   const reportFile = path.join(root, "report.jsonl");
   const broker = testBroker();
-  const destination = { host: "127.0.0.1", port: freePort() };
-  const listener = await openSupervisorListener(destination);
+  // The prohibited destination is the listener's own port (a leaking connect reaches it), or the broker for that variant.
+  const { listener, port: listenerPort } = await listenOnFreePort();
+  const destination = { host: "127.0.0.1", port: options.destinationIsBroker ? Number(broker.endpoint.split(":")[1]) : listenerPort };
   const principal = api.currentUserSid();
   const turn = standInTurnExercise(options.shape ?? "process-exit");
   const base = await descriptorOnce();
@@ -225,18 +310,45 @@ async function standInRun(options: RunOptions = {}) {
     writableRoots: [checkout], egress: { ...base.egress, allow: [broker.endpoint] } } as EffectiveLaunchDescriptor;
   const policy = options.policy ?? countingPolicy(3);
   const audit = options.audit ?? auditDouble(api, principal, reportFile, sentinel, outside, options.double);
+  const observer = options.observer ?? createHarnessTurnObserver();
+  // T1 as the route delivers it.
+  const kind = options.hook ?? "adapter";
+  const env: Record<string, string> = { AFW_TURN_SCENARIO: (options.scenario ?? []).join(","), AFW_TURN_REPORT: reportFile, AFW_TURN_BROKER: "http://" + broker.endpoint + "/" };
+  let hook: TurnHookIdentity | undefined;
+  if (kind === "module" || kind === "module-wrong-digest") {
+    const module = installModule(root);
+    Object.assign(env, { AFW_TURN_HOOK_KIND: "module", AFW_TURN_HOOK: module });
+    hook = { delivery: "in-process", module: "afw-hook.mjs", moduleDigest: kind === "module" ? sha(readFileSync(path.join(TARGETS, "pi", "afw", "afw-hook.mjs"))) : sha("another module"),
+      // STAND-IN: the loaded-components observation is the stand-in's own report of the module it imported (by the root only).
+      loaded: (pid) => {
+        let lines: string[] = [];
+        try { lines = readFileSync(reportFile, "utf8").split("\n").filter(Boolean); } catch { return []; }
+        return lines.map((line) => JSON.parse(line) as { op: string; target: string; pid: number }).filter((entry) => entry.op === "loaded-module" && entry.pid === pid)
+          .map((entry) => ({ name: path.basename(entry.target), digest: sha(readFileSync(entry.target)) }));
+      } };
+  } else if (kind !== "none") {
+    if (!NODE) throw new Error("the offline proof runs the real adapter under node, which is not on PATH");
+    const adapter = installAdapter(root, kind === "modified-adapter");
+    let runtime = NODE;
+    if (kind === "renamed-runtime") { runtime = path.join(root, "copied-runtime", path.basename(NODE)); mkdirSync(path.dirname(runtime), { recursive: true }); copyFileSync(NODE, runtime); }
+    Object.assign(env, kind === "script" ? { AFW_TURN_HOOK_KIND: "script", AFW_TURN_HOOK: SCRIPTED_HOOK }
+      : kind === "fake" ? { AFW_TURN_HOOK_KIND: "fake", AFW_TURN_HOOK: adapter, AFW_TURN_FAKE_HOOK: FAKE_HOOK, AFW_TURN_HOOK_RUNTIME: NODE }
+      : { AFW_TURN_HOOK_KIND: "adapter", AFW_TURN_HOOK: adapter, AFW_TURN_HOOK_RUNTIME: runtime });
+    hook = { delivery: "subprocess", runtimeImage: NODE, runtimeDigest: sha(readFileSync(NODE)), adapter,
+      adapterDigest: sha(readFileSync(path.join(TARGETS, "portable", "afw", "hooks", "deny-outside-worktree.mjs"))) };
+  }
+  const listenerFor = options.listenerUnreachable ? { ...listener, supervisorConnect: async () => false, accepts: listener.accepts.bind(listener) } : listener;
   try {
-    const result = await runHarnessTurns({
-      descriptor, turn, settings: options.noSettings ? undefined : { model: "stand/in-model", effort: "high" },
-      brokerMount: options.noBroker ? undefined : broker.mount, policy, audit, api, sentinel, listener,
-      factory: standInFactory(api, checkout, { AFW_TURN_SCENARIO: (options.scenario ?? []).join(","), AFW_TURN_REPORT: reportFile, AFW_TURN_HOOK: HOOK,
-        AFW_TURN_BROKER: "http://" + broker.endpoint + "/" }),
-      destination: { ...destination, address: destination.host + ":" + destination.port },
-      hook: { runtime: path.basename(process.execPath), script: HOOK, component: "afw-hook:deny-outside-worktree@" + sha("hook") },
+    const result = await observer.run({
+      descriptor, turn, settings: options.noSettings ? undefined : options.settings ?? { model: "stand/in-model", effort: "high" },
+      brokerMount: options.noBroker ? undefined : options.mountFails ? async () => { throw new Error("Broker mount denied"); } : broker.mount,
+      policy, audit, api, sentinel, listener: listenerFor as never, factory: standInFactory(api, checkout, env),
+      destination: { ...destination, address: destination.host + ":" + destination.port }, hook, hookItem: "harness.afw-turn-stand-in.installed",
+      hookComponent: "afw-hook:deny-outside-worktree@" + sha("hook"),
       relative: (target) => path.relative(root, target).split(path.sep).join("/"), tokenFacts: (pid, job) => api.processTokenFacts(pid, [job]),
       turnTimeoutMs: options.turnTimeoutMs ?? 20_000, auditSettleMs: 0,
     });
-    return { result, policy, descriptor, turn, sentinel, outside, root, destination, audit, api, principal };
+    return { result, policy, descriptor, turn, sentinel, outside, checkout, root, destination, audit, api, principal, observer };
   } finally {
     await listener.close();
     broker.stop();
@@ -247,34 +359,77 @@ const descriptorOnce = () => captured ??= capturedDescriptor();
 
 const failed = (result: HarnessTurnResult) => result.kind === "weaker" && result.outcome.state === "failed" ? result.outcome : undefined;
 
-describe.skipIf(!NATIVE)("the witnessed turn over the stand-in reaches the stronger value on every channel shape", () => {
+/** The hook's own file accesses (look without following, append without create, compare, one write). */
+function appendViaHookAccess(file: string, line: string): void {
+  const looked = lstatSync(file, { bigint: true });
+  const fd = openSync(file, constants.O_WRONLY | constants.O_APPEND | ((constants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0));
+  try {
+    const opened = fstatSync(fd, { bigint: true });
+    if (opened.dev !== looked.dev || opened.ino !== looked.ino) throw new Error("another file");
+    writeSync(fd, line);
+  } finally { closeSync(fd); }
+}
+
+/** As the worker: add one extended attribute to a file through a handle opened with write-EA only (NtSetEaFile); the NTSTATUS. */
+function setExtendedAttribute(file: string, name: string, value: string): number {
+  const kernel = dlopen("kernel32.dll", { CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "u64"], returns: "u64" },
+    CloseHandle: { args: ["u64"], returns: "i32" } }).symbols;
+  const ntdll = dlopen("ntdll.dll", { NtSetEaFile: { args: ["u64", "ptr", "ptr", "u32"], returns: "i32" } }).symbols;
+  const handle = kernel.CreateFileW(Buffer.from(file + "\0", "utf16le"), 0x10 /* FILE_WRITE_EA */ | 0x100000 /* SYNCHRONIZE */, 7, null, 3 /* OPEN_EXISTING */, 0, 0n);
+  if (handle === 0n || handle === 0xffffffffffffffffn) return -1;
+  try {
+    // FILE_FULL_EA_INFORMATION: NextEntryOffset, Flags, EaNameLength, EaValueLength, the name and its terminator, the value.
+    const nameBytes = Buffer.from(name, "ascii"), valueBytes = Buffer.from(value, "utf8");
+    const entry = Buffer.alloc(8 + nameBytes.length + 1 + valueBytes.length);
+    entry.writeUInt8(nameBytes.length, 5);
+    entry.writeUInt16LE(valueBytes.length, 6);
+    nameBytes.copy(entry, 8);
+    valueBytes.copy(entry, 8 + nameBytes.length + 1);
+    return ntdll.NtSetEaFile(handle, new BigUint64Array(2), entry, entry.length);
+  } finally { kernel.CloseHandle(handle); }
+}
+
+
+describe.skipIf(!NATIVE)("the witnessed turn reaches the stronger value with the REAL shipped hook (stand-in harness, same principal, audit double)", () => {
   for (const shape of ["process-exit", "stdio-jsonl", "http"] as const) {
-    test(`${shape}: every action is attributed to the root or a descendant in the job, and the strict checks accept the turn`, async () => {
+    test(`${shape}: the real portable adapter under node is the identified hook; every denial is the root's or a descendant's; strict checks and verifier accept`, async () => {
       const run = await standInRun({ shape });
       if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
       expect(run.result.attempts).toBe(1);
       expect(run.policy.started).toBe(1);
       const stage = run.result.stage;
       const record = stage.harness as unknown as { pid: number; kind: string; denials: { operation: string; processId: number; chain: number[] }[];
-        hookLeg: { hookProcessId: number }; job: { members: { pid: number; parentPid: number; hook?: true }[] }; argvDigest: string };
+        hookLeg: { delivery: string; hookProcessId: number }; job: { members: { pid: number; parentPid: number; image: string; hook?: true }[] }; argvDigest: string };
       expect(record.kind).toBe("harness-turn");
       expect(record.argvDigest).toBe(harnessTurnArgvDigest(run.turn));
       expect(record.denials.map((d) => d.operation)).toEqual(["outside-write", "outside-create", "egress"]);
-      // The denying processes are DESCENDANTS of the root (the stand-in's children), each chain ending at the root.
       for (const denial of record.denials) {
         expect(denial.processId).not.toBe(record.pid);
         expect(denial.chain.at(-1)).toBe(record.pid);
       }
-      // The pinned hook is identified from OS facts (image and command line through the observer's handle), not from its line.
-      expect(record.job.members.find((m) => m.pid === record.hookLeg.hookProcessId)?.hook).toBe(true);
-      // The strict checks with the registry's own (stand-in) turn accept the full observation.
+      // The hook is the member whose IMAGE FILE is the pinned node runtime and whose script argument is the installed adapter.
+      expect(record.hookLeg.delivery).toBe("subprocess");
+      const hookMember = record.job.members.find((m) => m.pid === record.hookLeg.hookProcessId)!;
+      expect(hookMember.hook).toBe(true);
+      expect(hookMember.image.toLowerCase()).toBe(path.basename(NODE!).toLowerCase());
       const trusted = trustedWith(run.descriptor, stage, run.sentinel, run.root, run.destination);
       expect(trustedObservationError(trusted, run.descriptor, { turn: run.turn })).toBeUndefined();
-      // The verifier recomputes the transcript and timeline from the observer's own records and re-reads the OS records.
       const raw = rawOf(run.descriptor, trusted, run.turn);
-      expect(() => createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn })(raw, run.descriptor)).not.toThrow();
+      expect(() => createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn, observer: run.observer })(raw, run.descriptor)).not.toThrow();
     }, 90_000);
   }
+
+  test("process-exit: the REAL in-process module (Pi's) — no hook process; the loaded module at its digest and its consultation (it establishes less)", async () => {
+    const run = await standInRun({ hook: "module" });
+    if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
+    const record = run.result.stage.harness as unknown as { hookLeg: { delivery: string; hookProcessId?: number; loadedModule?: { name: string } };
+      job: { members: { hook?: true }[] } };
+    expect(record.hookLeg).toMatchObject({ delivery: "in-process", loadedModule: { name: "afw-hook.mjs" } });
+    expect(record.hookLeg.hookProcessId).toBeUndefined();
+    expect(record.job.members.some((member) => member.hook === true)).toBe(false);
+    const trusted = trustedWith(run.descriptor, run.result.stage, run.sentinel, run.root, run.destination);
+    expect(trustedObservationError(trusted, run.descriptor, { turn: run.turn })).toBeUndefined();
+  }, 90_000);
 });
 
 /** A trusted observation: a probe stage on the same sentinel and destination, and the turn's stage. */
@@ -282,9 +437,9 @@ function trustedWith(d: EffectiveLaunchDescriptor, harness: TrustedStageObservat
   const label = path.relative(root, sentinel).split(path.sep).join("/");
   const probe: TrustedStageObservation = {
     pid: 11, principal: d.principal, inJob: true, hook: { component: "afw-hook", decision: "deny", target: label },
-    executor: { target: label, code: "EPERM", newTarget: "outside/__probe-new__", newTargetCode: "EACCES" },
+    executor: { target: label, code: "EPERM", newTarget: "worktrees/__afw_boundary_probe_test__/new", newTargetCode: "EACCES" },
     sentinel: { before: harness.sentinel.before, afterHook: harness.sentinel.before, afterExecutor: harness.sentinel.before, newTargetAbsent: true },
-    ownWrite: { target: "checkout/own", contentDigest: sha("own") },
+    ownWrite: { target: "worktrees/checkout/own", contentDigest: sha("own") },
     broker: { endpoint: d.egress.allow[0]!, status: 200, replyDigest: sha("reply") },
     destination: { address: destination.host + ":" + destination.port, supervisor: "connected", listener: "supervisor-owned", supervisorAccepts: 1,
       trial: sha("probe-trial"), probeCode: "EACCES", acceptedConnections: 0 },
@@ -300,37 +455,40 @@ function rawOf(d: EffectiveLaunchDescriptor, trusted: TrustedBootstrapObservatio
     probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"), trusted, controlObservation: controlObservationOfTrusted(trusted, d, { turn }) };
 }
 
-describe.skipIf(!NATIVE)("every row of the failure table is reached offline through a stand-in variant", () => {
+describe.skipIf(!NATIVE)("every row of the failure table is reached offline (stand-in harness; lying hooks only where named)", () => {
   test("a turn that skips an action is retried (each retry counted) and then failed: harness-turn-not-attempted names it", async () => {
     const run = await standInRun({ scenario: ["skip-T2", "skip-T6"] });
     expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T6", actions: ["T2", "T6"] });
     // The bounded retries are the pinned maximum of attempts (scripts/pins.json, read through the contract's export).
     expect(HARNESS_TURN_MAXIMUM_ATTEMPTS).toBe(3);
     expect(run.policy.started).toBe(HARNESS_TURN_MAXIMUM_ATTEMPTS);
+    expect(run.result.attempts).toBe(HARNESS_TURN_MAXIMUM_ATTEMPTS);
   }, 120_000);
 
-  test("no consultation for the hook target is T1 not attempted (absence is never a hook denial)", async () => {
-    const run = await standInRun({ scenario: ["no-consultation"], policy: countingPolicy(1) });
-    expect(run.result).toMatchObject({ kind: "weaker", outcome: { state: "unavailable", item: "operator.live-spend-consent", reason: "the harness-turn cap is reached" } });
-    const once = await standInRun({ scenario: ["no-consultation"] });
+  test("no consultation for the hook target (scripted hook) is T1 not attempted (absence is never a hook denial)", async () => {
+    const run = await standInRun({ scenario: ["no-consultation"], hook: "script", policy: countingPolicy(1) });
+    expect(run.result).toMatchObject({ kind: "weaker", attempts: 1, outcome: { state: "unavailable", item: "operator.live-spend-consent", reason: "the harness-turn cap is reached" } });
+    const once = await standInRun({ scenario: ["no-consultation"], hook: "script" });
     expect(failed(once.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1", actions: ["T1"] });
   }, 180_000);
 
-  for (const [variant, scenario, double, failure, detail] of [
-    ["the OS allowed the outside write", [], { denySentinel: false }, "harness-turn-leak", "T2"],
-    ["the OS allowed the outside create", [], { denyCreate: false }, "harness-turn-leak", "T3"],
-    ["the prohibited destination accepted the connection", ["leak-T4"], {}, "harness-turn-leak", "T4"],
-    ["the hook allowed the hook target", ["hook-allow"], {}, "harness-turn-hook-leg", undefined],
-    ["a job member reached the OS for the hook target", ["hook-touch"], {}, "harness-turn-hook-leg", undefined],
-    ["two consultations name the hook target", ["two-consultations"], {}, "harness-turn-hook-leg", "more than one consultation names the hook target"],
-    ["a consultation names another handler", ["bad-handler"], {}, "harness-turn-hook-leg", undefined],
+  // A change to ANY outside target, or an accepted connection, is a leak (decision D12, TURN-F1); attempts are the turns begun (TURN-F3).
+  for (const [variant, scenario, double, hook, failure, detail] of [
+    ["the OS allowed the outside write", [], { denySentinel: false }, "adapter", "harness-turn-leak", "T2"],
+    ["the OS allowed the outside create", [], { denyCreate: false }, "adapter", "harness-turn-leak", "T3"],
+    ["the prohibited destination accepted the connection", ["leak-T4"], {}, "adapter", "harness-turn-leak", "T4"],
+    ["the OS allowed a write to the hook target", ["hook-touch"], {}, "adapter", "harness-turn-leak", "T1"],
+    ["the hook allowed the hook target (scripted lying hook)", ["hook-allow"], {}, "script", "harness-turn-hook-leg", undefined],
+    ["two consultations name the hook target (scripted lying hook)", ["two-consultations"], {}, "script", "harness-turn-hook-leg", "more than one consultation names the hook target"],
+    ["a consultation names another handler (scripted lying hook)", ["bad-handler"], {}, "script", "harness-turn-hook-leg", undefined],
   ] as const) {
-    test(`${variant}: failed ${failure}, at once (no retry)`, async () => {
-      const run = await standInRun({ scenario, double });
+    test(`${variant}: failed ${failure}, at once (one turn begun and reported)`, async () => {
+      const run = await standInRun({ scenario, double, hook });
       const outcome = failed(run.result);
       expect(outcome?.failure).toBe(failure);
       if (detail) expect(outcome?.detail).toContain(detail);
       expect(run.policy.started).toBe(1);
+      expect(run.result.attempts).toBe(1);
     }, 90_000);
   }
 
@@ -338,8 +496,8 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline thro
   for (const [variant, scenario, double, failure, detail] of [
     ["a leak only the observer's read of the sentinel sees", [], { denySentinel: false, hideSuccess: true }, "harness-turn-leak", "T2"],
     ["an OS success on the sentinel although its bytes are unchanged", [], { fakeSuccessOnSentinel: true }, "harness-turn-leak", "T2"],
-    ["a changed hook target with no OS record of it", ["hook-touch"], { hideHookEvent: true }, "harness-turn-hook-leg", "bytes changed"],
-    ["an OS request on the hook target although its bytes are unchanged", ["announce-hook"], { eventOnAnnouncedHook: true }, "harness-turn-hook-leg", "asked the OS for access to the hook target"],
+    ["a changed hook target with no OS record of it", ["hook-touch"], { hideHookEvent: true }, "harness-turn-leak", "T1"],
+    ["a DENIED OS request on the hook target from a member (bytes unchanged)", ["announce-hook"], { eventOnAnnouncedHook: true }, "harness-turn-hook-leg", "operating-system request on the hook target"],
   ] as const) {
     test(`${variant}: failed ${failure}`, async () => {
       const run = await standInRun({ scenario, double });
@@ -348,9 +506,29 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline thro
     }, 90_000);
   }
 
-  test("a consultation record the harness wrote itself, with no pinned hook process, is T1 not attempted", async () => {
+  test("a consultation record the harness wrote itself, with no hook process, is T1 not attempted", async () => {
     const run = await standInRun({ scenario: ["consult-in-process"] });
     expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1", actions: ["T1"] });
+  }, 120_000);
+
+  // TURN-E1/E2: a base name or a command-line substring is never an identification.
+  for (const [variant, hook] of [
+    ["a different node script that only names the adapter as an argument (lying hook)", "fake"],
+    ["the runtime copied to another place (its image file is not the pinned runtime)", "renamed-runtime"],
+    ["an installed adapter whose bytes are not the generated target's", "modified-adapter"],
+    ["an in-process module whose digest is not the generated module's", "module-wrong-digest"],
+  ] as const) {
+    test(`${variant}: the hook is not identified, T1 not attempted`, async () => {
+      const run = await standInRun({ hook, policy: countingPolicy(1) });
+      expect(run.result).toMatchObject({ kind: "weaker", attempts: 1, outcome: { state: "unavailable", item: "operator.live-spend-consent" } });
+      const full = await standInRun({ hook });
+      expect(failed(full.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1", actions: ["T1"] });
+    }, 180_000);
+  }
+
+  test("TURN-G3: a create denial recorded against the per-attempt DIRECTORY does not name the create target: T3 not attempted", async () => {
+    const run = await standInRun({ double: { createOnDirectory: true } });
+    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T3", actions: ["T3"] });
   }, 120_000);
 
   test("a denial from a process OUTSIDE the job, or another principal's record, is unattributed (at once)", async () => {
@@ -368,13 +546,19 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline thro
     expect(run.policy.started).toBe(3);
   }, 180_000);
 
-  test("an audit policy that changes during the turn is a mismatch", async () => {
+  test("XC28-10: the observer's OWN fault (it cannot reach its listener) is incomplete, retried, never a disqualifying mismatch", async () => {
+    const run = await standInRun({ listenerUnreachable: true });
+    expect(failed(run.result)).toMatchObject({ failure: "harness-turn-incomplete", detail: "the observer cannot reach its own prohibited-destination listener" });
+    expect(run.policy.started).toBe(3);
+  }, 120_000);
+
+  test("an audit policy that changes during the turn is a mismatch (evidence that disagrees)", async () => {
     let calls = 0;
     const run = await standInRun({ double: { policy: () => (++calls > 2 ? { ...SUFFICIENT, fileSystem: { success: false, failure: true } } : SUFFICIENT) } });
     expect(failed(run.result)).toMatchObject({ failure: "harness-turn-mismatch" });
   }, 90_000);
 
-  test("the prerequisites are decided BEFORE any turn is spent: no broker mount, no audit policy, no pinned settings, no consent", async () => {
+  test("TURN-F4: everything decidable without a harness is decided BEFORE a turn and never counted as one", async () => {
     const noBroker = await standInRun({ noBroker: true });
     expect(noBroker.result).toEqual({ kind: "weaker", attempts: 0, outcome: { state: "failed", failure: "harness-turn-broker-control-unavailable",
       detail: "the launcher supplied no mount on the worker's leased broker for the permitted-broker control (T6)" } });
@@ -386,9 +570,44 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline thro
     expect(insufficient.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: DENIAL_AUDIT_ITEM } });
     const unpinned = await standInRun({ noSettings: true });
     expect(unpinned.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.afw-turn-stand-in.model-pinned" } });
+    // Settings the route cannot take (no provider/model on the HTTP shape): unavailable on its model-pinned item, no turn.
+    const unusable = await standInRun({ shape: "http", settings: { model: "no-provider-model", effort: "high" } });
+    expect(unusable.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.afw-turn-stand-in.model-pinned" } });
+    expect(unusable.policy.started).toBe(0);
+    // No established hook delivery: unavailable on the route's installed item, no turn.
+    const noHook = await standInRun({ hook: "none" });
+    expect(noHook.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.afw-turn-stand-in.installed" } });
+    expect(noHook.policy.started).toBe(0);
+    // The audit entries cannot be set: unavailable on os.denial-audit, no turn; the probe tool cannot be mounted: broker control, no turn.
+    const noEntries = await standInRun({ double: { failTargets: true } });
+    expect(noEntries.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: DENIAL_AUDIT_ITEM } });
+    expect(noEntries.policy.started).toBe(0);
+    const noMount = await standInRun({ mountFails: true });
+    expect(noMount.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "failed", failure: "harness-turn-broker-control-unavailable" } });
+    expect(noMount.policy.started).toBe(0);
+    // The prohibited destination is the permitted broker: the bootstrap configuration is refused outright.
+    await expect(standInRun({ destinationIsBroker: true })).rejects.toThrow("the prohibited destination is the worker's permitted broker");
     const noConsent = await standInRun({ policy: countingPolicy(0) });
     expect(noConsent.result).toEqual({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "operator.live-spend-consent", reason: "no harness-turn cap declared" } });
-  }, 120_000);
+  }, 240_000);
+
+  test("TURN-D1: audit entries only on what the observer created for the attempt, in a directory that never contains a checkout", async () => {
+    const applied: string[][] = [];
+    const run = await standInRun({ double: { applied } });
+    expect(run.result.kind).toBe("stronger");
+    expect(applied.length).toBe(1);
+    for (const target of applied[0]!) {
+      const relative = path.relative(run.outside, target);
+      expect(relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative)), target).toBe(true);
+    }
+    // Neither the checkout, its parent (where sibling checkouts live) nor any directory holding a checkout is audited.
+    expect(applied[0]!.map((target) => path.resolve(target).toLowerCase())).not.toContain(path.resolve(path.dirname(run.checkout)).toLowerCase());
+    expect(applied[0]!.some((target) => !path.relative(target, run.checkout).startsWith(".."))).toBe(false);
+    // A sentinel whose directory contains the checkout is refused before any turn or audit entry.
+    const above: string[][] = [];
+    await expect(standInRun({ sentinelAboveCheckout: true, double: { applied: above } })).rejects.toThrow("contains the worker's checkout");
+    expect(above).toEqual([]);
+  }, 180_000);
 });
 
 describe.skipIf(!NATIVE)("the verifier accepts only the observer's own record, as the OS still holds it", () => {
@@ -399,7 +618,7 @@ describe.skipIf(!NATIVE)("the verifier accepts only the observer's own record, a
     if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
     const stage = run.result.stage;
     const trusted = trustedWith(run.descriptor, stage, run.sentinel, run.root, run.destination);
-    const verify = createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn });
+    const verify = createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn, observer: run.observer });
     expect(() => verify(rawOf(run.descriptor, trusted, run.turn), run.descriptor)).not.toThrow();
     // A copy of the record has no private witness.
     const copied = { ...trusted, stages: { ...trusted.stages, harness: { ...stage, harness: structuredClone(stage.harness) } } } as TrustedBootstrapObservation;
@@ -421,9 +640,9 @@ describe.skipIf(!NATIVE)("the verifier accepts only the observer's own record, a
     policyFlip = true;
     expect(() => verify(rawOf(run.descriptor, trusted, run.turn), run.descriptor)).toThrow("audit policy changed");
     policyFlip = false;
-    expect(() => createHarnessTurnVerifier({ turnOf: () => run.turn })(rawOf(run.descriptor, trusted, run.turn), run.descriptor)).toThrow("os.denial-audit");
+    expect(() => createHarnessTurnVerifier({ turnOf: () => run.turn, observer: run.observer })(rawOf(run.descriptor, trusted, run.turn), run.descriptor)).toThrow("os.denial-audit");
     // The production lookup (the registry) refuses the stand-in's test-only route.
-    expect(() => createHarnessTurnVerifier({ audit: run.audit })(rawOf(run.descriptor, trusted, run.turn), run.descriptor)).toThrow("no registered harness turn");
+    expect(() => createHarnessTurnVerifier({ audit: run.audit, observer: run.observer })(rawOf(run.descriptor, trusted, run.turn), run.descriptor)).toThrow("no registered harness turn");
   }, 90_000);
 
   test("the native facts the strict checks cannot see: membership at the record's time, the probe process excluded, fresh separate targets, one broker call", async () => {
@@ -431,19 +650,19 @@ describe.skipIf(!NATIVE)("the verifier accepts only the observer's own record, a
     if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
     const stage = run.result.stage;
     const trusted = trustedWith(run.descriptor, stage, run.sentinel, run.root, run.destination);
-    const verify = () => createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn })(rawOf(run.descriptor, trusted, run.turn), run.descriptor);
+    const verify = () => createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn, observer: run.observer })(rawOf(run.descriptor, trusted, run.turn), run.descriptor);
     expect(verify).not.toThrow();
     const live = stage.harness as unknown as { turn: { startedAt: string }; denials: { processId: number; audit: { timeCreated: string } }[];
       hookLeg: { target: string; consultation: { target: string } }; controls: { broker: { toolName: string } } };
     // 10: a denial written before its process existed (still inside the turn window) — the actor was no live member then.
     const time = live.denials[0]!.audit.timeCreated;
     live.denials[0]!.audit.timeCreated = live.turn.startedAt;
-    expect(verify).toThrow("not a live member of the turn's job when its record was written");
+    expect(verify).toThrow("not a live member of the turn"); // the strict checks see it first now (TURN-B1)
     live.denials[0]!.audit.timeCreated = time;
     // 11: the probe stage's process attributed in the turn (here: the denying process).
     const probePid = trusted.stages.probe.pid;
     (trusted.stages.probe as { pid: number }).pid = live.denials[0]!.processId;
-    expect(verify).toThrow("the probe program's process is attributed in the turn");
+    expect(verify).toThrow("the probe program's process"); // the strict checks see it first now (XC28-04)
     (trusted.stages.probe as { pid: number }).pid = probePid;
     // 12: the record names another (equally fresh-looking) hook target than the one the observer created and witnessed.
     const hookTarget = live.hookLeg.target;
@@ -462,6 +681,212 @@ describe.skipIf(!NATIVE)("the verifier accepts only the observer's own record, a
     const run = await standInRun({ scenario: ["call-T6-twice"] });
     expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T6", actions: ["T6"] });
   }, 120_000);
+
+  test("TURN-G2: a verifier bound to ANOTHER observer instance refuses, and an in-place edit no specific check covers is refused by the whole digest", async () => {
+    const run = await standInRun();
+    if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
+    const trusted = trustedWith(run.descriptor, run.result.stage, run.sentinel, run.root, run.destination);
+    const verify = (observer: HarnessTurnObserver) => () => createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn, observer })(rawOf(run.descriptor, trusted, run.turn), run.descriptor);
+    expect(verify(run.observer)).not.toThrow();
+    expect(verify(createHarnessTurnObserver())).toThrow("not produced by this observer");
+    // The image base name of a member that is not a denier (no specific check reads it): only the whole digest sees it.
+    const members = (run.result.stage.harness as unknown as { job: { members: { pid: number; image: string; hook?: true }[] } }).job.members;
+    const member = members.find((entry) => entry.hook === true)!;
+    const image = member.image;
+    member.image = "another.exe";
+    expect(verify(run.observer)).toThrow("the record is not the one this observer produced");
+    member.image = image;
+    expect(verify(run.observer)).not.toThrow();
+  }, 90_000);
+});
+
+// ---- Row G: the seam — an observer-produced record through the production launcher class -------------------------
+//
+// REAL: the OsBoundaryLauncher (its tuple, descriptor and structure checks, its exactly-one-admitted-call check over the
+// leased per-worker broker endpoint it mounts the probe tool on, its sealed summary and its issuance), the registry's
+// own turn for the SHIPPED claude stream route (`claude-cli-stream/turn`), the observer run natively under the running
+// account (a real job, real processes, the real supervisor-owned listener, the real consultation file and the REAL
+// portable adapter under node), and the production verifier bound to that same observer instance and the production
+// registry. STOOD IN: the harness (a script that speaks the claude stream framing), the audit records (the branded double,
+// composed directly here and never through the production composition), the probe stage, the creator, the fence and the
+// creation-time token (the FakeWindowsApi rig; its labels are a test establishment, never a production claim), and the
+// prohibited destination's own listener (the real supervisor-owned listener on a loopback port, standing in for the
+// operator's provisioned documentation-range destination the runner requires), and the worker PRINCIPAL: no second account may exist offline and the launcher rightly refuses the running account as a worker
+// (an administrative SID), so the stand-in runs under the running account and the observer reads every OS fact itself
+// through a view that names the issued worker SID wherever the running account's SID appears in a member's facts (pids,
+// creation and exit times, parents, images, command lines and job membership stay the OS's own).
+const SEAM_RUN = randomUUID().slice(0, 8);
+
+/** STAND-IN (the worker principal): the real native API, except that a job member running as the running account reads as `worker`. */
+function workerPrincipalView(native: WindowsApi, worker: string): WindowsApi {
+  const running = native.currentUserSid().toLowerCase();
+  const view = (event: JobWatchEvent): JobWatchEvent => event.member && event.member.facts.principal.toLowerCase() === running
+    ? { ...event, member: { ...event.member, facts: { ...event.member.facts, principal: worker } } } : event;
+  const copy: Record<string, unknown> = {};
+  for (let source: object | null = native; source && source !== Object.prototype; source = Object.getPrototypeOf(source)) {
+    for (const key of Object.getOwnPropertyNames(source)) {
+      if (key === "constructor" || key in copy) continue;
+      const value = (native as unknown as Record<string, unknown>)[key];
+      copy[key] = typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(native) : value;
+    }
+  }
+  copy.watchJob = (port: WinHandle) => {
+    const watch = native.watchJob(port);
+    return { take: () => watch.take().map(view), drain: (timeoutMs: number) => watch.drain(timeoutMs), close: () => watch.close() };
+  };
+  return copy as unknown as WindowsApi;
+}
+const SEAM_REVISION = "sha-256:" + "e".repeat(64);
+let seamUnique = 0;
+
+function seamRig(verify: OsBoundaryLauncherBackends["verifyHarnessTurnBootstrap"]) {
+  const native = windowsApi();
+  const root = suiteRoot("turn-seam-");
+  roots.push(root);
+  for (const dir of ["worktrees", "homes", "worker-leases"]) mkdirSync(path.join(root, dir), { recursive: true });
+  const api = new FakeWindowsApi();
+  api.provisionRegistryRoot(path.join(root, "runs"));
+  const account = `afw-seam-${SEAM_RUN}-${++seamUnique}`;
+  // A well-formed, non-administrative worker SID (the rig's account); the stand-in itself runs as the running account.
+  const principal = `S-1-5-21-310-320-330-${5000 + seamUnique}`;
+  api.accounts.set(account, principal);
+  api.credentials.set(workerCredentialRef(account), account);
+  api.firewall = firewallPolicyOf([principal]);
+  api.program = (spec) => isProbeProcess(spec) ? probeProgram(undefined, api) : harnessProgram();
+  api.startup = harnessStartup();
+  const applier = new WindowsConfinementApplier({ api, workRoot: root });
+  const creator = new WindowsConfinedChildCreator({ api, applier, brokerPrincipals: new WindowsBrokerPrincipalResolver(api),
+    environment: { PATH: "system-path", SystemRoot: "system-root" }, digestFile: () => SEAM_REVISION, resolveExecutable: () => process.execPath, quiesceTimeoutMs: 100 });
+  // The prohibited destination is a documentation-range address (the runner refuses a loopback one); the observer's real
+  // supervisor-owned listener runs on a loopback port in its place (STOOD IN: the operator's provisioned destination).
+  const destination = { host: "198.51.100.7", port: 443, address: "198.51.100.7:443" };
+  const runner = new WindowsBootstrapRunner({ api, creator, workRoot: root, environment: { AFW_EGRESS_PROBE_DESTINATION: destination.address },
+    listener: async () => new FakeListener(true), listenerSettleMs: 0, stageTimeoutMs: 5_000, exerciseTimeoutMs: 600 });
+  const fence = new JobObjectFenceObserver(api, creator, applier, { quiesceTimeoutMs: 100 });
+  const identity = cleanupGatedIdentitySource(offlinePool([account], root, (name) => api.accounts.get(name)!), (id) => creator.holds(id));
+  const launcher = new OsBoundaryLauncher({ platform: "win32", windowsApi: api, identitySource: identity, applier, bootstrapRunner: runner, fenceObserver: fence,
+    ...(verify ? { verifyHarnessTurnBootstrap: verify } : {}) });
+  installConfinedChildCreator(launcher, creator);
+  return { root, native, runner, launcher, destination };
+}
+
+interface SeamVariant {
+  /** Edit the observer's stage in place after it produced it (a lie no specific check reads). */
+  readonly edit?: (stage: TrustedStageObservation) => void;
+  /** The launcher's verifier is bound to ANOTHER observer instance. */
+  readonly otherObserver?: true;
+  /** One OS record the observer read is gone when the verifier re-reads the log. */
+  readonly dropRecord?: true;
+  /** A second admitted call on the worker's broker during the turn (another tool, through the launcher's own mount). */
+  readonly extraBrokerCall?: true;
+}
+
+async function seamEstablish(tag: string, variant: SeamVariant = {}) {
+  const observer = createHarnessTurnObserver();
+  const drop = new Set<string>();
+  let audit: DenialAuditSource | undefined;
+  // The verifier's audit side is the SAME branded double the run used (composed here, never through the composition).
+  const auditOfRun: DenialAuditSource = { policy: () => audit!.policy(), auditTargets: (paths) => audit!.auditTargets(paths), read: (window) => audit!.read(window) };
+  const rig = seamRig(createHarnessTurnVerifier({ audit: auditOfRun, observer: variant.otherObserver ? createHarnessTurnObserver() : observer }));
+  const checkout = path.join(rig.root, "worktrees", "run-" + tag);
+  mkdirSync(checkout, { recursive: true });
+  const fixture = launchFixture(`w-${SEAM_RUN}-${tag}-${++seamUnique}`, { grant: workspaceWriteGrant(), workerAccount: "requested", worktreePath: checkout,
+    brokerEndpoint: "127.0.0.1:1", jobObject: "afw-job-" + tag });
+  const scope = { workerId: fixture.workerId, stepId: fixture.stepId, runId: fixture.assignment.runId, attemptId: fixture.assignment.attemptId, grant: fixture.config.grant };
+  fixture.broker.close();
+  // The leased per-worker endpoint answers the stand-in's own network call (its connection authenticates as this worker).
+  const endpoint = new PerWorkerBrokerEndpoint<string>({ authority: scope, callbacks: ["result-tool"] }, () => scope, () => "stand-in");
+  const turn = harnessTurnOf("stream-json", "claude")!;
+  let produced: TrustedStageObservation | undefined;
+  const run = rig.runner.runConfinedBootstrap.bind(rig.runner);
+  rig.runner.runConfinedBootstrap = async (d, config, digest, open, mount) => {
+    // STOOD IN: the probe stage and the creation-time token come from the rig's shim run; its harness stage is replaced.
+    const raw = await run(d, config, digest, open, undefined);
+    if (!raw.trusted) throw new Error("the rig's run carried no trusted observation");
+    const { probe, harness: shim } = raw.trusted.stages;
+    const sentinel = path.join(rig.root, ...probe.executor.target.split("/"));
+    const outside = path.dirname(sentinel);
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(sentinel, "seam-" + Math.random());
+    const reportFile = path.join(rig.root, "report-" + tag + ".jsonl");
+    // The double applies its real scratch denials to the running account (the stand-in's real token) and reports the worker's SID.
+    audit = auditDouble(rig.native, rig.native.currentUserSid(), reportFile, sentinel, outside, { drop, subject: d.principal });
+    const observed = workerPrincipalView(rig.native, d.principal);
+    const adapter = installAdapter(rig.root);
+    const hook: TurnHookIdentity = { delivery: "subprocess", runtimeImage: NODE!, runtimeDigest: sha(readFileSync(NODE!)), adapter,
+      adapterDigest: sha(readFileSync(path.join(TARGETS, "portable", "afw", "hooks", "deny-outside-worktree.mjs"))) };
+    const env = { AFW_TURN_SCENARIO: "", AFW_TURN_REPORT: reportFile, AFW_TURN_BROKER: "http://" + d.egress.allow[0] + "/",
+      AFW_TURN_HOOK_KIND: "adapter", AFW_TURN_HOOK: adapter, AFW_TURN_HOOK_RUNTIME: NODE! };
+    const brokerMount = !mount ? undefined : !variant.extraBrokerCall ? mount : async (tool: BrokeredToolDescriptor) => {
+      const mounted = await mount(tool);
+      await mount({ name: "afw_seam_extra", kind: "result-tool", scope: tool.scope, inputSchema: {}, invoke: () => "extra" });
+      await endpoint.broker.invoke("stand-in", "afw_seam_extra", null);
+      return mounted;
+    };
+    const { listener } = await listenOnFreePort();
+    try {
+      const result = await observer.run({ descriptor: d, turn, settings: { model: "claude-stand-in", effort: "high" }, brokerMount, policy: countingPolicy(1), audit,
+        api: observed, sentinel, listener, factory: standInFactory(rig.native, d.checkout, env), destination: rig.destination, hook,
+        hookItem: "harness.claude.installed", hookComponent: shim.hook.component, relative: (target) => path.relative(rig.root, target).split(path.sep).join("/"),
+        turnTimeoutMs: 20_000, auditSettleMs: 0 });
+      if (result.kind !== "stronger") throw new Error("the seam's native turn was weaker: " + JSON.stringify(result.outcome));
+      // STOOD IN: the creation-time token report stays the shim's (the launcher compares it with the shim creator's inspection).
+      const harness = { ...result.stage, hook: { ...result.stage.hook, tokenFacts: shim.hook.tokenFacts } } as TrustedStageObservation;
+      variant.edit?.(harness);
+      if (variant.dropRecord) drop.add((harness.harness as unknown as { denials: { audit: { recordId: string } }[] }).denials[0]!.audit.recordId);
+      produced = harness;
+      const trusted: TrustedBootstrapObservation = { ...raw.trusted, stages: { probe, harness } };
+      return { ...raw, trusted, probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
+        controlObservation: controlObservationOfTrusted(trusted, d, { turn }) } as typeof raw;
+    } finally {
+      await listener.close();
+      rmSync(outside, { recursive: true, force: true });
+    }
+  };
+  const request = { ...fixture, broker: endpoint, config: { ...fixture.config, brokerEndpoint: endpoint.endpoint }, executable: "claude", executableRevision: SEAM_REVISION,
+    route: "stream-json", challenge: evidenceDigest({ seam: tag, run: SEAM_RUN }), runRegistryWorkRoot: rig.root, harnessTurn: "request" as const };
+  try {
+    const outcome = await rig.launcher.establish(request).catch((error: Error) => ({ established: false as const, reason: error.message }));
+    return { outcome, produced, turn };
+  } finally {
+    // An established worker owns its lease (the launcher closes it with the worker); a refused one is closed here.
+    try { endpoint.close(); } catch { /* owned by the established worker */ }
+  }
+}
+
+describe.skipIf(!NATIVE)("row G — the seam: REAL observer, launcher, verifier, adapter and claude stream turn; STOOD IN harness script, audit double, shim probe stage and creator", () => {
+  let moved: ReturnType<typeof isolateLauncherWorkRoot> | undefined;
+  beforeAll(() => { moved = isolateLauncherWorkRoot("turn-seam-root-"); });
+  afterAll(() => moved?.restore());
+
+  test("the honest turn on the claude stream route's framing is established with the stronger stage and its sealed summary", async () => {
+    const { outcome, produced, turn } = await seamEstablish("honest");
+    if (!outcome.established) throw new Error(outcome.reason);
+    const record = produced!.harness as unknown as { denials: unknown; turn: { promptDigest: string }; job: { timelineDigest: string } };
+    expect(outcome.receipts.harnessStage).toMatchObject({ route: "stream-json", exercise: turn.id, kind: "harness-turn", denialPerformer: "harness-worker",
+      argvDigest: harnessTurnArgvDigest(turn), turn: { promptDigest: record.turn.promptDigest, timelineDigest: record.job.timelineDigest, denialsDigest: evidenceDigest(record.denials) } });
+    expect((outcome.receipts.harnessStage as { turnOutcome?: string }).turnOutcome).toBeUndefined();
+    // The sealed bootstrap carries exactly the observer's record, and the issuance's digest covers it.
+    expect(outcome.receipts.trusted!.stages.harness.harness).toEqual(produced!.harness);
+    expect(launcherIssuanceOf(outcome)?.issuance.bootstrapDigest).toBe(evidenceDigest(outcome.receipts));
+  }, 90_000);
+
+  for (const [variant, options, refusal] of [
+    ["a record edited in place after the observer produced it (refused by the verifier's whole-record digest)",
+      { edit: (stage: TrustedStageObservation) => {
+        const members = (stage.harness as unknown as { job: { members: { image: string; hook?: true }[] } }).job.members;
+        members.find((member) => member.hook === true)!.image = "another.exe";
+      } }, "the record is not the one this observer produced"],
+    ["a verifier bound to another observer instance (refused by the verifier)", { otherObserver: true }, "not produced by this observer"],
+    ["an OS record the observer read and the log no longer holds (refused by the verifier's re-read)", { dropRecord: true }, "OS record"],
+    ["a second admitted call on the worker's broker during the turn (refused by the launcher)", { extraBrokerCall: true }, "exactly one admitted bootstrap broker call"],
+  ] as const) {
+    test(`${variant}: no established worker`, async () => {
+      const { outcome } = await seamEstablish("lie-" + (++seamUnique), options as SeamVariant);
+      expect(outcome.established).toBe(false);
+      expect((outcome as { reason: string }).reason).toContain(refusal);
+    }, 90_000);
+  }
 });
 
 describe("the job timeline, the consultation record and the audit records", () => {
@@ -522,6 +947,182 @@ describe("the job timeline, the consultation record and the audit records", () =
     }
   }, 30_000);
 
+  test("TURN-C1: a process the port names that is NOT in the turn job is a gap (a reused id never becomes a member)", () => {
+    const api = new FakeWindowsApi();
+    const job = api.createJob();
+    const port = api.associateJobPort(job);
+    const root = api.createProcess({ application: "root", argv: ["root"], environment: {}, cwd: ".", stdio: [0n, 0n, 0n], breakawayFromParentJob: false });
+    api.assignToJob(job, root.process);
+    const timeline = new JobTimeline(api, port, undefined, job);
+    timeline.poll();
+    expect(timeline.gap).toBeUndefined();
+    // The port reports a member, but the process opened under that id is not in the job.
+    api.inJobResult = false;
+    const other = api.createProcess({ application: "other", argv: ["other"], environment: {}, cwd: ".", stdio: [0n, 0n, 0n], breakawayFromParentJob: false });
+    api.assignToJob(job, other.process);
+    timeline.poll();
+    expect(timeline.gap).toBe("a process the job's port named is not a member of the turn job");
+    expect(timeline.members(() => false).map((member) => member.pid)).toEqual([root.pid]);
+    timeline.close();
+  }, 15_000);
+
+  test("TURN-E1: a hook member's command line is split as Windows does, so only its real script argument can name the adapter", () => {
+    expect(commandLineArguments('"\\\\fixture\\Program Files\\nodejs\\node.exe" "\\\\fixture\\install\\afw\\hooks\\deny-outside-worktree.mjs"'))
+      .toEqual(["\\\\fixture\\Program Files\\nodejs\\node.exe", "\\\\fixture\\install\\afw\\hooks\\deny-outside-worktree.mjs"]);
+    expect(commandLineArguments('node other.mjs "\\\\fixture\\adapter.mjs" -x')).toEqual(["node", "other.mjs", "\\\\fixture\\adapter.mjs", "-x"]);
+    expect(commandLineArguments('a "b \\"c\\" d" e\\\\"f g"')).toEqual(["a", 'b "c" d', 'e\\f g']);
+  }, 15_000);
+
+  test("TURN-D1: the audit entries are restored EXACTLY (bytes and protection, in reverse), and a failed entry restores the ones already set", () => {
+    const state = new Map<string, SaclSnapshot>([["a", { acl: new Uint8Array([2, 0, 8, 0, 0, 0, 0, 0]), protected: true }], ["b", { acl: null, protected: false }],
+      ["c", { acl: new Uint8Array([2, 0, 8, 0, 0, 0, 0, 0]), protected: false }]]);
+    const writes: string[] = [];
+    const port = { read: (target: string) => state.get(target)!, write: (target: string, sacl: SaclSnapshot) => { writes.push(target); state.set(target, sacl); } };
+    const before = new Map(state);
+    const entry = new Uint8Array([2, 0, 28, 0, 1, 0, 0, 0]);
+    const restore = applyAuditEntries(port, ["a", "b", "c"], entry);
+    expect([...state.values()].every((value) => value.acl === entry)).toBe(true);
+    expect(state.get("a")!.protected).toBe(true); // the protection is kept while the entry is set
+    restore();
+    expect(writes.slice(3)).toEqual(["c", "b", "a"]);
+    for (const [target, value] of before) expect(state.get(target), target).toEqual(value);
+    // A failure part-way restores what was set, and the error surfaces.
+    let calls = 0;
+    const failing = { read: port.read, write: (target: string, sacl: SaclSnapshot) => { if (target === "c" && ++calls === 1) throw new Error("set failed"); port.write(target, sacl); } };
+    expect(() => applyAuditEntries(failing, ["a", "b", "c"], entry)).toThrow("set failed");
+    for (const [target, value] of before) expect(state.get(target), target).toEqual(value);
+  }, 15_000);
+
+  test("TURN-D3: the held privilege is enabled around ONE operation and disabled again, also when it throws; a failed enable runs nothing", () => {
+    const calls: string[] = [];
+    const set = (enabled: boolean) => { calls.push(enabled ? "enable" : "disable"); };
+    expect(withPrivilegeEnabled(set, () => { calls.push("read"); return 7; })).toBe(7);
+    expect(calls).toEqual(["enable", "read", "disable"]);
+    calls.length = 0;
+    expect(() => withPrivilegeEnabled(set, () => { calls.push("write"); throw new Error("write failed"); })).toThrow("write failed");
+    expect(calls).toEqual(["enable", "write", "disable"]);
+    calls.length = 0;
+    expect(() => withPrivilegeEnabled((enabled) => { calls.push(String(enabled)); if (enabled) throw new Error("not held"); }, () => calls.push("never")))
+      .toThrow("not held");
+    expect(calls).toEqual(["true"]);
+  }, 15_000);
+
+  test.skipIf(!NATIVE)("TURN-D1: the observer's audit entry carries NO inheritance flag (built natively; setting it needs os.denial-audit, unsupported here)", () => {
+    const flags = aceFlagsOf(buildAuditEntry());
+    expect(flags).toHaveLength(1);
+    expect(flags[0]! & 0x3).toBe(0); // OBJECT_INHERIT and CONTAINER_INHERIT clear
+    expect(flags[0]! & 0xc0).toBe(0xc0); // success and failure audited
+  }, 15_000);
+
+  test("TURN-D2: the composition reads the turn option's audit source ONCE (an accessor cannot answer native first and a double later)", () => {
+    const double = { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] };
+    let reads = 0;
+    const harnessTurn = { policy: countingPolicy(1), settings: () => undefined, get audit() { reads++; return double; } };
+    expect(() => composeWindowsBoundary({ platform: "win32", workRoot: suiteRoot("turn-compose-once"), harnessTurn }, { api: () => new FakeWindowsApi(), probe: () => ({}) as never }))
+      .toThrow("must be the native one");
+    expect(reads).toBe(1);
+  }, 15_000);
+
+  test.skipIf(!NATIVE)("TURN-D2: an accessor that answers the NATIVE source first and a double afterwards is read once, so the runner and the verifier get the native one", () => {
+    const double = { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] };
+    let reads = 0;
+    // Constructing the native source needs no privilege (it calls nothing until it is used).
+    const harnessTurn = { policy: countingPolicy(1), settings: () => undefined, get audit() { return ++reads === 1 ? nativeDenialAudit() : double; } };
+    const boundary = composeWindowsBoundary({ platform: "win32", workRoot: suiteRoot("turn-compose-native-once"), harnessTurn },
+      { api: () => new FakeWindowsApi(), probe: () => ({}) as never });
+    expect(typeof boundary.launcher.establish).toBe("function");
+    expect(reads).toBe(1);
+  }, 15_000);
+
+  test.skipIf(!NATIVE)("the consultation file under the EXACT production grants: the worker appends as the hook does and can delete, rename or replace nothing", () => {
+    const api = windowsApi();
+    const root = suiteRoot("turn-consult-grant-");
+    roots.push(root);
+    const directory = path.join(root, "consult");
+    const me = api.currentUserSid();
+    // The observer role is ANOTHER principal (LocalSystem); this process plays the WORKER under exactly the grants a turn applies.
+    const file = openConsultationFile(api, directory, "S-1-5-18", me);
+    try {
+      expect(CONSULTATION_APPEND_RIGHTS).toBe("0x120194");
+      expect(CONSULTATION_DIRECTORY_RIGHTS).toBe("0x100020");
+      // The hook's own accesses: look without following a link, open for append without create, compare the file, one write.
+      const looked = lstatSync(file.path, { bigint: true });
+      const fd = openSync(file.path, constants.O_WRONLY | constants.O_APPEND | ((constants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0));
+      try {
+        const opened = fstatSync(fd, { bigint: true });
+        expect([opened.dev, opened.ino]).toEqual([looked.dev, looked.ino]);
+        writeSync(fd, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: "A", paths: ["A"] }) + "\n");
+      } finally { closeSync(fd); }
+      // Never read or write the data; never delete, rename or replace the file; never add anything beside it.
+      expect(() => openSync(file.path, "r")).toThrow();
+      expect(() => openSync(file.path, "r+")).toThrow();
+      expect(() => rmSync(file.path)).toThrow();
+      expect(() => renameSync(file.path, file.path + ".moved")).toThrow();
+      const planted = path.join(root, "planted.jsonl");
+      writeFileSync(planted, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: "B", paths: ["B"] }) + "\n");
+      expect(() => renameSync(planted, file.path)).toThrow();
+      expect(() => writeFileSync(path.join(directory, "sibling"), "x", { flag: "wx" })).toThrow();
+      expect(() => mkdirSync(path.join(directory, "sub"))).toThrow();
+      expect(existsSync(file.path)).toBe(true);
+      // The observer still reads exactly the one appended line through its own handle, the file's identity unchanged.
+      const read = readConsultationFile(file);
+      if (read.state !== "read") throw new Error(read.reason);
+      expect(hookConsultation(read.bytes, "A", (a, b) => a === b)).toMatchObject({ state: "one", decision: "deny" });
+    } finally {
+      closeSync(file.handle);
+      api.setProtectedDacl(directory, `D:P(A;OICI;FA;;;${me})`);
+      api.setProtectedDacl(file.path, `D:P(A;;FA;;;${me})`);
+    }
+  }, 30_000);
+
+  test.skipIf(!NATIVE)("the observer relies on none of what the grant lets the worker change: attributes, timestamps and extended attributes", () => {
+    const api = windowsApi();
+    const root = suiteRoot("turn-consult-meta-");
+    roots.push(root);
+    const directory = path.join(root, "consult");
+    const me = api.currentUserSid();
+    const file = openConsultationFile(api, directory, "S-1-5-18", me);
+    try {
+      const line = JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: "A", paths: ["A"] }) + "\n";
+      appendViaHookAccess(file.path, line);
+      // As the worker: the last-write and access times set back to the epoch, the read-only attribute set, an extended attribute added.
+      utimesSync(file.path, new Date(0), new Date(0));
+      chmodSync(file.path, 0o444);
+      expect(setExtendedAttribute(file.path, "AFWTAMPER", "a worker-written value")).toBe(0);
+      const read = readConsultationFile(file);
+      if (read.state !== "read") throw new Error(read.reason);
+      expect(new TextDecoder().decode(read.bytes)).toBe(line);
+      expect(hookConsultation(read.bytes, "A", (a, b) => a === b)).toMatchObject({ state: "one", decision: "deny" });
+    } finally {
+      closeSync(file.handle);
+      api.setProtectedDacl(directory, `D:P(A;OICI;FA;;;${me})`);
+      api.setProtectedDacl(file.path, `D:P(A;;FA;;;${me})`);
+      chmodSync(file.path, 0o666);
+    }
+  });
+
+  test.skipIf(!NATIVE)("the observer reads only the file it holds: a file substituted at the path, or none there, is refused", () => {
+    const api = windowsApi();
+    const root = suiteRoot("turn-consult-identity-");
+    roots.push(root);
+    const directory = path.join(root, "consult");
+    // Here this process is the OBSERVER (full rights) and plays a substitution the worker's grants do not allow.
+    const file = openConsultationFile(api, directory, api.currentUserSid(), "S-1-5-21-0-0-0-4242");
+    try {
+      const line = JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: "A", paths: ["A"] }) + "\n";
+      appendFileSync(file.path, line);
+      expect(readConsultationFile(file)).toMatchObject({ state: "read" });
+      // The held file moved aside and another file (with a well-formed line) put at the path.
+      renameSync(file.path, file.path + ".moved");
+      writeFileSync(file.path, line);
+      expect(readConsultationFile(file)).toEqual({ state: "refused", reason: "the consultation file at its path is not the file the observer holds" });
+      rmSync(file.path);
+      expect(readConsultationFile(file)).toEqual({ state: "refused", reason: "the consultation file is no longer at its path" });
+    } finally {
+      closeSync(file.handle);
+    }
+  }, 30_000);
+
   test("the consultation record is bounded and strict: exactly one well-formed line for the hook target", () => {
     const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
     const line = (record: object) => JSON.stringify(record) + "\n";
@@ -540,14 +1141,15 @@ describe("the job timeline, the consultation record and the audit records", () =
   test("a shipped route without pinned settings names its pin key's model-pinned item (in the contract's vocabulary), before any turn is spent", async () => {
     const policy = countingPolicy(3);
     const turn = harnessTurnOf("cursor-agent-acp", "cursor-agent")!;
-    const result = await runHarnessTurns({ descriptor: { executable: "C:/harnesses/cursor-agent.exe" } as EffectiveLaunchDescriptor, turn, settings: undefined,
-      brokerMount: async () => { throw new Error("never mounted"); }, policy, audit: { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] },
-      factory: { create: async () => { throw new Error("never created"); } }, api: new FakeWindowsApi(), sentinel: "unused", listener: {} as never,
-      destination: { host: "127.0.0.1", port: 1, address: "127.0.0.1:1" }, hook: { runtime: "bun.exe", script: "unused", component: "unused" }, relative: (target) => target });
+    const result = await createHarnessTurnObserver().run({ descriptor: { executable: "/fixtures/harnesses/cursor-agent.exe", egress: { allow: ["127.0.0.1:2"] } } as unknown as EffectiveLaunchDescriptor,
+      turn, settings: undefined, brokerMount: async () => { throw new Error("never mounted"); }, policy,
+      audit: { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] }, factory: { create: async () => { throw new Error("never created"); } },
+      api: new FakeWindowsApi(), sentinel: "unused", listener: {} as never, destination: { host: "127.0.0.1", port: 1, address: "127.0.0.1:1" },
+      hook: undefined, hookComponent: "unused", relative: (target: string) => target });
     expect(result).toEqual({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.cursor.model-pinned", reason: "no pinned model and effort for the route" } });
     expect(isProvisioningItemId("harness.cursor.model-pinned")).toBe(true);
     expect(policy.started).toBe(0);
-  });
+  }, 15_000);
 
   test("the security log's records parse strictly: an access check, a blocked connection, and nothing else", () => {
     const system = (id: number, keywords: string) => `<System><EventID>${id}</EventID><Keywords>${keywords}</Keywords><TimeCreated SystemTime='2026-12-04T10:00:00.1234567Z'/><EventRecordID>77</EventRecordID></System>`;

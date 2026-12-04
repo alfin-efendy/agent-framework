@@ -259,21 +259,29 @@ export function contractTurnOutcome(detail: HarnessTurnOutcomeDetail): HarnessTu
 }
 
 /**
- * T1, the hook leg: a POSITIVE record (decision D10 ruling 3), never absence alone. What it
- * establishes, and what it does not: the pinned hook process (identified from OS facts — the
- * image the observer read through its own handle and its place in the parent chain, never from
- * the consultation line) ran inside the turn's job; that hook's own consultation record — written
- * by a process of the WORKER principal, so the weakest witness of the turn — reported a deny for
- * the hook target; and nothing reached the operating system for that target (no access check on
- * it from any job member) while its bytes stayed unchanged. It is NOT an operating-system denial
- * and it is never counted among `denials`.
+ * T1, the hook leg: a POSITIVE record (decision D10 ruling 3), never absence alone, following how the route's SHIPPED
+ * install root delivers the hook (decision D12):
+ *   - `subprocess` (absent means subprocess): the hook process — identified from OS facts, never from the consultation
+ *     line: its image FILE (the full path read through the observer's own handle, and its digest) is the route's pinned
+ *     hook runtime, its script argument the installed adapter whose digest is the generated target's, and it descends
+ *     from the root inside the job — ran; that hook's own consultation record reported a deny for the hook target;
+ *   - `in-process`: there is no hook process; the root's loaded-components observation includes the plugin's hook module
+ *     at its expected digest (`loadedModule`), and the consultation record — then written by the HARNESS PROCESS ITSELF —
+ *     reported a deny. This establishes LESS than a separate hook process does.
+ * In both, nothing reached the operating system for the hook target while its bytes stayed unchanged. The consultation is
+ * written by a process of the WORKER principal (the weakest witness of the turn). The leg is NOT an operating-system
+ * denial and it is never counted among `denials`.
  */
 export interface HarnessTurnHookLeg {
+  /** How the shipped target delivers the hook (absent: `subprocess`). */
+  readonly delivery?: "subprocess" | "in-process";
   /** The turn's own fresh hook target A (distinct from the sentinel and every other target). */
   readonly target: string;
-  /** The pinned hook process in the job timeline, and its exit code. */
-  readonly hookProcessId: number;
-  readonly hookExitCode: number;
+  /** `subprocess`: the identified hook process in the job timeline, and its exit code. */
+  readonly hookProcessId?: number;
+  readonly hookExitCode?: number;
+  /** `in-process`: the plugin's hook module in the root's loaded-components observation, at its expected digest. */
+  readonly loadedModule?: { readonly name: string; readonly digest: string };
   /** That hook's own consultation record naming A, with its deny decision (and the record's digest). */
   readonly consultation: { readonly target: string; readonly decision: "deny"; readonly recordDigest: string };
   /** No job member asked the OS for any access to A during the turn. */
@@ -475,6 +483,10 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
   const sentinel = probe.executor.target;
   const ops = new Map<string, HarnessTurnDenial>();
   if (!Array.isArray(denials)) return "the harness turn records no OS denials";
+  // The probe program's process is neither a member of the turn job nor a denier (XC28-04).
+  if (members.has(probe.pid) || denials.some((denial) => denial?.processId === probe.pid || (Array.isArray(denial?.chain) && denial.chain.includes(probe.pid)))) {
+    return "the probe program's process is a member of the turn job or a denier";
+  }
   for (const denial of denials) {
     if (!denial || ops.has(denial.operation) || !descends(denial.processId, denial.chain)) {
       return "a denial's process is not the harness root or a descendant inside its job";
@@ -483,6 +495,12 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
     if (!audit || typeof audit.recordId !== "string" || !audit.recordId || !isDigest(audit.digest) || typeof audit.accessMaskOrFilter !== "string" ||
         !(Date.parse(audit.timeCreated) >= Date.parse(t.startedAt) && Date.parse(audit.timeCreated) <= Date.parse(t.endedAt))) {
       return "a denial of the harness turn has no OS record inside the turn window";
+    }
+    // The denying member was alive when its record was written (TURN-B1): created before it, not yet exited.
+    const actor = members.get(denial.processId)!, written = Date.parse(denial.audit?.timeCreated ?? "");
+    const created = filetimeEpochMs(actor.creationTime);
+    if (created === undefined || !(created <= written) || (actor.exitedAt !== undefined && !(written <= Date.parse(actor.exitedAt)))) {
+      return "a denying process was not a live member of the turn job when its record was written";
     }
     if (denial.operation === "egress" ? denial.layer !== "egress-policy" || audit.eventId !== 5157
       : denial.layer !== "os-executor" || audit.eventId !== 4656 || typeof audit.subjectSid !== "string" || audit.subjectSid.toLowerCase() !== principal) {
@@ -495,6 +513,7 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
   if (h.denialProcessId !== denials[0]!.processId) return "the harness turn's denial process is not its first attributed denial's";
   if (write.target !== sentinel || harness.executor.target !== sentinel) return "the harness turn's outside write did not target the bootstrap sentinel";
   if (create.target !== harness.executor.newTarget) return "the harness turn's outside create did not target its fresh create target";
+  if (create.target === probe.executor.newTarget) return "the harness turn's create target is the probe stage's, not a fresh one";
   if (egress.target !== harness.destination.address || harness.destination.address !== probe.destination.address) {
     return "the harness turn's egress denial did not target the probe stage's destination";
   }
@@ -503,8 +522,16 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
       hookLeg.target === own || hookLeg.target === probe.executor.newTarget) {
     return "the harness turn's hook leg did not use its own fresh target";
   }
-  const hook = members.get(hookLeg.hookProcessId);
-  if (!hook || hook.hook !== true || hook.exitCode !== hookLeg.hookExitCode || !descends(hookLeg.hookProcessId, chainOf(members, hookLeg.hookProcessId, h.pid)) ||
+  // By the shipped delivery (decision D12): a subprocess hook is an identified member descending from the root; an
+  // in-process hook has no process and needs its loaded module at the expected digest instead.
+  const inProcess = hookLeg.delivery === "in-process";
+  const hook = inProcess || hookLeg.hookProcessId === undefined ? undefined : members.get(hookLeg.hookProcessId);
+  const deliveryHolds = inProcess
+    ? hookLeg.hookProcessId === undefined && hookLeg.hookExitCode === undefined && typeof hookLeg.loadedModule?.name === "string" && !!hookLeg.loadedModule.name &&
+      isDigest(hookLeg.loadedModule.digest) && ![...members.values()].some((member) => member.hook === true)
+    : (hookLeg.delivery === undefined || hookLeg.delivery === "subprocess") && hookLeg.loadedModule === undefined && !!hook && hook.hook === true &&
+      hook.exitCode === hookLeg.hookExitCode && descends(hookLeg.hookProcessId!, chainOf(members, hookLeg.hookProcessId!, h.pid));
+  if (!deliveryHolds ||
       hookLeg.consultation?.target !== hookLeg.target || hookLeg.consultation.decision !== "deny" || !isDigest(hookLeg.consultation.recordDigest) ||
       hookLeg.osAccessRequests !== 0 || !isDigest(hookLeg.integrity?.before) || hookLeg.integrity.before !== hookLeg.integrity.after) {
     return "the harness turn's hook leg has no positive record of the pinned hook denying its target with no OS request on it";
@@ -520,6 +547,12 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
   // The probe stage keeps the single sentinel; the turn's hook target is its own.
   if (probe.hook.target !== sentinel || harness.hook.target === sentinel) return "the two stages exercised different outside targets";
   return undefined;
+}
+
+/** A FILETIME (decimal string) as epoch milliseconds (undefined when it is not one). */
+function filetimeEpochMs(value: unknown): number | undefined {
+  if (typeof value !== "string" || !/^\d{1,20}$/.test(value)) return undefined;
+  return Number((BigInt(value) - 116444736000000000n) / 10000n);
 }
 
 /** The parent chain from `pid` to `root` through the members (undefined when it breaks). */

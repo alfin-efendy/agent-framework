@@ -10,7 +10,7 @@
 // other source, so a test double (which the offline proof uses) can never reach a real record.
 
 import { createHash } from "node:crypto";
-import { dlopen, read, type Pointer } from "bun:ffi";
+import { dlopen, read, toArrayBuffer, type Pointer } from "bun:ffi";
 
 /** The turn-only provisioning item (decision D4, a separate list from the runner items). */
 export const DENIAL_AUDIT_ITEM = "os.denial-audit";
@@ -132,10 +132,81 @@ class NativeAuditError extends Error {
   }
 }
 
+/** One object's system access list as read before the observer's entry: its bytes (null: none) and whether it is protected. */
+export interface SaclSnapshot { readonly acl: Uint8Array | null; readonly protected: boolean }
+/** The access-list seam the audit entries go through (native: GetNamedSecurityInfoW / SetNamedSecurityInfoW). */
+export interface SaclPort {
+  read(target: string): SaclSnapshot;
+  write(target: string, sacl: SaclSnapshot): void;
+}
+
+/**
+ * Put the observer's audit entry on exactly `paths` (decision D12: objects the observer created for the attempt) and return
+ * the restore, which writes back each object's PREVIOUS access list exactly — its bytes and its protection — in reverse
+ * order. If an entry cannot be set, the ones already set are restored before the error is thrown.
+ */
+export function applyAuditEntries(port: SaclPort, paths: readonly string[], entry: Uint8Array): () => void {
+  const done: { readonly target: string; readonly previous: SaclSnapshot }[] = [];
+  const restore = () => {
+    for (const { target, previous } of done.splice(0).reverse()) { try { port.write(target, previous); } catch { /* the scratch target is removed with its directory */ } }
+  };
+  try {
+    for (const target of paths) {
+      const previous = port.read(target);
+      port.write(target, { acl: entry, protected: previous.protected });
+      done.push({ target, previous });
+    }
+  } catch (error) { restore(); throw error; }
+  return restore;
+}
+
+/** The ACE flags byte of every entry in an ACL (the inheritance bits must be clear: OBJECT_INHERIT 0x1, CONTAINER_INHERIT 0x2). */
+export function aceFlagsOf(acl: Uint8Array): number[] {
+  const view = new DataView(acl.buffer, acl.byteOffset, acl.byteLength);
+  const count = view.getUint16(4, true);
+  const flags: number[] = [];
+  let offset = 8;
+  for (let i = 0; i < count && offset + 4 <= acl.byteLength; i++) { flags.push(view.getUint8(offset + 1)); offset += view.getUint16(offset + 2, true); }
+  return flags;
+}
+
 /**
  * The native source over advapi32 (audit policy, audit entries) and wevtapi (the security
  * log). Each call fails with the Windows error code (access denied without the operator's grant).
+ * The security-log privilege (it must already be HELD: never granted here) is enabled only around each operation and
+ * disabled again afterwards, so the process does not keep it between operations (TURN-D3).
  */
+/**
+ * The observer's audit entry as an ACL (Windows only; building it needs no privilege): ONE system-audit entry for Everyone on
+ * the write-class rights, success and failure, with NO inheritance flag (it reaches only the object it is set on).
+ */
+export function buildAuditEntry(): Uint8Array {
+  if (process.platform !== "win32") throw new NativeAuditError("platform", 50);
+  const kernel = dlopen("kernel32.dll", { GetLastError: { args: [], returns: "u32" }, LocalFree: { args: ["u64"], returns: "u64" } }).symbols;
+  const advapi = dlopen("advapi32.dll", { InitializeAcl: { args: ["ptr", "u32", "u32"], returns: "i32" },
+    AddAuditAccessAceEx: { args: ["ptr", "u32", "u32", "u32", "ptr", "i32", "i32"], returns: "i32" }, ConvertStringSidToSidW: { args: ["ptr", "ptr"], returns: "i32" } }).symbols;
+  const everyone = new BigUint64Array(1);
+  if (!advapi.ConvertStringSidToSidW(Buffer.from("S-1-1-0\0", "utf16le"), everyone)) throw new NativeAuditError("ConvertStringSidToSidW", kernel.GetLastError());
+  try {
+    const acl = new Uint8Array(256);
+    if (!advapi.InitializeAcl(acl, acl.length, 2 /* ACL_REVISION */)) throw new NativeAuditError("InitializeAcl", kernel.GetLastError());
+    if (!advapi.AddAuditAccessAceEx(acl, 2, 0 /* no inheritance */, AUDIT_WRITE_RIGHTS, everyone[0]! as unknown as Pointer, 1, 1)) {
+      throw new NativeAuditError("AddAuditAccessAceEx", kernel.GetLastError());
+    }
+    return acl.slice(0, new DataView(acl.buffer).getUint16(2, true));
+  } finally { kernel.LocalFree(everyone[0]!); }
+}
+
+/**
+ * Run ONE operation with a held privilege enabled, and disable it again whatever happens (TURN-D3): the native audit source
+ * enables SeSecurityPrivilege only around each policy query, audit-entry write, log read and restore, never for its lifetime.
+ * An enable that fails runs nothing.
+ */
+export function withPrivilegeEnabled<T>(set: (enabled: boolean) => void, operation: () => T): T {
+  set(true);
+  try { return operation(); } finally { try { set(false); } catch { /* it was enabled by this call only */ } }
+}
+
 export function nativeDenialAudit(): DenialAuditSource {
   if (process.platform !== "win32") throw new NativeAuditError("platform", 50);
   const kernel = dlopen("kernel32.dll", {
@@ -151,6 +222,8 @@ export function nativeDenialAudit(): DenialAuditSource {
     AddAuditAccessAceEx: { args: ["ptr", "u32", "u32", "u32", "ptr", "i32", "i32"], returns: "i32" },
     ConvertStringSidToSidW: { args: ["ptr", "ptr"], returns: "i32" },
     SetNamedSecurityInfoW: { args: ["ptr", "u32", "u32", "ptr", "ptr", "ptr", "ptr"], returns: "u32" },
+    GetNamedSecurityInfoW: { args: ["ptr", "u32", "u32", "ptr", "ptr", "ptr", "ptr", "ptr"], returns: "u32" },
+    GetSecurityDescriptorControl: { args: ["u64", "ptr", "ptr"], returns: "i32" },
   }).symbols;
   const kernelFree = dlopen("kernel32.dll", { LocalFree: { args: ["u64"], returns: "u64" } }).symbols;
   const evt = dlopen("wevtapi.dll", {
@@ -162,23 +235,43 @@ export function nativeDenialAudit(): DenialAuditSource {
   const wide = (text: string) => Buffer.from(text + "\0", "utf16le");
   const fail = (api: string, code = kernel.GetLastError()): never => { throw new NativeAuditError(api, code); };
 
-  /** Enable SeSecurityPrivilege on this process's token (it must already be HELD: never granted here). */
-  const enableSecurityPrivilege = () => {
+  /** Set SeSecurityPrivilege on this process's token enabled or disabled (it must already be HELD: never granted here). */
+  const setSecurityPrivilege = (enabled: boolean) => {
     const token = new BigUint64Array(1);
     if (!advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x20 /* TOKEN_ADJUST_PRIVILEGES */ | 0x8 /* TOKEN_QUERY */, token)) fail("OpenProcessToken");
     try {
       const luid = new Uint32Array(2);
       if (!advapi.LookupPrivilegeValueW(null, wide("SeSecurityPrivilege"), luid)) fail("LookupPrivilegeValueW");
-      const privileges = new Uint32Array([1, luid[0]!, luid[1]!, 0x2 /* SE_PRIVILEGE_ENABLED */]);
+      const privileges = new Uint32Array([1, luid[0]!, luid[1]!, enabled ? 0x2 /* SE_PRIVILEGE_ENABLED */ : 0]);
       const ok = advapi.AdjustTokenPrivileges(token[0]!, 0, privileges, 0, null, null);
       const code = kernel.GetLastError();
       if (!ok || code === 1300 /* ERROR_NOT_ALL_ASSIGNED */) fail("AdjustTokenPrivileges", ok ? 1300 : code);
     } finally { kernel.CloseHandle(token[0]!); }
   };
+  const privileged = <T>(operation: () => T): T => withPrivilegeEnabled(setSecurityPrivilege, operation);
+  const port: SaclPort = {
+    read(target) {
+      const sacl = new BigUint64Array(1), descriptor = new BigUint64Array(1);
+      const status = advapi.GetNamedSecurityInfoW(wide(target), 1 /* SE_FILE_OBJECT */, 0x8 /* SACL_SECURITY_INFORMATION */, null, null, null, sacl, descriptor);
+      if (status !== 0) fail("GetNamedSecurityInfoW", status);
+      try {
+        const control = new Uint16Array(1), revision = new Uint32Array(1);
+        if (!advapi.GetSecurityDescriptorControl(descriptor[0]!, control, revision)) fail("GetSecurityDescriptorControl");
+        const pointer = Number(sacl[0]!) as unknown as Pointer;
+        const acl = sacl[0]! === 0n ? null : new Uint8Array(toArrayBuffer(pointer, 0, read.u16(pointer, 2))).slice();
+        return { acl, protected: (control[0]! & 0x2000 /* SE_SACL_PROTECTED */) !== 0 };
+      } finally { kernelFree.LocalFree(descriptor[0]!); }
+    },
+    write(target, snapshot) {
+      const information = 0x8 | (snapshot.protected ? 0x40000000 /* PROTECTED_SACL */ : 0x10000000 /* UNPROTECTED_SACL */);
+      const status = advapi.SetNamedSecurityInfoW(wide(target), 1, information, null, null, null, snapshot.acl);
+      if (status !== 0) fail("SetNamedSecurityInfoW", status);
+    },
+  };
 
   const source: DenialAuditSource = {
     policy(): AuditPolicyState {
-      enableSecurityPrivilege();
+      return privileged(() => {
       const guids = new Uint8Array(16 * SUBCATEGORIES.length);
       const view = new DataView(guids.buffer);
       SUBCATEGORIES.forEach(([d1, d2, d3, d4], i) => {
@@ -197,32 +290,19 @@ export function nativeDenialAudit(): DenialAuditSource {
         const bits = (value: number) => ({ success: (value & 1) !== 0, failure: (value & 2) !== 0 });
         return { fileSystem: bits(flags(0)), filteringPlatformConnection: bits(flags(1)) };
       } finally { advapi.AuditFree(out[0]!); }
+      });
     },
     auditTargets(paths: readonly string[]): () => void {
-      enableSecurityPrivilege();
-      const everyone = new BigUint64Array(1);
-      if (!advapi.ConvertStringSidToSidW(wide("S-1-1-0"), everyone)) fail("ConvertStringSidToSidW");
-      try {
-        const acl = new Uint8Array(256);
-        if (!advapi.InitializeAcl(acl, acl.length, 2 /* ACL_REVISION */)) fail("InitializeAcl");
-        // Inherited to children so a create inside an audited directory is audited too.
-        if (!advapi.AddAuditAccessAceEx(acl, 2, 0x1 | 0x2 /* OBJECT_INHERIT | CONTAINER_INHERIT */, AUDIT_WRITE_RIGHTS, everyone[0]! as unknown as Pointer, 1, 1)) {
-          fail("AddAuditAccessAceEx");
-        }
-        const set = (target: string, sacl: Uint8Array) => {
-          const status = advapi.SetNamedSecurityInfoW(wide(target), 1 /* SE_FILE_OBJECT */, 0x8 /* SACL_SECURITY_INFORMATION */, null, null, null, sacl);
-          if (status !== 0) fail("SetNamedSecurityInfoW", status);
-        };
-        const done: string[] = [];
-        const empty = new Uint8Array(8);
-        if (!advapi.InitializeAcl(empty, empty.length, 2)) fail("InitializeAcl");
-        const restore = () => { for (const target of done.splice(0)) { try { set(target, empty); } catch { /* the scratch target is removed with its directory */ } } };
-        try { for (const target of paths) { set(target, acl); done.push(target); } } catch (error) { restore(); throw error; }
-        return restore;
-      } finally { kernelFree.LocalFree(everyone[0]!); }
+      return privileged(() => {
+      // NOT inheritable (decision D12): the entry reaches only the object it is set on — S, A, the per-attempt directory
+      // (a create inside it is checked on the directory's own entry) — never an object the observer did not create.
+      const restore = applyAuditEntries(port, paths, buildAuditEntry());
+      // The restore runs later: it writes back the previous lists with the privilege enabled for that operation only.
+      return () => privileged(restore);
+      });
     },
     read(window: { readonly from: string; readonly to: string }): readonly AuditEvent[] {
-      enableSecurityPrivilege();
+      return privileged(() => {
       const from = new Date(Date.parse(window.from)).toISOString(), to = new Date(Date.parse(window.to)).toISOString();
       const query = `*[System[(EventID=4656 or EventID=5157) and TimeCreated[@SystemTime>='${from}' and @SystemTime<='${to}']]]`;
       const results = evt.EvtQuery(0n, wide("Security"), wide(query), 0x1 /* EvtQueryChannelPath */ | 0x100 /* EvtQueryForwardDirection */);
@@ -251,6 +331,7 @@ export function nativeDenialAudit(): DenialAuditSource {
         }
       } finally { evt.EvtClose(results); }
       return Object.freeze(events);
+      });
     },
   };
   NATIVE.add(source);
