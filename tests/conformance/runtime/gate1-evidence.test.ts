@@ -166,11 +166,19 @@ describe("each row reports its two self-test controls separately", () => {
     expect(selfTestOnly).toMatchObject({ ok: false, selfTestOnly: true, selfTest: { acceptedGood: true, rejectedBad: false } });
   });
 
+  // F1's check runs its two supervised runs in process (the fake driver and the recording
+  // git double). Alone, beside a second full `bun test packages` and beside it plus 16
+  // CPU-bound processes it took 0.10 to 0.21, 0.09 to 0.54 and 0.13 to 1.5 s on Windows and
+  // 0.04 to 0.55, 0.04 to 0.65 and 0.12 to 0.72 s on WSL2, and 7.5 s once on Windows beside
+  // about eight other suites. `runFixtureRow` stops the row at the runner's own 300 s row
+  // bound (`ROW_TIMEOUT_MS` in run.ts, also each row's budget in fixtures.test.ts) and
+  // reports it by name, so this budget sits above that bound.
+  const F1_ROW_TEST_MS = 300_000 + 15_000;
   test("a real registry row (F1) reports both controls through the runner", async () => {
     const f1 = FIXTURES.find((f) => f.id === "F1")!;
     const row = await runFixtureRow(f1, false);
     expect(row).toMatchObject({ id: "F1", ok: true, selfTest: { acceptedGood: true, rejectedBad: true } });
-  });
+  }, F1_ROW_TEST_MS);
 });
 
 // ---- the evidence object ------------------------------------------------------------------

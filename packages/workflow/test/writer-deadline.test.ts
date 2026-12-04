@@ -301,6 +301,23 @@ test.if(HAVE_GIT)("stop reconciles an applied CAS before revoking the attempt", 
   }
 }, 30_000);
 
+// The writer's own deadline in the next test. The test proves what happens when the
+// deadline passes WHILE the checker runs, so the checker must be entered before it passes;
+// the checker and the cancellation are then held by the test until the end. A capture after
+// the deadline is refused, so the work between binding the assignment and entering the
+// checker (dispatch, capture, the whole-diff scope check) must finish inside the deadline.
+// Alone, beside a second full `bun test packages` and beside it plus 16 CPU-bound
+// processes it took 1.0 to 1.5, 1.4 to 1.7 and 2.8 to 7.8 s on Windows and 0.06 to 0.10,
+// 0.07 to 0.15 and 0.17 to 0.25 s on WSL2; the former 1 800 ms deadline passed before the
+// checker in all three of the first heaviest Windows runs. The deadline is more than three
+// times the slowest; how the product handles it is unchanged.
+const CHECKER_DEADLINE_MS = 25_000;
+// The work before binding, the deadline itself and the revocation after it: the whole test
+// took 27.7 to 27.8, 27.7 to 28.3 and 29.5 to 30.7 s on Windows and 25.3 to 25.5, 25.8 to
+// 26.0 and 25.9 to 26.3 s on WSL2 under the same loads; with a 15 s deadline on a busier
+// Windows host it took up to 28.9 s, 13.9 s of it outside the deadline.
+const CHECKER_DEADLINE_TEST_MS = CHECKER_DEADLINE_MS + 95_000;
+
 test.if(HAVE_GIT)("the writer deadline covers checker work and returns before cancellation completes", async () => {
   const entered = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<ReturnType<typeof passResult>>();
@@ -309,7 +326,7 @@ test.if(HAVE_GIT)("the writer deadline covers checker work and returns before ca
   const cancelled = Promise.withResolvers<void>();
   run.driver.cancel = async (opId) => { await cancelled.promise; return { opId, cancelled: "confirmed" }; };
   const completion = run.supervisor.run({
-    script: `async function run(){ return await agent('write', {...${writeOptions(SCOPE)}, timeoutMs: 1800}); }`,
+    script: `async function run(){ return await agent('write', {...${writeOptions(SCOPE)}, timeoutMs: ${CHECKER_DEADLINE_MS}}); }`,
     scriptId: "deadline-checker", args: null, driverId: "writer", callerGrant: WRITER_GRANT,
   }, WRITER_GRANT);
   try {
@@ -324,4 +341,4 @@ test.if(HAVE_GIT)("the writer deadline covers checker work and returns before ca
     finish.resolve(passResult({ checked: true }));
     cancelled.resolve();
   }
-}, 30_000);
+}, CHECKER_DEADLINE_TEST_MS);

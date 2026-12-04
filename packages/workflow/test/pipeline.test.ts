@@ -12,6 +12,10 @@ import { MAX_GROUP_ITEMS } from "../src/contracts/limits.ts";
 interface Response {
   readonly value?: unknown;
   readonly delayMs?: number;
+  /** An explicit latch: the call settles only once this promise has resolved. */
+  readonly holdUntil?: Promise<unknown>;
+  /** Called as the call settles, right after its place in the settle order is recorded. */
+  readonly onSettled?: () => void;
 }
 
 function makeHost(responses: Record<string, Response> = {}) {
@@ -25,7 +29,9 @@ function makeHost(responses: Record<string, Response> = {}) {
       dispatched.push(call);
       const r = responses[call.prompt];
       if (r?.delayMs) await new Promise<void>((resolve) => setTimeout(resolve, r.delayMs));
+      if (r?.holdUntil) await r.holdUntil;
       settleOrder.push(call.prompt);
+      r?.onSettled?.();
       return { ok: true, value: r && "value" in r ? r.value : `v:${call.prompt}` };
     },
   };
@@ -78,25 +84,48 @@ describe("pipeline: thrown stage vs ordinary null (F17, F18)", () => {
   });
 });
 
+// x is held in stage 1 by an explicit latch that only y's stage-2 settlement opens, so the
+// overlap is decided by events the test controls, never by how far y gets within a fixed
+// delay (a 40 ms hold lost that race beside a second full test run and 16 CPU-bound
+// processes). A pipeline that waits for every item between stages never dispatches y-s2
+// while x-s1 is held: the latch then opens at its own limit instead, x-s1 settles first and
+// the order assertion fails.
+const HOLD_LIMIT_MS = 10_000;
+// Above the latch's limit, so such a regression is reported by the order assertion rather
+// than by the budget. With the latch, alone, beside a second full `bun test packages` and
+// beside it plus 16 CPU-bound processes the test took 16 to 100, 17 to 95 and 20 to 638 ms
+// on Windows and 15 to 35, 34 to 35 and 42 to 75 ms on WSL2.
+const OVERLAP_TEST_MS = HOLD_LIMIT_MS + 10_000;
+
 describe("pipeline: independence / stage overlap (F37)", () => {
   test("holding one item in s1 does not block another item's s2 (both complete; overlap observed)", async () => {
+    const ySettled = Promise.withResolvers<void>();
+    let limit: ReturnType<typeof setTimeout> | undefined;
+    const opened = Promise.race([
+      ySettled.promise,
+      new Promise<void>((resolve) => { limit = setTimeout(resolve, HOLD_LIMIT_MS); }),
+    ]);
     const { host, settleOrder } = makeHost({
-      "x-s1": { value: "x1", delayMs: 40 }, // x is held in stage 1
+      "x-s1": { value: "x1", holdUntil: opened }, // x is held in stage 1 until y's stage 2 has settled
       "x-s2": { value: "x2", delayMs: 1 },
       "y-s1": { value: "y1", delayMs: 1 },
-      "y-s2": { value: "y2", delayMs: 1 },
+      "y-s2": { value: "y2", delayMs: 1, onSettled: ySettled.resolve },
     });
     const script =
       "async function run(){ return await pipeline(['x', 'y'], [" +
       " function(prev){ return agent(prev + '-s1'); }," +
       " function(prev, orig){ return agent(orig + '-s2'); }" +
       " ]); }";
-    const r = await runSandbox(script, null, host);
-    expect(r.failed).toBe(false);
-    expect(r.value).toEqual(["x2", "y2"]); // both items complete
-    // y threaded s1 -> s2 while x was still held in s1: y-s2 settled before x-s1.
-    expect(settleOrder.indexOf("y-s2")).toBeLessThan(settleOrder.indexOf("x-s1"));
-  });
+    try {
+      const r = await runSandbox(script, null, host);
+      expect(r.failed).toBe(false);
+      expect(r.value).toEqual(["x2", "y2"]); // both items complete
+      // y threaded s1 -> s2 while x was still held in s1: y-s2 settled before x-s1.
+      expect(settleOrder.indexOf("y-s2")).toBeLessThan(settleOrder.indexOf("x-s1"));
+    } finally {
+      clearTimeout(limit);
+    }
+  }, OVERLAP_TEST_MS);
 });
 
 describe("pipeline: group phase (F38)", () => {

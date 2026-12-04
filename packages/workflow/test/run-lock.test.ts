@@ -43,22 +43,24 @@ function startChild(mode: string, workRoot: string, runId: string, name: string)
   return { child, eventPath, exited };
 }
 
-async function readChildEvent(expected: { child: ChildProcess; eventPath: string }): Promise<string> {
-  const deadline = Date.now() + 5_000;
+async function readChildEvent(expected: { child: ChildProcess; eventPath: string }, boundMs = 5_000): Promise<string> {
+  const deadline = Date.now() + boundMs;
   while (Date.now() < deadline) {
     if (existsSync(expected.eventPath)) {
       const event = readFileSync(expected.eventPath, "utf8");
       if (event) return event;
     }
-    if (expected.child.exitCode !== null || expected.child.signalCode !== null) break;
+    if (expected.child.exitCode !== null || expected.child.signalCode !== null) {
+      throw new Error("run lock child exited before signaling");
+    }
     await Bun.sleep(10);
   }
-  throw new Error("run lock child exited or timed out before signaling");
+  throw new Error(`run lock child did not signal within its own ${boundMs} ms bound`);
 }
 
-async function killHeldChild(holding: ReturnType<typeof startChild>): Promise<void> {
+async function killHeldChild(holding: ReturnType<typeof startChild>, boundMs?: number): Promise<void> {
   try {
-    expect(await readChildEvent(holding)).toBe("held");
+    expect(await readChildEvent(holding, boundMs)).toBe("held");
     expect(holding.child.kill("SIGKILL")).toBe(true);
     // The pinned Bun maps the forced exit to SIGKILL on Windows and Linux.
     expect(await holding.exited).toEqual({ code: null, signal: "SIGKILL" });
@@ -120,6 +122,20 @@ test("a killed legacy reclaimer leaves a recoverable run", async () => {
   expect(harness.driver.dispatchCount()).toBe(2);
 }, 15_000);
 
+// The bound of each wait for a resume child's signal: a fresh Bun process loads the
+// supervisor and replays the run up to its hold point (or its refusal). In timing runs
+// alone, beside a second full `bun test packages` and beside it plus 16 CPU-bound
+// processes, the slowest signal took 0.8, 1.1 and 8.3 s on Windows and 0.8, 1.0 and 2.8 s
+// on WSL2, past the former 5 s bound on Windows; this bound is more than three times the
+// slowest.
+const RESUMER_SIGNAL_MS = 25_000;
+// The owner's signal and then both contenders' signals are waited for in turn; everything
+// else (the interrupted run, the kill, the winner's completion and both exits) took at most
+// 0.2, 0.3 and 4.1 s on Windows and 0.1, 0.1 and 0.4 s on WSL2 in those runs, and the whole
+// test 1.4 to 2.3, 1.6 to 2.1 and 2.3 to 18.1 s on Windows and 1.5 to 7.4, 1.7 to 6.7 and
+// 3.8 to 8.8 s on WSL2 under the same loads.
+const RESUMER_CONTENTION_TEST_MS = 2 * RESUMER_SIGNAL_MS + 15_000;
+
 test("two fresh resumers contend after a real owner dies before dispatch", async () => {
   const harness = makeHarness("run-lock-process");
   const runId = "resumer-death";
@@ -132,12 +148,12 @@ test("two fresh resumers contend after a real owner dies before dispatch", async
   // supervisor no longer persists/id-recovers the bearer; spec 8.1).
   writeFileSync(path.join(harness.workRoot, `${runId}.capability`), interrupted.capabilityToken);
   const owner = startChild("resume", harness.workRoot, runId, "owner");
-  await killHeldChild(owner);
+  await killHeldChild(owner, RESUMER_SIGNAL_MS);
   expect(existsSync(`${owner.eventPath}.dispatches`)).toBe(false);
 
   const contenders = ["left", "right"].map((name) => startChild("resume", harness.workRoot, runId, name));
   try {
-    const events = await Promise.all(contenders.map(readChildEvent));
+    const events = await Promise.all(contenders.map((contender) => readChildEvent(contender, RESUMER_SIGNAL_MS)));
     expect(events.toSorted()).toEqual(["held", "run-locked"]);
     const winner = contenders[events.indexOf("held")]!;
     const loser = contenders[events.indexOf("run-locked")]!;
@@ -152,4 +168,4 @@ test("two fresh resumers contend after a real owner dies before dispatch", async
   } finally {
     await Promise.all(contenders.map(stopChild));
   }
-}, 15_000);
+}, RESUMER_CONTENTION_TEST_MS);

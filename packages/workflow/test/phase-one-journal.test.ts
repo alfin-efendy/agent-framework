@@ -199,6 +199,13 @@ describe("tagged durability contracts", () => {
     resumed.append(settlement(1, "text", { opId: next.opId, value: "repaired" }));
   });
 
+  // Each case runs dozens of git commands (its own and the journal's) and reopens its
+  // journals dozens of times; it has no wait of its own. Alone, beside a second full `bun
+  // test packages` and beside it plus 16 CPU-bound processes, the two cases took 4.4 to 8.9,
+  // 5.2 to 8.3 and 7.7 to 37.2 s on Windows (where "already promoted" once stopped at the
+  // former 30 s budget) and 0.4 to 0.9, 0.4 to 1.7 and 1.1 to 3.7 s on WSL2. The budget is
+  // more than three times the slowest.
+  const GRANT_BEARING_REOPEN_TEST_MS = 150_000;
   test.each(["base", "already promoted"])("one grant-bearing run reopens text success, tool failure, publication and reconcile with the ref %s", async (cut) => {
     const dir = directory();
     const file = join(dir, "journal.jsonl");
@@ -344,5 +351,5 @@ describe("tagged durability contracts", () => {
       "writer-fenced", "candidate", "receipt", "publication", "reconcile", "settle"]);
     git("update-ref", "refs/heads/assigned", base, candidateId);
     expect(() => reopen().readAll()).toThrow();
-  }, 30000);
+  }, GRANT_BEARING_REOPEN_TEST_MS);
 });
