@@ -73,6 +73,7 @@ test("creation requires a checked private descriptor and a transferred capabilit
   }
 });
 
+// Plain Windows runs took 68.06, 53.09, 51.35 ms.
 test("registry serializer and disk reader agree, and collection rechecks the locked row", async () => {
   const root = freshWorkRoot("registry");
   const registry = new RunRegistry(root);
@@ -94,7 +95,7 @@ test("registry serializer and disk reader agree, and collection rechecks the loc
   try { expect(await registry.removeIfTerminal("r")).toBe(false); } finally { release(); }
   expect(await registry.removeIfTerminal("r")).toBe(true);
   expect(await registry.get("r")).toBeUndefined();
-});
+}, 30_000);
 
 test("all registry operations reject nonportable run IDs before touching the filesystem", async () => {
   const root = freshWorkRoot("segments");

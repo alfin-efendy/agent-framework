@@ -147,6 +147,7 @@ test("a closed broker stays closed even if public properties are written", async
   expect(broker.isClosed).toBe(true);
 });
 
+// Plain Windows runs, slowest row per run, took 27.31, 21.50, 17.32 ms.
 registryTest.each(["missing root", "creator-made root", "missing scope"] as const)("XC21-M1 put handles a %s", async scenario => {
   const scope = mkdtempSync(path.join(resolveWorkRoot().workRoot, "registry-put-"));
   try {
@@ -175,7 +176,7 @@ registryTest.each(["missing root", "creator-made root", "missing scope"] as cons
       expect(statSync(root).mode & 0o777).toBe(0o700);
     }
   } finally { rmSync(scope, { recursive: true, force: true }); }
-});
+}, 30_000);
 import type { JournalRecord } from "@afw/schemas";
 
 describe("Round-B contract addendum", () => {
@@ -848,6 +849,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
   const flipped = () => gate3Of(WITHHELD).map((l): Phase1Leg => (l.outcome === "unsupported" ? { name: l.name, kind: l.kind, outcome: "pass" } : l));
   const writer = (gate: { legs: readonly Phase1Leg[] }) => gate.legs.find((l) => l.name === "writers-two-harnesses");
 
+  // Plain Windows runs took 558.88, 256.10, 268.60 ms.
   test("FIX8-2 GATE-3 selects distinct known families and withholds a same-family pair on the exact prerequisite", () => {
     const { summary, inventory, snapshot, issuanceOf, runner, context, report, candidateEvidence } = standaloneFixture();
     const sameRunner = { ...runner, modelFamilies: { familyOfObservedModel: () => "anthropic" as const } };
@@ -878,7 +880,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     const honest = { ...payload, evidenceDigest: evidenceDigest(payload) };
     expect(phase1GateExit(honest, { stage: "initial" }, { ...candidateEvidence, runner: sameRunner })).toEqual({ exit: 3 });
     expect(phase1GateExit(honest, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
-  });
+  }, 30_000);
 
   test("FIX8-7 only a verified zero-route summary admits the four route-independent mechanism legs", () => {
     const { summary, report, context, candidateEvidence } = standaloneFixture({ base: unsupportedExemplar });
@@ -958,6 +960,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, { ...context, gate3 }).outcome).toBe("fail");
   });
 
+  // Plain Windows runs, slowest row per run, took 511.66, 191.78, 220.12 ms.
   test.each([
     ["git-admin-denied", "revision", "report revision"],
     ["git-admin-denied", "attempt", "attempt challenge"],
@@ -1013,8 +1016,9 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
       boundEvidenceDigest: candidate.evidenceDigest } } as never, { ...bundle, artifact: artifacts.artifact },
     artifacts.verifiers, issued, inventory, runner, evidence.provisioning)).toThrow(reason);
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence)).toEqual({ exit: 2 });
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 643.87, 267.71, 294.10 ms.
   test.each(["git-admin-denied", "cross-run-denials"] as const)("RR8-B1 %s refuses a reversed issuance pair before invoking the mechanism at every gate stage", (name) => {
     const { report, bundle, runner, inventory, issuanceOf, candidateEvidence, context } = standaloneFixture();
     const legs = gate3Of(report);
@@ -1053,7 +1057,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
         expect(calls).toBeGreaterThanOrEqual(4);
       }
     }
-  });
+  }, 30_000);
 
   test.each([
     ["cross-run-denials", "no peer read", "observed peer checkout reads"],

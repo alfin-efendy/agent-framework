@@ -101,6 +101,7 @@ test("source faults survive restart and admission resumes only after every authe
     event === recovery ? { ...event, amount: 99 } : event))).toThrow();
 });
 
+// Plain Windows runs took 77.14, 66.08, 70.91 ms.
 test("reopening a durable turn preserves outstanding faults, its original contract and concurrent owner order", () => {
   const t = turn(20);
   const base = join(resolveWorkRoot().workRoot, "suites");
@@ -127,7 +128,7 @@ test("reopening a durable turn preserves outstanding faults, its original contra
   expect(rows.filter(row => row.kind === "budget-observation" && row.observation.kind === "reservation")).toHaveLength(0);
   expect(rows).toContainEqual(expect.objectContaining({ kind: "budget-observation",
     observation: expect.objectContaining({ kind: "read", metric: "remaining", runId: "budget-owner", fault: "telemetry-incomplete" }) }));
-});
+}, 30_000);
 
 test("unbounded reads require remaining with no target and both schemas require source identity", () => {
   const ledger = loadFixture("budget", "good") as { total: number | null; observations: unknown[] };

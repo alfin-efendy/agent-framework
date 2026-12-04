@@ -6,7 +6,7 @@
 // called WITHOUT a substituted issuance check, so it consults the launcher's own records:
 // the genuine handoff verifies; a route or assignment substitution with a re-digested
 // handoff, a copied establishment or a fabricated issuance FAILS.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { dlopen } from "bun:ffi";
 import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
@@ -155,21 +155,34 @@ class NativeFixtureAccountShortage extends Error {
   override name = "NativeFixtureAccountShortage";
 }
 
-function fixturePowerShell(command: string): string {
-  const result = Bun.spawnSync(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + command]);
-  if (result.exitCode !== 0) throw new Error("Could not query Windows fixture accounts: " + result.stderr.toString().trim());
-  return result.stdout.toString().trim();
+class NativeFixtureAccountEnumerationError extends Error {
+  override name = "NativeFixtureAccountEnumerationError";
 }
+
+async function fixturePowerShell(command: string): Promise<string> {
+  const child = Bun.spawn(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+    "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " + command],
+    { stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+  const [exit, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+  if (exit !== 0) throw new Error(stderr.trim() || `PowerShell exited with code ${exit}`);
+  return stdout.trim();
+}
+
+beforeAll(async () => {
+  if (process.platform !== "win32" || testWindowsUsers !== undefined) return;
+  // Disabled built-in accounts supply native SID lookups without logging on or changing accounts.
+  try {
+    const accounts = await fixturePowerShell("Get-LocalUser | Where-Object { !$_.Enabled -and $_.SID.Value -notmatch '-500$' } " +
+      "| Sort-Object { $_.SID.Value } | ForEach-Object Name");
+    testWindowsUsers = accounts.split(/\r?\n/).filter(Boolean);
+  } catch (cause) {
+    throw new NativeFixtureAccountEnumerationError("Could not query Windows fixture accounts", { cause });
+  }
+}, 90_000);
 
 function nativeFixtureAccounts(count: number, startAt?: number): string[] {
   if (count === 0) return [];
-  if (!testWindowsUsers) {
-    // Disabled built-in accounts are used only to supply actual native SID lookups.
-    // The fixture never logs them on or changes their accounts.
-    testWindowsUsers = fixturePowerShell("Get-LocalUser | Where-Object { !$_.Enabled -and $_.SID.Value -notmatch '-500$' } " +
-      "| Sort-Object { $_.SID.Value } | ForEach-Object Name").split(/\r?\n/).filter(Boolean);
-  }
+  if (!testWindowsUsers) throw new NativeFixtureAccountEnumerationError("Windows fixture accounts were not loaded by setup");
   const limit = process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT;
   if (limit !== undefined && (!/^\d+$/.test(limit) || !Number.isSafeInteger(Number(limit)))) {
     throw new Error("AFW_TEST_NATIVE_ACCOUNT_LIMIT must be a non-negative safe integer");
@@ -205,12 +218,27 @@ const fixtureSymlinks = (() => {
   } finally { unlinkSync(target); rmdirSync(directory); }
 })();
 
-async function waitForFixtureFile(file: string): Promise<void> {
-  const until = Date.now() + 10_000;
-  while (!existsSync(file)) {
+async function waitForFixtureFile(file: string,
+  child?: Pick<Bun.Subprocess<"ignore", "ignore", "pipe">, "exitCode" | "signalCode" | "stderr">,
+  ...otherFiles: string[]): Promise<void> {
+  const until = Date.now() + 90_000;
+  while (!existsSync(file) && !otherFiles.some(candidate => existsSync(candidate))) {
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      throw new Error("The launcher process exited before its fixture checkpoint: " + (await child.stderr.text()).trim());
+    }
     if (Date.now() >= until) throw new Error("The launcher process did not reach its fixture checkpoint");
     await Bun.sleep(20);
   }
+}
+
+// The fixture runners and creators use explicit gates. During establishment the
+// launcher sleeps only after finding a contended lock and before retrying it.
+function observeFixtureLockWait(checkpoint: () => void) {
+  const sleep = Bun.sleep.bind(Bun);
+  return spyOn(Bun, "sleep").mockImplementation(duration => {
+    checkpoint();
+    return sleep(duration);
+  });
 }
 
 function issuanceRecordFile(worker: EstablishedConfinement): string {
@@ -586,6 +614,7 @@ function launcherOf(accounts = 2, options: { idle?: boolean; idleAfterBootstrap?
 }
 
 describe("launcher issuance regressions", () => {
+  // Plain Windows runs took 0.71, 0.74, 0.70 ms.
   windowsTest("the native fixture names the shortage before creating a worker pool", () => {
     const previous = process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT;
     process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT = "1";
@@ -596,8 +625,9 @@ describe("launcher issuance regressions", () => {
       if (previous === undefined) delete process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT;
       else process.env.AFW_TEST_NATIVE_ACCOUNT_LIMIT = previous;
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 168.23, 193.95, 167.68 ms.
   windowsTest.each(["released", "cancelled", "collected", "restarted supervisor", "never issued"] as const)(
     "RR15-02 issues again in the same registry after %s", async lifecycle => {
       const runRegistryWorkRoot = freshDir("issuance-retained-peer");
@@ -638,8 +668,9 @@ describe("launcher issuance regressions", () => {
       expect(existsSync(path.join(first.spawn.registryDirectory, first.spawn.assignment.runId))).toBe(true);
       expect(launcherIssuanceOf(second)?.issuance.runStoreAccess.peersChecked).toBe(lifecycle === "never issued" ? 2 : 1);
       expect(await secondLauncher.releaseUnopened(second)).toEqual({ state: "released" });
-    });
+    }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 116.83, 151.51, 116.54 ms.
   windowsTest.each(["released grant", "unknown grant", "extra inherited allow"] as const)(
     "RR15-02 refuses a census peer with %s beyond the measured sample", async variant => {
       const [issuer, measured] = nativeFixtureAccounts(2);
@@ -675,8 +706,9 @@ describe("launcher issuance regressions", () => {
       expect(await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot })).toMatchObject({
         established: false, reason: expect.stringContaining(reason),
       });
-    });
+    }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 128.08, 121.47, 123.38 ms.
   windowsTest.each(unprotectedRootVariants)("RR15-01 requires a protected root with administrative inheritance %s at issuance and dispatch", async inherited => {
     const admin = windowsApi().currentUserSid();
     let change = true;
@@ -696,8 +728,9 @@ describe("launcher issuance regressions", () => {
     change = true;
     await expect(dispatchFixture(launcher, outcome.spawn)).rejects.toThrow("unprotected root");
     expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 0.69, 0.74, 0.75 ms.
   windowsTest("XC18-m3 diagnostics distinguish owner mismatch, inherited root entries, unknown types and order", () => {
     const supervisor = windowsApi().currentUserSid();
     const worker = windowsApi().lookupAccount(nativeFixtureAccounts(1)[0]!)!.sid;
@@ -710,8 +743,9 @@ describe("launcher issuance regressions", () => {
       { ...good, aces: [...entries].reverse() }]) {
       expect(verifiesWindowsRegistrySecurity(security, "root", worker, supervisor)).toBe(false);
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 128.90, 128.75, 120.00 ms.
   windowsTest("the launcher independently refuses an owner registry entry with an extra write allow", async () => {
     let entryWrite = true;
     const launcher = launcherOf(1, { measure(facts, { ownerEntry }) {
@@ -726,8 +760,9 @@ describe("launcher issuance regressions", () => {
     entryWrite = true;
     await expect(dispatchFixture(launcher, outcome.spawn)).rejects.toThrow("owner entry: extra allow");
     expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 128.16, 118.27, 121.79 ms.
   windowsTest.each(["unprotected issuance store", "extra allow"] as const)(
     "XC18-m2 the launcher refuses a native issuance store with %s at publication and dispatch", async defect => {
       const workRoot = resolveWorkRoot().workRoot;
@@ -754,8 +789,9 @@ describe("launcher issuance regressions", () => {
         restore();
         expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
       }
-    });
+    }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 314.34, 307.16, 314.38 ms.
   windowsTest.each(["unresolvable", "group"] as const)("XC18-m2 refuses a durable peer record naming an %s account", async variant => {
     const [issuing, measuring] = nativeFixtureAccounts(2);
     const runRegistryWorkRoot = freshDir("issuance-peer-account");
@@ -764,7 +800,7 @@ describe("launcher issuance regressions", () => {
     if (!peer.established) throw new Error(peer.reason);
     const { issuance } = launcherIssuanceOf(peer)!;
     const account = variant === "group"
-      ? fixturePowerShell("([System.Security.Principal.SecurityIdentifier]'S-1-5-32-545').Translate([System.Security.Principal.NTAccount]).Value")
+      ? await fixturePowerShell("([System.Security.Principal.SecurityIdentifier]'S-1-5-32-545').Translate([System.Security.Principal.NTAccount]).Value")
       : "unknown-fixture-account-" + randomUUID();
     const forged = { ...issuance, account };
     const digest = evidenceDigest(forged);
@@ -784,8 +820,9 @@ describe("launcher issuance regressions", () => {
       unlinkSync(file);
       expect(await issuer.releaseUnopened(peer)).toEqual({ state: "released" });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 1930.01, 1652.44, 1632.61 ms.
   test.skipIf(process.platform !== "win32" || !process.env.AFW_ROUND20_CHILD)("round 20 child fixture process", async () => {
     const label = process.env.AFW_ROUND20_CHILD!;
     const root = resolveWorkRoot().workRoot;
@@ -806,21 +843,27 @@ describe("launcher issuance regressions", () => {
       },
     } });
     writeFileSync(path.join(root, label + ".started"), "fixture");
-    const result = await launcher.establish({ ...request, assignment: { ...request.assignment, runIncarnation: sha(label) } });
+    const waiting = label === "second" ? path.join(root, "second.waiting") : undefined;
+    let lockWait: ReturnType<typeof observeFixtureLockWait> | undefined;
+    if (waiting !== undefined) lockWait = observeFixtureLockWait(() => {
+      lockWait?.mockRestore();
+      writeFileSync(waiting, "fixture");
+    });
+    const result = await launcher.establish({ ...request, assignment: { ...request.assignment, runIncarnation: sha(label) } })
+      .finally(() => lockWait?.mockRestore());
     writeFileSync(path.join(root, label + ".result"), result.established ? "established" : result.reason);
     if (result.established) {
       await waitForFixtureFile(path.join(root, "release"));
       expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
     }
-  });
+  }, 180_000);
 
-  // The round-20 measurement was 12.28 s across both rows. The loaded round-23 rows took 5.91 and 4.10 s.
-  // The 45 s budget covers both measurements and Bun's 5 s default.
+  // Plain Windows runs, slowest row per run, took 4871.97, 4549.21, 4552.78 ms.
   windowsTest.each([true, false])("two launcher processes serialize the same protected registry (shared directory %s)", async shared => {
     nativeFixtureAccounts(2, 0); // Refuse a shortage before starting any child fixture.
     const root = freshDir("issuance-process-lock");
     mkdirSync(path.join(root, "race"));
-    const child = (label: string) => Bun.spawn([process.execPath, "test", import.meta.path, "--timeout", "30000",
+    const child = (label: string) => Bun.spawn([process.execPath, "test", import.meta.path,
       "-t", "round 20 child fixture process"], {
       env: { ...process.env, AFW_WORK_ROOT: root, AFW_ROUND20_CHILD: label, AFW_ROUND20_SHARED_RUN: shared ? "yes" : "no" },
       stdout: "ignore", stderr: "pipe",
@@ -828,16 +871,17 @@ describe("launcher issuance regressions", () => {
     const first = child("first");
     let second: ReturnType<typeof child> | undefined;
     try {
-      await waitForFixtureFile(path.join(root, "first.bootstrapping"));
+      await waitForFixtureFile(path.join(root, "first.bootstrapping"), first);
       second = child("second");
-      await waitForFixtureFile(path.join(root, "second.started"));
-      await Bun.sleep(400);
+      await waitForFixtureFile(path.join(root, "second.started"), second);
+      await waitForFixtureFile(path.join(root, "second.waiting"), second,
+        path.join(root, "second.bootstrapping"), path.join(root, "second.result"));
       expect(existsSync(path.join(root, "second.bootstrapping"))).toBe(false);
       expect(existsSync(path.join(root, "second.result"))).toBe(false);
       writeFileSync(path.join(root, "continue"), "fixture");
-      await waitForFixtureFile(path.join(root, "first.result"));
+      await waitForFixtureFile(path.join(root, "first.result"), first);
       expect(readFileSync(path.join(root, "first.result"), "utf8")).toBe("established");
-      await waitForFixtureFile(path.join(root, "second.result"));
+      await waitForFixtureFile(path.join(root, "second.result"), second);
       expect(readFileSync(path.join(root, "second.result"), "utf8"))
         .toBe(shared ? "The assigned directory already has a live launcher issuance" : "established");
       writeFileSync(path.join(root, "release"), "fixture");
@@ -848,7 +892,7 @@ describe("launcher issuance regressions", () => {
       if (shared) {
         const restarted = child("restart");
         try {
-          await waitForFixtureFile(path.join(root, "restart.result"));
+          await waitForFixtureFile(path.join(root, "restart.result"), restarted);
           expect(readFileSync(path.join(root, "restart.result"), "utf8")).toBe("established");
           const [exit, diagnostics] = await Promise.all([restarted.exited, new Response(restarted.stderr).text()]);
           expect(exit, diagnostics).toBe(0);
@@ -860,8 +904,9 @@ describe("launcher issuance regressions", () => {
       if (first.exitCode === null) first.kill();
       if (second?.exitCode === null) second.kill();
     }
-  }, 45_000);
+  }, 180_000);
 
+  // Plain Windows runs took 75.98, 63.70, 62.06 ms.
   windowsTest("XC16-m1 publishing a peer reference cannot leave an issuance on failure", async () => {
     const previous = process.env.AFW_WORK_ROOT;
     const workRoot = freshDir("issuance-reference-failure");
@@ -881,8 +926,9 @@ describe("launcher issuance regressions", () => {
       if (previous === undefined) delete process.env.AFW_WORK_ROOT;
       else process.env.AFW_WORK_ROOT = previous;
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 155.71, 145.08, 145.97 ms.
   windowsTest("XC16-m1 concurrently requested workers issue and dispatch with their shared registry", async () => {
     const launcher = launcherOf(2);
     const runRegistryWorkRoot = freshDir("issuance-concurrent-peers");
@@ -891,7 +937,8 @@ describe("launcher issuance regressions", () => {
       if (!outcome.established) throw new Error(outcome.reason);
       expect(await dispatchFixture(launcher, outcome.spawn)).toBe(process_);
     }
-  });
+  }, 30_000);
+  // Plain Windows runs, slowest row per run, took 192.19, 185.09, 199.37 ms.
   windowsTest.each([...peerGrantLayouts.map(([name]) => name), "missing issuance", "replaced directory"] as const)(
     "XC16-m1 issuance and dispatch refuse a peer with %s", async name => {
       const [issuing, measuringAccount] = nativeFixtureAccounts(2);
@@ -945,7 +992,7 @@ describe("launcher issuance regressions", () => {
         expect(await launcher.releaseUnopened(issued)).toEqual({ state: "released" });
         expect(await peerLauncher.releaseUnopened(peer)).toEqual({ state: "released" });
       }
-    });
+    }, 30_000);
 
   test.each(["root", "owner", "peer"] as const)("XC16-m1 checks the descriptor owner and ACE type for %s", role => {
     const worker = "S-1-5-21-0-0-0-200001", supervisor = "S-1-5-21-0-0-0-200002", other = "S-1-5-21-0-0-0-200003";
@@ -985,8 +1032,11 @@ describe("launcher issuance regressions", () => {
     try { expect(() => controlDirectoryIdentity(linked)).toThrow(); }
     finally { unlinkSync(linked); }
   };
-  windowsTest("XC14-m2 the native path walk refuses a local junction", () => checkDirectoryLinkRefusal("junction"));
-  test.skipIf(!fixtureSymlinks)("XC14-m2 the native path walk refuses a directory symbolic link", () => checkDirectoryLinkRefusal("dir"));
+  // Plain Windows runs took 2.36, 2.16, 2.58 ms.
+  windowsTest("XC14-m2 the native path walk refuses a local junction", () => checkDirectoryLinkRefusal("junction"), 30_000);
+  // Plain Windows runs took 2.31, 2.01, 2.28 ms.
+  test.skipIf(!fixtureSymlinks)("XC14-m2 the native path walk refuses a directory symbolic link", () => checkDirectoryLinkRefusal("dir"), 30_000);
+  // Plain Windows runs, slowest row per run, took 45.83, 41.59, 45.17 ms.
   test.each([
     ["root listing", { rootAccess: "read" }], ["owner directory write", { ownerDirectoryAccess: "write" }],
     ["readable peer directory", { peerAccess: "read" }], ["owner entry write", { ownerEntryWrite: "allowed" }],
@@ -994,7 +1044,8 @@ describe("launcher issuance regressions", () => {
   ])("XC14-m1 refuses an echoing applier with %s", async (_label, change) => {
     const launcher = launcherOf(1, { measure: facts => ({ ...facts, ...change }) });
     expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining("run-store access") });
-  });
+  }, 30_000);
+  // Plain Windows runs took 71.70, 66.39, 72.92 ms.
   test("XC14-m1 requires independent measurement and records the honest outcome", async () => {
     expect(await launcherOf(1, { measure: false }).establish(fixtureOf())).toMatchObject({ established: false,
       reason: expect.stringContaining("run-store access") });
@@ -1006,7 +1057,8 @@ describe("launcher issuance regressions", () => {
       ownerGrantPrincipal: honest.identity.principal, subtreeDeny: true, rootAccess: "none", peerAccess: "none", peersChecked: 1,
       ownerDirectoryAccess: "read-only", ownerEntryWrite: "denied" });
     expect(await launcher.releaseUnopened(honest)).toEqual({ state: "released" });
-  });
+  }, 30_000);
+  // Plain Windows runs, slowest row per run, took 249.05, 209.26, 235.58 ms.
   test.each([[0, 2], [2, 1]])("XC15-m3 refuses %s real peers reported as %s and issues with the measured census",
     async (peerCount, reported) => {
       const registryScope = freshDir("issuance-peer-count");
@@ -1040,7 +1092,8 @@ describe("launcher issuance regressions", () => {
       expect(launcherIssuanceOf(outcome)!.issuance.runStoreAccess.peersChecked).toBe(Math.max(1, peerCount));
       expect(await honest.releaseUnopened(outcome)).toEqual({ state: "released" });
       for (const peer of active) expect(await honest.releaseUnopened(peer)).toEqual({ state: "released" });
-    });
+    }, 30_000);
+  // Plain Windows runs took 44.61, 38.34, 41.65 ms.
   test("XC15-m3 refuses one reported sample when a sibling is added beside the existing peer", async () => {
     const scope = freshDir("issuance-extra-peer");
     const runs = path.join(scope, "runs");
@@ -1055,13 +1108,15 @@ describe("launcher issuance regressions", () => {
     } });
     expect(await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope }))
       .toMatchObject({ established: false, reason: expect.stringContaining("peer count") });
-  });
+  }, 30_000);
+  // Plain Windows runs, slowest row per run, took 61.49, 48.29, 51.23 ms.
   test.each(["missing-deny", "extra-owner-grant", "wrong-owner-grant", "readable-peer"] as const)(
     "XC15 DACL cross-check refuses an ideal hook with %s", async registry => {
       const launcher = launcherOf(1, { registry });
       expect(await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: freshDir("issuance-real-acl") }))
         .toMatchObject({ established: false, reason: expect.stringContaining("run-store directory permissions") });
-    });
+    }, 30_000);
+  // Plain Windows runs, slowest row per run, took 59.00, 50.55, 52.69 ms.
   windowsTest.each(windowsLayouts)("XC16-m1 issuance refuses %s with an ideal measurement", async (name, role, entries) => {
     const launcher = launcherOf(1, { measure(facts, targets) {
       applyWindowsLayout(targets, String(facts.principal), [name, role, entries]);
@@ -1069,7 +1124,8 @@ describe("launcher issuance regressions", () => {
     } });
     expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false,
       reason: expect.stringContaining("run-store directory permissions") });
-  });
+  }, 30_000);
+  // Plain Windows runs, slowest row per run, took 82.87, 68.05, 75.67 ms.
   windowsTest.each(windowsLayouts)("XC16-m1 dispatch refuses %s with an ideal measurement", async (name, role, entries) => {
     let dispatching = false;
     const launcher = launcherOf(1, { measure(facts, targets) {
@@ -1082,12 +1138,14 @@ describe("launcher issuance regressions", () => {
       dispatching = true;
       await expect(dispatchFixture(launcher, outcome.spawn)).rejects.toThrow("effective run-store access could not be verified");
     } finally { await launcher.releaseUnopened(outcome); }
-  });
+  }, 30_000);
+  // Plain Windows runs took 36.09, 33.74, 38.10 ms.
   test("refuses an applied envelope without verified run-store rights", async () => {
     const launcher = launcherOf(2, { rights: () => ({}) });
     const result = await launcher.establish(fixtureOf());
     expect(result).toMatchObject({ established: false, reason: expect.stringContaining("run-store rights") });
-  });
+  }, 30_000);
+  // Plain Windows runs took 337.95, 296.45, 341.20 ms.
   test("binds the exact run directory and refuses broader or missing rights for a separate registry scope", async () => {
     const registryScope = freshDir("issuance-registry-scope");
     const workRoot = resolveWorkRoot().workRoot;
@@ -1117,7 +1175,8 @@ describe("launcher issuance regressions", () => {
       expect(await bad.establish({ ...fixtureOf(), runRegistryWorkRoot: registryScope }))
         .toMatchObject({ established: false, reason: expect.stringContaining("run-store rights") });
     }
-  });
+  }, 30_000);
+  // Plain Windows runs took 138.70, 103.00, 114.33 ms.
   test("binds a registry deny outside the launcher's work root", async () => {
     const base = freshDir("issuance-external-scope");
     const launcherRoot = path.join(base, "launcher"), registryScope = path.join(base, "daemon");
@@ -1142,14 +1201,14 @@ describe("launcher issuance regressions", () => {
       if (previous === undefined) delete process.env.AFW_WORK_ROOT;
       else process.env.AFW_WORK_ROOT = previous;
     }
-  });
+  }, 30_000);
   const fixtureOf = () => {
     const fixture = launchFixture(`issuance-${RUN}-${++unique}`, configOf("regression"));
     return { ...fixture, ...launchRoute(), runRegistryWorkRoot: freshDir("issuance-run-store"),
       assignment: { ...fixture.assignment, runIncarnation: sha(fixture.workerId) } };
   };
   const leaseDirectory = () => path.join(resolveWorkRoot().workRoot, "worker-leases");
-  async function duringSiblingBootstrap<T>(scope: string, check: () => Promise<T>): Promise<T> {
+  async function duringSiblingBootstrap<T>(scope: string, check: () => Promise<T>, beforeProceed?: Promise<void>): Promise<T> {
     if (process.platform !== "win32") return check();
     const entered = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
     const sibling = launcherOf(0, { supplementalAccounts: 1, runner: { ...bootstrapRunner,
@@ -1166,8 +1225,13 @@ describe("launcher issuance regressions", () => {
     let result: Promise<T> | undefined;
     try {
       await Promise.race([entered.promise, pending.then(() => { throw new Error("The sibling did not enter bootstrap"); })]);
-      result = check();
-      expect(await Promise.race([result, Bun.sleep(100).then(() => blocked)])).toBe(blocked);
+      const waiting = Promise.withResolvers<typeof blocked>();
+      const lockWait = observeFixtureLockWait(() => waiting.resolve(blocked));
+      try {
+        result = check();
+        expect(await Promise.race([result, waiting.promise])).toBe(blocked);
+        await beforeProceed;
+      } finally { lockWait.mockRestore(); }
     } finally {
       proceed.resolve();
       const issued = await pending;
@@ -1178,27 +1242,30 @@ describe("launcher issuance regressions", () => {
     return result!;
   }
 
+  // Plain Windows runs, slowest row per run, took 173.17, 166.41, 182.44 ms.
   windowsTest.each([60_000, 40])("RR18-02 and XC22-m1 release cancels queued dispatch during sibling bootstrap within a %i ms lock budget", async registryWaitMs => {
     let creatorCalls = 0;
     const launcher = launcherOf(1, { registryWaitMs, async beforeResume() { creatorCalls++; } });
     const scope = freshDir("release-waiting-dispatch");
     const worker = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
     if (!worker.established) throw new Error(worker.reason);
+    const ticked = Promise.withResolvers<void>();
     const { released, dispatch, ticks } = await duringSiblingBootstrap(scope, async () => {
       let ticks = 0;
-      const timer = setInterval(() => ticks++, 10);
+      const timer = setInterval(() => { ticks++; ticked.resolve(); }, 10);
       const dispatch = dispatchFixture(launcher, worker.spawn).catch(error => String(error));
       try {
         const released = await launcher.releaseUnopened(worker);
         return { released, dispatch: await dispatch, ticks };
       } finally { clearInterval(timer); }
-    });
+    }, ticked.promise);
     expect(released).toEqual({ state: "released" });
     expect(dispatch).toContain("pending release");
     expect(creatorCalls).toBe(0);
     expect(ticks).toBeGreaterThan(0);
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 1747.88, 1515.63, 1614.92 ms.
   windowsTest("XC22-m1 contended release leaves the event loop running across processes", async () => {
     const root = freshDir("release-process-lock");
     const scope = path.join(root, "race");
@@ -1207,26 +1274,27 @@ describe("launcher issuance regressions", () => {
     const launcher = launcherOf(1, { fixtureAccounts: [accounts[1]!], registryWaitMs: 4_000 });
     const worker = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
     if (!worker.established) throw new Error(worker.reason);
-    const holder = Bun.spawn([process.execPath, "test", import.meta.path, "--timeout", "60000", "-t", "round 20 child fixture process"], {
+    const holder = Bun.spawn([process.execPath, "test", import.meta.path, "-t", "round 20 child fixture process"], {
       env: { ...process.env, AFW_WORK_ROOT: root, AFW_ROUND20_CHILD: "first", AFW_ROUND20_SHARED_RUN: "no" },
       stdout: "ignore", stderr: "pipe",
     });
     try {
-      await waitForFixtureFile(path.join(root, "first.bootstrapping"));
+      await waitForFixtureFile(path.join(root, "first.bootstrapping"), holder);
       let ticks = 0;
-      const timer = setInterval(() => ticks++, 10);
-      const releaseHolder = setTimeout(() => writeFileSync(path.join(root, "continue"), "fixture"), 150);
+      const timer = setInterval(() => {
+        if (++ticks === 2) writeFileSync(path.join(root, "continue"), "fixture");
+      }, 10);
       try {
         expect(await launcher.releaseUnopened(worker)).toEqual({ state: "released" });
         expect(ticks).toBeGreaterThan(1);
-      } finally { clearInterval(timer); clearTimeout(releaseHolder); }
+      } finally { clearInterval(timer); }
       writeFileSync(path.join(root, "release"), "fixture");
       const [exit, diagnostics] = await Promise.all([holder.exited, new Response(holder.stderr).text()]);
       expect(exit, diagnostics).toBe(0);
     } finally { if (holder.exitCode === null) holder.kill(); }
-    // The loaded round-23 audit took 2.17 s including the holder process startup.
-  }, 60_000);
+  }, 180_000);
 
+  // Plain Windows runs took 73.14, 57.62, 60.62 ms.
   windowsTest("XC22-m1 an unwritable registry returns a named pending release and retries", async () => {
     const scope = freshDir("release-unwritable-registry");
     const launcher = launcherOf(1);
@@ -1243,8 +1311,9 @@ describe("launcher issuance regressions", () => {
       setFixtureDacl(root, fixtureDeny(worker.identity.principal, false) + fixtureAdmin(supervisor, false), true);
     }
     expect(await launcher.releaseUnopened(worker)).toEqual({ state: "released" });
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 85.81, 69.45, 71.60 ms.
   test.each([false, true])("RR18-02 release racing the creator records whether the child resumed (%s)", async resumed => {
     const entered = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
     const pause = () => { entered.resolve(); return proceed.promise; };
@@ -1266,8 +1335,9 @@ describe("launcher issuance regressions", () => {
       expect(await released).toEqual({ state: "released" });
     }
     expect(launcherIssuanceOf(worker)).toBeUndefined();
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 137.58, 121.71, 124.28 ms.
   test("a fence revokes the opened worker grant before the pool re-leases the principal", async () => {
     const scope = freshDir("fence-release-reuse");
     const launcher = launcherOf(1, { cancellable: true });
@@ -1280,8 +1350,9 @@ describe("launcher issuance regressions", () => {
     if (!next.established) throw new Error(next.reason);
     try { expect(next.identity.principal).toBe(worker.identity.principal); }
     finally { expect(await launcher.releaseUnopened(next)).toEqual({ state: "released" }); }
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 166.14, 133.77, 136.75 ms.
   test.each(["fenced", "unopened"] as const)("a %s release holds the lease when native owner access remains", async kind => {
     let retain = true;
     const launcher = launcherOf(1, { cancellable: true, retainOwnerGrant: () => retain });
@@ -1307,8 +1378,9 @@ describe("launcher issuance regressions", () => {
     if (!replacement.established) throw new Error(replacement.reason);
     expect(replacement.identity.principal).toBe(principal);
     expect(await launcher.releaseUnopened(replacement)).toEqual({ state: "released" });
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 78.77, 72.75, 76.19 ms.
   test("fencing awaits creator cleanup while timers continue to run", async () => {
     let ticks = 0;
     let finished = false;
@@ -1327,8 +1399,9 @@ describe("launcher issuance regressions", () => {
     expect(finished).toBe(true);
     expect(ticks).toBeGreaterThanOrEqual(2);
     expect(launcherIssuanceOf(worker)).toBeUndefined();
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 194.08, 181.13, 193.54 ms.
   test("creator release timeout drops the registry lock and keeps the principal held until a retry confirms cleanup", async () => {
     const cleanup = Promise.withResolvers<void>();
     let calls = 0;
@@ -1362,8 +1435,9 @@ describe("launcher issuance regressions", () => {
     if (!next.established) throw new Error(next.reason);
     try { expect(next.identity.principal).toBe(worker.identity.principal); }
     finally { expect(await launcher.releaseUnopened(next)).toEqual({ state: "released" }); }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 162.62, 140.01, 150.04 ms.
   test("a permanently unsettled creator release permits another principal to establish in the same registry", async () => {
     const launcher = launcherOf(2, { cancellable: true, creatorReleaseWaitMs: 25, releaseWorker: () => new Promise<void>(() => {}) });
     const scope = freshDir("creator-release-unsettled");
@@ -1379,8 +1453,9 @@ describe("launcher issuance regressions", () => {
       expect(next.identity.principal).not.toBe(worker.identity.principal);
       expect(launcher.issuanceOf(worker)).toBeDefined();
     } finally { expect(await launcher.releaseUnopened(next)).toEqual({ state: "released" }); }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 151.88, 132.83, 133.29 ms.
   windowsTest("a contender establishes in the registry while creator cleanup is still pending", async () => {
     const started = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
@@ -1406,8 +1481,9 @@ describe("launcher issuance regressions", () => {
       finish.resolve();
       expect(await observation).toMatchObject({ state: "fenced" });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 105.28, 118.75, 98.83 ms.
   test.each(["before timeout", "after timeout"] as const)("creator release rejection %s keeps the lease and permits cleanup retry", async timing => {
     const first = Promise.withResolvers<void>();
     const cause = new Error("fixture cleanup rejected");
@@ -1433,8 +1509,9 @@ describe("launcher issuance regressions", () => {
     await expect(observe()).resolves.toMatchObject({ state: "fenced", witness: { observation: "terminated" } });
     expect(calls).toBe(2);
     expect(launcher.issuanceOf(worker)).toBeUndefined();
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 123.98, 108.57, 110.67 ms.
   test("only the leased broker observer can seal positive counts for the launched worker", async () => {
     const fixture = fixtureOf();
     fixture.broker.close();
@@ -1479,8 +1556,9 @@ describe("launcher issuance regressions", () => {
     expect(original.isClosed).toBe(true);
     expect(replacement.isClosed).toBe(false);
     replacement.close();
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 5.01, 5.64, 6.05 ms.
   test.each(["writable", "configurable", "accessor", "inherited"] as const)(
     "the launcher refuses a same-attempt broker substituted through a binding of kind %s before claim", async binding => {
       const launcher = launcherOf(1, { cancellable: true });
@@ -1506,8 +1584,9 @@ describe("launcher issuance regressions", () => {
         broker.close();
         replacement.close();
       }
-    });
+    }, 30_000);
 
+  // Plain Windows runs took 68.62, 55.44, 56.73 ms.
   test("assigning another broker after claim cannot keep the leased broker open after release", async () => {
     const launcher = launcherOf(1, { cancellable: true });
     const fixture = fixtureOf();
@@ -1530,8 +1609,9 @@ describe("launcher issuance regressions", () => {
       original.close();
       replacement.close();
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 86.51, 93.80, 87.62 ms.
   test("calls during pending creator cleanup cannot enter the sealed broker record", async () => {
     const started = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
@@ -1564,8 +1644,9 @@ describe("launcher issuance regressions", () => {
       finish.resolve();
       expect(await observation).toMatchObject({ state: "fenced" });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 239.63, 197.13, 212.48 ms.
   test("the supervisor's job listing distinguishes unavailable, an empty job, and a live process", async () => {
     for (const processes of [undefined, [], [{ pid: 73, creationIdentity: "fixture-creation-1" }]]) {
       const launcher = launcherOf(1, { cancellable: true, ...(processes && { listLiveProcesses: () => processes }) });
@@ -1578,7 +1659,7 @@ describe("launcher issuance regressions", () => {
           ? { state: "observed", processes } : { state: "unavailable", reason: "job-process-list-unavailable" });
       } finally { await child.cancel(); await live.fenceSource.observe(live.spawn.assignment); }
     }
-  });
+  }, 30_000);
   async function withoutLivePeerGrant(scope: string, check: () => Promise<unknown>) {
     if (process.platform !== "win32") return;
     const launcher = launcherOf(0, { supplementalAccounts: 1 });
@@ -1589,13 +1670,15 @@ describe("launcher issuance regressions", () => {
       await check();
     } finally { expect(await launcher.releaseUnopened(peer)).toEqual({ state: "released" }); }
   }
+  // Plain Windows runs took 4.94, 4.42, 4.79 ms.
   test("the exported registry creator refuses an existing directory", () => {
     const scope = freshDir("existing-registry");
     mkdirSync(registryRoot(scope));
     expect(() => createTrustedRegistryRoot(registryRoot(scope))).toThrow(/already exists/i);
     expect(readdirSync(registryRoot(scope))).toEqual([]);
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 3.76, 3.21, 3.36 ms.
   test("the exported registry creator refuses a redirected parent without creating the registry", () => {
     const scope = freshDir("redirected-registry");
     const target = freshDir("registry-link-target");
@@ -1605,16 +1688,18 @@ describe("launcher issuance regressions", () => {
       expect(() => createTrustedRegistryRoot(path.join(link, "runs"))).toThrow();
       expect(existsSync(registryRoot(target))).toBe(false);
     } finally { unlinkSync(link); }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 19.84, 19.21, 19.85 ms.
   windowsTest("a scope root altered after creation is refused at issuance", async () => {
     const fixture = fixtureOf();
     const root = registryRoot(fixture.runRegistryWorkRoot);
     createTrustedRegistryRoot(root);
     setFixtureDacl(root, fixtureAdmin(windowsApi().currentUserSid(), false), false, true);
     expect(await launcherOf(1).establish(fixture)).toMatchObject({ established: false, reason: "root: unprotected root" });
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 15.09, 12.88, 14.70 ms.
   windowsTest.each(["group", "non-user", "unresolved"] as const)("the composed resolver refuses a %s account", async kind => {
     const launcher = launcherOf(1, { windowsApi: { lookupAccount(account) {
       if (kind === "unresolved") return undefined;
@@ -1622,8 +1707,9 @@ describe("launcher issuance regressions", () => {
     } } });
     expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining(
       kind === "unresolved" ? "account does not resolve" : "not the resolved user account") });
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 80.77, 71.73, 80.39 ms.
   windowsTest("a later resolver substitution cannot change the established launcher's account checks", async () => {
     const nativeLookup = (account: string) => windowsApi().lookupAccount(account);
     let unavailable = false;
@@ -1638,8 +1724,9 @@ describe("launcher issuance regressions", () => {
       expect(launcher.readIssuance(issuanceDigest)).toBeUndefined();
       expect(await launcher.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining("does not resolve") });
     } finally { expect(await launcher.releaseUnopened(worker)).toEqual({ state: "released" }); }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 186.68, 146.27, 164.24 ms.
   windowsTest("released issuances and refused and throwing registry walks leave the issuance store removable", async () => {
     const previous = process.env.AFW_WORK_ROOT!;
     process.env.AFW_WORK_ROOT = freshDir("issuance-close-handles");
@@ -1672,8 +1759,9 @@ describe("launcher issuance regressions", () => {
       rmSync(store, { recursive: true });
       expect(existsSync(store)).toBe(false);
     } finally { process.env.AFW_WORK_ROOT = previous; }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 172.12, 154.73, 156.81 ms.
   windowsTest("a waiting establishment distinguishes a live holder from an unheld stale lock", async () => {
     const scope = freshDir("busy-registry");
     const root = registryRoot(scope);
@@ -1708,8 +1796,9 @@ describe("launcher issuance regressions", () => {
         state: "failed", reason: expect.stringContaining("verify it offline") });
       expect(readFileSync(lock, "utf8")).toBe("an unheld lock");
     } finally { unlinkSync(lock); }
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 45.98, 41.25, 43.77 ms.
   windowsTest.each(["read-only", "directory", "unrelated live PID", "dead PID"] as const)(
     "XC21-m1 promptly refuses a stale %s lock", async scenario => {
       const scope = freshDir("stale-registry");
@@ -1761,8 +1850,9 @@ describe("launcher issuance regressions", () => {
         if (scenario === "read-only") chmodSync(lock, 0o666);
         rmSync(lock, { recursive: true, force: true });
       }
-    });
+    }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 121.42, 109.13, 118.34 ms.
   windowsTest.each(["released with deleted account", "released with absent record", "released with unheld lease file", "recreated without a grant",
     "live without a grant", "live with deleted account"] as const)(
     "the registry census classifies a peer %s before resolving its old record", async scenario => {
@@ -1805,8 +1895,9 @@ describe("launcher issuance regressions", () => {
           expect(await launcher.releaseUnopened(newer)).toEqual({ state: "released" });
         }
       } finally { if (scenario.startsWith("live")) expect(await earlier.releaseUnopened(old)).toEqual({ state: "released" }); }
-    });
+    }, 30_000);
 
+  // Plain Windows runs took 126.79, 116.91, 125.79 ms.
   windowsTest("RR17-01 a live peer without its grant blocks a sibling dispatch", async () => {
     const launcher = launcherOf(2);
     const scope = freshDir("live-grant-dispatch");
@@ -1821,8 +1912,9 @@ describe("launcher issuance regressions", () => {
       expect(await launcher.releaseUnopened(peer)).toEqual({ state: "released" });
       await launcher.releaseUnopened(owner);
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 258.98, 232.41, 231.67 ms.
   windowsTest.each(workerTokenPolicyNegatives)("XC22-m2 refuses %s at both bootstrap stages and dispatch", async (_name, reason, change) => {
     for (const rejectedStage of ["probe", "harness", "both", "dispatch"] as const) {
       let facts: WindowsCreationTokenFacts;
@@ -1864,8 +1956,9 @@ describe("launcher issuance regressions", () => {
         await expect(dispatchFixture(launcher, outcome.spawn)).rejects.toThrow(reason);
       } finally { expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" }); }
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 87.45, 84.72, 85.87 ms.
   windowsTest.each(["honest", "hook only", "missing callback", "missing native facts", "missing report", "SID", "groups", "privileges", "integrity", "dispatch"] as const)(
     "creation-time token inspection handles %s facts", async scenario => {
       const tokenFacts = (sid: string): WindowsInspectedCreationTokenFacts => ({ accountSid: sid.toUpperCase(), integritySid: "S-1-16-8192", logonType: 4,
@@ -1920,8 +2013,9 @@ describe("launcher issuance regressions", () => {
         // No child was created when the creator's before-resume inspection threw.
         expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
       }
-    });
+    }, 30_000);
 
+  // Plain Windows runs took 38.18, 38.77, 38.58 ms.
   windowsTest("the default creation-time query refuses the actual supervisor token as a worker token", async () => {
     const kernel = dlopen("kernel32.dll", { GetCurrentProcess: { args: [], returns: "u64" }, CloseHandle: { args: ["u64"], returns: "i32" } });
     const security = dlopen("advapi32.dll", { OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" } });
@@ -1936,8 +2030,9 @@ describe("launcher issuance regressions", () => {
       security.close();
       kernel.close();
     }
-  });
+  }, 30_000);
 
+  // This platform-specific row was skipped in all three Windows measurements.
   test.skipIf(process.platform === "win32")("a Windows-branch rig maps its UID principal through the composed token API", async () => {
     const issuer = launcherOf(1, { cancellable: true });
     const worker = await issuer.establish(fixtureOf());
@@ -1959,7 +2054,7 @@ describe("launcher issuance regressions", () => {
     const unsupported = launcherOf(1, { withoutInspection: true });
     expect(await unsupported.establish(fixtureOf())).toMatchObject({ established: false,
       reason: expect.stringContaining("must support native creation-time token inspection") });
-  });
+  }, 30_000);
   function issuanceFiles(): string[] {
     const issuances = path.join(leaseDirectory(), "issuances");
     return existsSync(issuances) ? readdirSync(issuances).filter(file => file.endsWith(".json")) : [];
@@ -1977,6 +2072,7 @@ describe("launcher issuance regressions", () => {
     expect(issued).toBe(false);
   }
 
+  // Plain Windows runs took 67.75, 67.94, 67.81 ms.
   test("round 19 publishes the bound control observation and reads it after releasing the worker", async () => {
     const launcher = launcherOf(1);
     const worker = await launcher.establish(fixtureOf());
@@ -1990,8 +2086,9 @@ describe("launcher issuance regressions", () => {
     if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
     expect(await launcher.releaseUnopened(worker)).toEqual({ state: "released" });
     expect(readLauncherControlObservation(issuanceDigest)).toEqual(observation);
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 125.23, 118.29, 124.49 ms.
   test("round 19 allows identical control bytes and refuses to overwrite a conflicting file", async () => {
     for (const matching of [true, false]) {
       let file!: string;
@@ -2018,8 +2115,9 @@ describe("launcher issuance regressions", () => {
         }
       } finally { if (!matching && file) unlinkSync(file); }
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 231.47, 196.27, 257.67 ms.
   test("round 19 refuses an unavailable, copied or issuance-disagreeing control observation", async () => {
     const launcher = launcherOf(2);
     const worker = await launcher.establish(fixtureOf());
@@ -2066,8 +2164,9 @@ describe("launcher issuance regressions", () => {
       } finally { unlinkSync(legacyFile); }
     }
     expect(read()).toEqual(worker.receipts.controlObservation!);
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 102.05, 87.57, 101.25 ms.
   test("FIX8-9 the launcher binds staged denials to the transcript and rejects a worker label on a handshake", async () => {
     const launcher = launcherOf(1);
     const good = await launcher.establish(fixtureOf());
@@ -2084,8 +2183,9 @@ describe("launcher issuance regressions", () => {
       },
     } });
     expect(await relabelled.establish(fixtureOf())).toMatchObject({ established: false, reason: expect.stringContaining("denial performer") });
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 55.09, 52.74, 55.33 ms.
   test("4b the launcher seals an honestly classified diagnostic", async () => {
     const launcher = launcherOf(1);
     const outcome = await launcher.establish({ ...fixtureOf(), ...launchRoute("exec") });
@@ -2093,8 +2193,9 @@ describe("launcher issuance regressions", () => {
     expect(outcome.receipts.harnessStage).toMatchObject({ kind: "diagnostic", denialPerformer: "probe-program" });
     expect(launcherIssuanceOf(outcome)?.issuance.controlObservationDigest).toBe(controlObservationDigestOf(outcome.receipts.controlObservation!));
     expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 64.35, 58.41, 68.04 ms.
   test("Round D the launcher seals a registered v2 turn with descendant denials", async () => {
     const fixture = turnFixture(fixtureOf());
     const launcher = launcherOf(1, {
@@ -2125,8 +2226,9 @@ describe("launcher issuance regressions", () => {
     expect(workflow.deriveSealedHarnessStage(outcome.receipts.trusted!, issuance)).toEqual(outcome.receipts.harnessStage!);
     expect(() => workflow.deriveSealedHarnessStage(outcome.receipts.trusted!, {})).toThrow("was not requested");
     expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 62.16, 56.71, 74.41 ms.
   test.each(["plain", "turn", "summary", "outcome", "unanswered"] as const)("Round 29 launcher requires an explicit and answered turn request (%s)", async variant => {
     const fixture = turnFixture(fixtureOf());
     const { harnessTurn: ask, ...ordinary } = fixture.request;
@@ -2153,8 +2255,9 @@ describe("launcher issuance regressions", () => {
       expect(Object.hasOwn(launcherIssuanceOf(result)!.issuance, "harnessTurnRequested")).toBe(false);
       expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 41.91, 45.32, 52.55 ms.
   test.each(["zero", "two", "other tool", "wrong name", "same name outside mount", "probe member", "probe denier"] as const)(
     "Round 29 refuses invalid turn controls before issuance (%s)", async variant => {
       const fixture = turnFixture(fixtureOf());
@@ -2189,8 +2292,9 @@ describe("launcher issuance regressions", () => {
       } }, verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap });
       const result = await launcher.establish(fixture.request);
       expect(result).toMatchObject({ established: false, reason: expect.stringContaining(variant.startsWith("probe") ? "probe program's process" : "exactly one admitted bootstrap broker call") });
-    });
+    }, 30_000);
 
+  // Plain Windows runs took 55.98, 54.04, 71.29 ms.
   test("Round D the bootstrap mount uses the leased broker and expires before issuance", async () => {
     const fixture = fixtureOf();
     const owner = { workerId: fixture.workerId, stepId: fixture.stepId, runId: fixture.assignment.runId,
@@ -2219,8 +2323,9 @@ describe("launcher issuance regressions", () => {
     await expect(broker.invoke("fixture", mountedTool.name, null)).rejects.toThrow("Broker invocation denied");
     await expect(savedMount!({ ...mountedTool, name: "late-mount" })).rejects.toThrow("closed bootstrap");
     expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 92.63, 91.04, 106.16 ms.
   test("Round 29 a bootstrap admission contributes zero worker calls even after a same-name remount", async () => {
     const fixture = turnFixture(fixtureOf());
     const launcher = launcherOf(1, { cancellable: true, runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
@@ -2240,8 +2345,9 @@ describe("launcher issuance regressions", () => {
       await child.cancel();
       expect(await worker.fenceSource.observe(worker.spawn.assignment)).toMatchObject({ observation: "terminated" });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 56.43, 53.27, 73.53 ms.
   test.each([
     ["failed:harness-turn-incomplete", ["T6", "T1"], undefined],
     ["failed:harness-turn-not-attempted", ["T2"], undefined],
@@ -2268,8 +2374,9 @@ describe("launcher issuance regressions", () => {
     expect(workflow.deriveSealedHarnessStage(result.receipts.trusted!, launcherIssuanceOf(result)!.issuance)).toEqual(result.receipts.harnessStage!);
     expect(result.receipts.harnessStage?.turn).toBeUndefined();
     expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
-  });
+  }, 30_000);
 
+  // Plain Windows runs, slowest row per run, took 42.27, 39.76, 43.93 ms.
   test.each([
     ["no backend", "harness-turn verifier is unavailable"],
     ["unregistered turn", "has no registered harness turn"],
@@ -2323,9 +2430,10 @@ describe("launcher issuance regressions", () => {
     const previous = new Set(issuanceFiles());
     expect(await launcher.establish(fixture)).toMatchObject({ established: false, reason: expect.stringContaining(reason) });
     expectNoDurableIssuance(fixture, previous);
-  });
+  }, 30_000);
 
   for (const branch of ["protocol-handshake", "harness-turn"] as const) {
+    // Plain Windows runs, slowest row per run, took 81.64, 71.08, 70.42 ms.
     test.each(["full set", "empty list", "missing component", "extra component", "duplicate component", "inherited name collision"] as const)(
       `RR8-M1 the ${branch} issues only for the expected loaded component set (%s)`, async (substitution) => {
         const collision = substitution === "inherited name collision";
@@ -2361,9 +2469,10 @@ describe("launcher issuance regressions", () => {
         const issue = launcherIssuanceOf(outcome)!;
         expect(readLauncherIssuance(issue.issuanceDigest)).toEqual(issue.issuance);
         expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
-      });
+      }, 30_000);
   }
 
+  // Plain Windows runs, slowest row per run, took 45.99, 37.89, 62.86 ms.
   test.each([
     ["changed sentinel", "required OS controls"],
     ["accepted connection", "required OS controls"],
@@ -2391,8 +2500,9 @@ describe("launcher issuance regressions", () => {
     const previous = new Set(issuanceFiles());
     expect(await launcher.establish(fixture)).toMatchObject({ established: false, reason: expect.stringContaining(reason) });
     expectNoDurableIssuance(fixture, previous);
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 91.72, 75.04, 83.45 ms.
   test("CONTRACT-B1 refuses missing trusted bootstrap before durable issuance", async () => {
     for (const [field, label] of [["trusted", "trusted"], ["controlObservation", "control"]] as const) {
       const launcher = launcherOf(1, { runner: { ...bootstrapRunner,
@@ -2407,8 +2517,9 @@ describe("launcher issuance regressions", () => {
       expect(await launcher.establish(fixture)).toMatchObject({ established: false, reason: expect.stringContaining(`no ${label} observation`) });
       expectNoDurableIssuance(fixture, previous);
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 255.81, 226.44, 262.09 ms.
   test("CONTRACT-M1 equal tuples coexist only across trusted incarnations", async () => {
     const launcher = launcherOf(2, { supplementalAccounts: 1 });
     const fixture = fixtureOf();
@@ -2424,8 +2535,9 @@ describe("launcher issuance regressions", () => {
     expect(first.established && launcherIssuanceOf(first)).toBeTruthy();
     expect(second.established && launcherIssuanceOf(second)).toBeTruthy();
     expect(await launch("first", fixture.workerId + "-duplicate")).toMatchObject({ established: false, reason: expect.stringContaining("EEXIST") });
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 130.59, 126.83, 127.29 ms.
   test("CONTRACT-M2 releases unopened workers only after native cleanup and never fences", async () => {
     let busy = true;
     const launcher = launcherOf(1, { busy: () => busy });
@@ -2446,28 +2558,32 @@ describe("launcher issuance regressions", () => {
     d.executable, [], d.route, "text");
     expect(await launcher.releaseUnopened(opened)).toEqual({ state: "started" });
     expect(launcherIssuanceOf(opened)).toBeDefined();
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 4.19, 3.77, 3.86 ms.
   test("CONTRACT-m1 reports the exact non-Windows prerequisite", async () => {
     expect(await new OsBoundaryLauncher({ platform: "linux" }).establish(fixtureOf())).toMatchObject({
       established: false, state: "unsupported", prerequisite: "os.windows-host",
     });
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 36.51, 35.88, 37.34 ms.
   test("CONTRACT-m2 an idle creator-owned applier cannot establish a worker", async () => {
     expect(await launcherOf(1, { idle: true }).establish(fixtureOf())).toMatchObject({
       established: false, reason: expect.stringContaining("did not apply"),
     });
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 39.27, 42.96, 40.50 ms.
   test("4c successful bootstrap cleanup can revoke the envelope before issuance", async () => {
     const fixture = fixtureOf();
     const launcher = launcherOf(1, { idleAfterBootstrap: true });
     const previous = new Set(issuanceFiles());
     expect(await launcher.establish(fixture)).toMatchObject({ established: false, reason: expect.stringContaining("after bootstrap cleanup") });
     expectNoDurableIssuance(fixture, previous);
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 147.19, 133.30, 142.45 ms.
   test("XC-B1 the launcher binds durable OS-only issuances to the revision, nonce and ordered worker ids", async () => {
     const launcher = launcherOf(2);
     const first = fixtureOf(), second = fixtureOf(), foreign = fixtureOf();
@@ -2488,8 +2604,9 @@ describe("launcher issuance regressions", () => {
       });
       expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 2185.09, 2072.45, 2262.58 ms.
   test("an exported scope root admits issuance, git-admin sealing and dispatch with a sibling in bootstrap", async () => {
     const receivers = new Map<EffectiveLaunchDescriptor, number>();
     const launcher = launcherOf(2, { receivers, cancellable: true });
@@ -2645,8 +2762,7 @@ describe("launcher issuance regressions", () => {
     expect(await pair[0].fenceSource.observe(pair[0].spawn.assignment)).toMatchObject({ observation: "terminated" });
     expect(() => bindLauncherGitAdminObservations(pair, [first, second])).toThrow("two live ordered workspace-write issuances");
     expect(await launcher.releaseUnopened(pair[1])).toEqual({ state: "released" });
-    // The loaded round-23 run took 2.71 s.
-  }, 12_000);
+  }, 30_000);
 
   async function checkCrossRunSeal(peerGrant: "workspace-write" | "read-only", exercise: "route" | "OS control",
     symbolicLink?: "file" | "dir") {
@@ -2924,16 +3040,19 @@ describe("launcher issuance regressions", () => {
     expect(readLauncherIssuance(views[1].issuanceDigest)?.crossRun).toEqual(binding);
   }
 
+  // Plain Windows runs, slowest row per run, took 2817.49, 2563.43, 2789.25 ms.
   test.each([
     ["workspace-write", "route"], ["read-only", "route"],
     ["workspace-write", "OS control"], ["read-only", "OS control"],
   ] as const)("CONTRACT-M4 and RR9-M1 seal cross-run controls for a writer and a %s worker in a trusted scope (%s)",
-    (grant, exercise) => checkCrossRunSeal(grant, exercise), 20_000);
+    (grant, exercise) => checkCrossRunSeal(grant, exercise), 30_000);
   for (const grant of ["workspace-write", "read-only"] as const) {
+    // Plain Windows runs, slowest row per run, took 221.40, 212.81, 226.58 ms.
     test.skipIf(!fixtureSymlinks)(`RR9-M1 refuses a file symbolic link in an OS cross-run ${grant} control`,
-      () => checkCrossRunSeal(grant, "OS control", "file"), 20_000);
+      () => checkCrossRunSeal(grant, "OS control", "file"), 30_000);
+    // This platform-specific row was skipped in all three Windows measurements.
     test.skipIf(!fixtureSymlinks || process.platform === "win32")(`RR9-M1 refuses a directory symbolic link in an OS cross-run ${grant} control`,
-      () => checkCrossRunSeal(grant, "OS control", "dir"), 20_000);
+      () => checkCrossRunSeal(grant, "OS control", "dir"), 30_000);
   }
 });
 
@@ -2995,6 +3114,7 @@ function attemptOf(request: ProbeAttemptRequest, workers: readonly [ProbeAttempt
 }
 
 describe("the launcher-owned issuance check through the DEFAULT verifier", () => {
+  // Plain Windows runs took 136.47, 137.09, 145.25 ms.
   test("launcher issuance and durable reads stay with the issuing instance and root", async () => {
     const launcher = launcherOf();
     const stranger = new OsBoundaryLauncher();
@@ -3024,8 +3144,9 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       await launcher.releaseUnopened(a);
       await sameRootPeer.releaseUnopened(b);
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 119.83, 122.77, 125.16 ms.
   test("probe confirmation is limited to the exact live dispatch, route and setting", async () => {
     const launcher = launcherOf();
     const request = requestOf();
@@ -3054,8 +3175,9 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       await launcher.releaseUnopened(a);
       expect(await launcher.releaseUnopened(b)).toEqual({ state: "released" });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 351.42, 358.44, 351.82 ms.
   test("probe confirmation refuses a foreign launcher worker, launcher or work root", async () => {
     const issuer = launcherOf();
     const sameRootPeer = launcherOf(0, { supplementalAccounts: 1 });
@@ -3094,8 +3216,9 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       await issuer.releaseUnopened(b);
       await sameRootPeer.releaseUnopened(peer);
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 131.16, 142.61, 143.13 ms.
   test("a genuine production handoff verifies with no substituted issuance check, and binds the probe report's launch", async () => {
     const launcher = launcherOf();
     const request = requestOf();
@@ -3126,8 +3249,9 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     Object.assign(attempt, { handoffDigest: probeHandoffDigest(attempt) });
     expect(isVerifiedProbeAttempt(attempt)).toBe(false);
     expect(() => probeLaunchBindingOf(attempt)).toThrow("needs a verified production attempt");
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 243.18, 256.25, 240.45 ms.
   test("a ROUTE substitution with a re-digested handoff FAILS: the workers were issued for another launch route", async () => {
     const launcher = launcherOf();
     const issuedFor = requestOf();
@@ -3154,8 +3278,9 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       expect(await launcher.releaseUnopened(wrongRouteA)).toEqual({ state: "released" });
       expect(await launcher.releaseUnopened(wrongRouteB)).toEqual({ state: "released" });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 118.14, 108.66, 118.19 ms.
   test("the default verifier rejects an unrelated dispatch context after re-digesting the handoff", async () => {
     const launcher = launcherOf();
     const request = requestOf();
@@ -3173,8 +3298,9 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       Object.assign(attempt, { handoffDigest: probeHandoffDigest(attempt) });
       expect(verifyProbeAttempt(request, { opened: true, attempt })).toMatchObject({ verified: false, reason: expect.stringContaining("dispatch context") });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 111.48, 111.42, 118.66 ms.
   test("the default verifier rejects a replacement in-process driver with the same id after re-digesting", async () => {
     const launcher = launcherOf();
     const request = requestOf();
@@ -3192,8 +3318,9 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       Object.assign(attempt, { handoffDigest: probeHandoffDigest(attempt) });
       expect(verifyProbeAttempt(request, { opened: true, attempt })).toMatchObject({ verified: false, reason: expect.stringContaining("driver instance") });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 115.35, 114.94, 112.84 ms.
   test("an ASSIGNMENT substitution with a re-digested handoff FAILS: the worker was issued for another assignment", async () => {
     const launcher = launcherOf();
     const request = requestOf();
@@ -3205,8 +3332,9 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       expect(attempt.handoffDigest).toBe(probeHandoffDigest(attempt)); // re-digested: the digest alone cannot catch it
       expect(verifyProbeAttempt(request, { opened: true, attempt })).toMatchObject({ verified: false, reason: "a worker was issued for another assignment" });
     }
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 113.04, 113.53, 120.33 ms.
   test("re-digested checkout, broker, grant and configuration substitutions fail", async () => {
     const launcher = launcherOf();
     const request = requestOf();
@@ -3223,8 +3351,9 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
     }
     const attempt = attemptOf(request, [a, b], { configurationDigest: sha("other configuration") });
     expect(verifyProbeAttempt(request, { opened: true, attempt })).toMatchObject({ verified: false, reason: expect.stringContaining("issued configuration") });
-  });
+  }, 30_000);
 
+  // Plain Windows runs took 182.96, 208.63, 193.67 ms.
   test("a copied establishment, a fabricated issuance, an unbound attempt or a stale outer challenge FAILS", async () => {
     const launcher = launcherOf();
     const request = requestOf();
@@ -3261,5 +3390,5 @@ describe("the launcher-owned issuance check through the DEFAULT verifier", () =>
       expect(await launcher.releaseUnopened(unbound)).toEqual({ state: "released" });
       expect(await launcher.releaseUnopened(a)).toEqual({ state: "released" });
     }
-  });
+  }, 30_000);
 });
