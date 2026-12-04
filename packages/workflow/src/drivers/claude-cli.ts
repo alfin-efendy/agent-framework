@@ -1,6 +1,7 @@
 import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
 import { NativeDriver, portableSchema, type NativeReply, type NativeOptions, type NativeTransport } from "./native-driver.ts";
 import { ACP_FALLBACK_PEERS } from "./acp-generic.ts";
+import { withConfinedArgv } from "./confined-settings.ts";
 import type { DriverRouteRow } from "./route-table.ts";
 import type { DispatchRequest } from "./types.ts";
 
@@ -19,10 +20,14 @@ export const CLAUDE_CLI_ROUTES: readonly DriverRouteRow[] = Object.freeze([
 export type ClaudeReply = NativeReply;
 export type ClaudeTransport = NativeTransport;
 
+/** The launch route the stream route opens: the launcher's route (its mode) and executable. */
+const CLAUDE_STREAM_LAUNCH = Object.freeze({ launch: CLAUDE_CLI_ROUTES[0]!.mode, executable: "claude" });
+
+/** The stream route's argv; a confined launch also carries the route's tabled setting (`confined-settings.ts`). */
 export function buildClaudeArgs(req: DispatchRequest): string[] {
   const args = ["-p", "--output-format", "stream-json", "--verbose", "--model", req.model, "--effort", req.effort];
   if (req.schema !== undefined) args.push("--json-schema", JSON.stringify(portableSchema(req)));
-  return args;
+  return withConfinedArgv(CLAUDE_STREAM_LAUNCH, args, req);
 }
 
 export class ClaudeCliDriver extends NativeDriver {

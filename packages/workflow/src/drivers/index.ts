@@ -115,3 +115,29 @@ export { DRIVER_ADAPTER_VERSION, routeEntriesFromRows, routeRowOfMode, selectedR
 export type { DriverRouteRow, SelectedRouteRowAdapter } from "./route-table.ts";
 export { driverRouteEnumerator, driverRouteTables, listDriverRoutes } from "./route-enumerator.ts";
 export type { WriterOutputSource } from "./dispatch-policy.ts";
+
+// --- The harness's own permission layer for a confined worker (decision D2 / D17 item 7) ---
+
+export {
+  NO_SETTING_REASONS,
+  confinedLaunchAdditions,
+  confinedSettingOf,
+  confinedSettings,
+  hasVerifiedConfinement,
+  withConfinedArgv,
+} from "./confined-settings.ts";
+export type {
+  ArgvSetting,
+  ConfigSetting,
+  ConfinedAdditions,
+  ConfinedConfigEntry,
+  ConfinedLaunch,
+  ConfinedRouteKey,
+  ConfinedSetting,
+  ConfinedSettingKind,
+  DocumentationBasis,
+  HarnessLayer,
+  NoSetting,
+  NoSettingReason,
+  SessionSetting,
+} from "./confined-settings.ts";

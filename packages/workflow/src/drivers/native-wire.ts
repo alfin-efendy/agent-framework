@@ -4,7 +4,7 @@ import type { OperationLookup } from "../contracts/backend-handle.ts";
 import type { TransportLookupResult } from "./wire-record.ts";
 import type { DispatchRequest } from "./types.ts";
 import type { AgyAuth } from "./agy-cli.ts";
-import type { CodexMode } from "./codex-exec.ts";
+import { buildCodexArgs, type CodexMode } from "./codex-exec.ts";
 import { NativeWireError, object, portableSchema, type ConfirmedTurn, type Frame, type NativeHooks, type NativeReply } from "./native-driver.ts";
 
 type Launcher = Pick<OsBoundaryLauncher, "open" | "stage">;
@@ -251,7 +251,8 @@ export class CodexProtocol extends OneShotWire {
         turns[0].wireMethod !== "turn/start" || turns[0].lookup !== "thread/read") {
       return { status: "ambiguous" };
     }
-    const child = await this.launcher.open(request, this.command, ["app-server"], this.mode, request.schema === undefined ? "text" : "native");
+    // The reconnect is a launch of the same app-server route: the route's own argv (with its confined setting, if any).
+    const child = await this.launcher.open(request, this.command, buildCodexArgs(request, "app-server"), this.mode, request.schema === undefined ? "text" : "native");
     try {
       return await useChild(child, AbortSignal.timeout(request.timeoutMs), async () => {
         const rpc = new AppSession(child);

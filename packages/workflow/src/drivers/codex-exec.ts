@@ -1,6 +1,7 @@
 import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
 import { NativeDriver, type NativeReply, type NativeOptions, type NativeTransport } from "./native-driver.ts";
 import { ACP_FALLBACK_PEERS } from "./acp-generic.ts";
+import { withConfinedArgv } from "./confined-settings.ts";
 import { routeRowOfMode, type DriverRouteRow } from "./route-table.ts";
 import type { DispatchRequest } from "./types.ts";
 
@@ -21,15 +22,17 @@ export const CODEX_EXEC_ROUTES: readonly DriverRouteRow[] = Object.freeze([
 export type CodexReply = NativeReply;
 export interface CodexTransport extends NativeTransport { readonly mode?: CodexMode }
 
+/** The route's argv; a confined launch also carries the route's tabled setting (`confined-settings.ts`). */
 export function buildCodexArgs(req: DispatchRequest, mode: CodexMode, schemaFile?: string): string[] {
-  if (mode === "app-server") return ["app-server"];
+  const launch = { launch: routeRowOfMode(CODEX_EXEC_ROUTES, mode).mode, executable: "codex" };
+  if (mode === "app-server") return withConfinedArgv(launch, ["app-server"], req);
   const args = ["exec", "--json", "-m", req.model, "-c", "model_reasoning_effort=" + req.effort];
   if (req.schema !== undefined) {
     if (!schemaFile) throw new Error("Codex exec requires a staged schema file");
     args.push("--output-schema", schemaFile);
   }
   args.push("-");
-  return args;
+  return withConfinedArgv(launch, args, req);
 }
 
 export class CodexExecDriver extends NativeDriver {

@@ -2,6 +2,7 @@ import { validate, formatErrors, type CapabilityRecord } from "@afw/schemas";
 import { makeErrorEnvelope, type ErrorEnvelope } from "@afw/mcp-kit";
 import { NativeDriver, portableSchema, type NativeReply, type NativeOptions, type NativeTransport } from "./native-driver.ts";
 import { ACP_FALLBACK_PEERS } from "./acp-generic.ts";
+import { withConfinedArgv } from "./confined-settings.ts";
 import type { DriverRouteRow } from "./route-table.ts";
 import type { DispatchRequest } from "./types.ts";
 
@@ -35,10 +36,14 @@ export function agyAuthRequired(): ErrorEnvelope {
 export type AgyReply = NativeReply;
 export interface AgyTransport extends NativeTransport { readonly auth?: AgyAuth }
 
+/** The launch route the stream route opens: the launcher's route (its mode) and executable. */
+const AGY_STREAM_LAUNCH = Object.freeze({ launch: AGY_CLI_ROUTES[0]!.mode, executable: "agy" });
+
+/** The stream route's argv; a confined launch also carries the route's tabled setting (`confined-settings.ts`). */
 export function buildAgyArgs(req: DispatchRequest): string[] {
   const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--model", req.model, "--effort", req.effort];
   if (req.schema !== undefined) args.push("--json-schema", JSON.stringify(portableSchema(req)));
-  return args;
+  return withConfinedArgv(AGY_STREAM_LAUNCH, args, req);
 }
 
 export class AgyCliDriver extends NativeDriver {

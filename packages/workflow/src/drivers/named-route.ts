@@ -7,6 +7,7 @@ import { runRepairRung, settleText, type RungSettlement } from "../structured/na
 import { ResultToolSession, settleResultToolRung, type ResultToolDescriptor } from "../structured/result-tool.ts";
 import type { BrokeredMount } from "../contracts/broker.ts";
 import { admittedObservedModel, deliveryFailure, dispatchRung, verifiedSettings } from "./dispatch-policy.ts";
+import { withConfinedArgv } from "./confined-settings.ts";
 import type { DispatchRequest, DriverContext, OutputSource, Settlement } from "./types.ts";
 import { snapshotHandle, type TransportLookupResult, type WireLogWriter } from "./wire-record.ts";
 
@@ -239,11 +240,14 @@ export class NamedRouteOperations {
       signal.throwIfAborted();
       if (!http) {
         const hermes = route === "hermes-oneshot";
-        const args = hermes ? ["chat", "-q", req.prompt, "--oneshot", "--format", "stream-json", "-m", pair.modelID, "--provider", pair.providerID, "--reasoning", req.effort] :
-          ["run", "--standalone", "--format", "json", "--model", req.model + "#" + req.effort];
+        const executable = hermes ? "hermes" : "opencode";
+        // A confined launch also carries the route's tabled setting (`confined-settings.ts`).
+        const args = withConfinedArgv({ launch: route, executable }, hermes
+          ? ["chat", "-q", req.prompt, "--oneshot", "--format", "stream-json", "-m", pair.modelID, "--provider", pair.providerID, "--reasoning", req.effort]
+          : ["run", "--standalone", "--format", "json", "--model", req.model + "#" + req.effort], req);
         const rejected = deliveryFailure(req, ctx, args);
         if (rejected) return refuse({ ...base, outcome: "failure", failure: rejected });
-        const child = await this.options.launcher.open(req, hermes ? "hermes" : "opencode", args, route, source);
+        const child = await this.options.launcher.open(req, executable, args, route, source);
         // The child started with the request's arguments (the prompt travels with them, or on its input).
         wire?.send(req, { ...(source !== "text" ? { schema: req.schema } : {}) });
         wire?.prompt(req);

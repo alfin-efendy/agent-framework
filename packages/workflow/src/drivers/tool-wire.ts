@@ -3,6 +3,7 @@ import { defaultOsBoundaryLauncher, type ConfinedProcess, OsBoundaryLauncher } f
 import { readWorkerFrames } from "./native-wire.ts";
 import { NativeWireError, object, type Frame } from "./native-driver.ts";
 import { deliveryFailure } from "./dispatch-policy.ts";
+import { withConfinedArgv } from "./confined-settings.ts";
 import type { DispatchRequest, DriverContext } from "./types.ts";
 import type { ResultToolDescriptor } from "../structured/result-tool.ts";
 import { piRouteMode, type PiMode } from "./pi-rpc.ts";
@@ -170,7 +171,9 @@ export class PiWire {
   async connect(args: readonly string[], descriptor: ResultToolDescriptor | undefined, req: DispatchRequest,
     ctx: DriverContext, signal: AbortSignal) {
     if (descriptor?.endpoint) this.launcher.requirePiBroker(req, descriptor.endpoint);
-    const argv = [...args, ...(this.mode === "json" ? ["-p"] : []), ...(descriptor ? [] : ["--no-mcp"])];
+    // A confined launch also carries the route's tabled setting, after every argument of its own (`confined-settings.ts`).
+    const argv = withConfinedArgv({ launch: piRouteMode(this.mode), executable: "pi" },
+      [...args, ...(this.mode === "json" ? ["-p"] : []), ...(descriptor ? [] : ["--no-mcp"])], req);
     if (deliveryFailure(req, ctx, argv)) throw new NativeWireError("credential-bearing-input");
     return connection(await this.launcher.open(req, "pi", argv, piRouteMode(this.mode), descriptor ? "result-tool" : "text"), this.mode, req, ctx, signal);
   }
@@ -183,10 +186,10 @@ export class CopilotWire {
   async connect(args: readonly string[], descriptor: ResultToolDescriptor | undefined, req: DispatchRequest,
     ctx: DriverContext, signal: AbortSignal) {
     // Pipe the prompt only after this worker has listed its assigned MCP endpoint.
-    const argv = [...args.slice(2)];
+    const own = [...args.slice(2)];
     if (descriptor) {
       if (!descriptor.endpoint || descriptor.endpoint !== req.confinement?.egress.allow[0]) throw new Error("Unassigned worker endpoint");
-      argv.push("--additional-mcp-config", JSON.stringify({
+      own.push("--additional-mcp-config", JSON.stringify({
         mcpServers: {
           afw: {
             type: "http",
@@ -195,8 +198,11 @@ export class CopilotWire {
         }
       }));
     }
+    // A confined launch also carries the route's tabled setting, after every argument of its own (`confined-settings.ts`).
+    const mode = COPILOT_ROUTES[0]!.mode;
+    const argv = withConfinedArgv({ launch: mode, executable: "copilot" }, own, req);
     if (deliveryFailure(req, ctx, argv)) throw new NativeWireError("credential-bearing-input");
-    return connection(await this.launcher.open(req, "copilot", argv, COPILOT_ROUTES[0]!.mode, descriptor ? "result-tool" : "text"), "copilot", req, ctx, signal);
+    return connection(await this.launcher.open(req, "copilot", argv, mode, descriptor ? "result-tool" : "text"), "copilot", req, ctx, signal);
   }
 }
 
