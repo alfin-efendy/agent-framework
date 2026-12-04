@@ -26,10 +26,10 @@ export type { WindowsBoundary, WindowsBoundaryOptions } from "./composition.ts";
 export { osExecutorProbe } from "./os-executor-probe.ts";
 
 export function createWindowsBoundary(options: WindowsBoundaryOptions = {}): WindowsBoundary {
-  // Only the documented options are read: an extra field (an identity pool, a shim) is ignored.
-  const { workRoot, environment, platform, observer } = options;
+  // Only the documented options are read (the witnessed harness turn's among them): an extra field (an identity pool, a shim) is ignored.
+  const { workRoot, environment, platform, observer, harnessTurn } = options;
   return composeWindowsBoundary({ ...(workRoot !== undefined ? { workRoot } : {}), ...(environment ? { environment } : {}),
-    ...(platform ? { platform } : {}), ...(observer ? { observer } : {}) },
+    ...(platform ? { platform } : {}), ...(observer ? { observer } : {}), ...(harnessTurn ? { harnessTurn } : {}) },
   { api: windowsApi, probe: (root, api, env) => defaultProvisioningProbe(root, api, env) });
 }
 

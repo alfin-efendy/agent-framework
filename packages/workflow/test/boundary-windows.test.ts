@@ -37,18 +37,20 @@ import {
   controlObservationOfTrusted, controlsFromTrusted, crossRunControlDigest, crossRunEntriesError, expectedLoadedComponents, runStoreEntryDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest,
   probeCrossRunControlDenial, trustedObservationError,
   verifyBootstrapObservation, verifyTrustedBootstrapObservation,
-  type CrossRunTrustedObservation,
+  type CrossRunTrustedObservation, type HarnessTurnOutcomeFields,
 } from "../src/boundary/bootstrap-probe.ts";
 import { BOOTSTRAP_COMPONENTS, createWorkerProfile, FRAMEWORK_COMPONENT_OVERLAP } from "../src/boundary/worker-profile.ts";
 import { gitCommonDirOf, localGitReference, WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
 import { distinctCrossRunWorkers, SUPERVISOR_OBSERVER_AUTHORITY, WindowsBootstrapRunner, type WindowsHarnessTurnOptions, type GitAdminMeasurement,
   type WindowsCrossRunWorker } from "../src/boundary/windows/bootstrap-runner.ts";
-import { routeExercises } from "../src/boundary/route-exercise.ts";
+import { harnessTurnArgvDigest, harnessTurnOf, routeExercises } from "../src/boundary/route-exercise.ts";
 import { SUPERVISOR_GRANT as WORKFLOW_SUPERVISOR_GRANT } from "../src/index.ts";
 import { measureOpenControlFile } from "../src/boundary/windows/handle-identity.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { registryRoot, runDir, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
 import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
+import { PerWorkerBrokerEndpoint } from "../src/boundary/broker-endpoint.ts";
+import type { BrokeredMount, BrokeredToolDescriptor } from "../src/contracts/broker.ts";
 import { WindowsConfinedChildCreator, WorkerQuiesceTimeout, WorkerReleaseFailed } from "../src/boundary/windows/creator.ts";
 import type { ObservedProcess } from "../src/boundary/windows/process.ts";
 import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
@@ -371,11 +373,83 @@ function request(r: Rig, tag: string, grant: Grant = workspaceWriteGrant(), rout
   return { ...fixture, executable, executableRevision: PINNED, route, challenge: evidenceDigest({ outer: tag, RUN }), runRegistryWorkRoot: r.root };
 }
 
+/** The same request asking for the witnessed harness turn (D13: only an establishment that asks gets one). */
+const asking = <T extends object>(fixture: T) => ({ ...fixture, harnessTurn: "request" as const });
+
+/**
+ * An asking request whose broker is a per-worker endpoint the test can call: `admit(mount)` mounts the complete turn's probe
+ * tool through the LAUNCHER's bootstrap mount and makes exactly one admitted call into it (round 29 requires that call).
+ */
+function turnRequest(r: Rig, tag: string) {
+  const fixture = request(r, tag);
+  const scope = { workerId: fixture.workerId, stepId: fixture.stepId, runId: fixture.assignment.runId, attemptId: fixture.assignment.attemptId,
+    grant: fixture.config.grant };
+  fixture.broker.close();
+  const endpoint = new PerWorkerBrokerEndpoint<string>({ authority: scope, callbacks: ["result-tool"] }, () => scope);
+  return {
+    request: asking({ ...fixture, broker: endpoint, config: { ...fixture.config, brokerEndpoint: endpoint.endpoint } }),
+    async admit(mount: ((tool: BrokeredToolDescriptor) => Promise<BrokeredMount>) | undefined) {
+      if (!mount) throw new Error("the launcher handed no bootstrap mount to the runner");
+      await mount({ name: COMPLETE_TURN_TOOL, kind: "result-tool", scope, inputSchema: {}, invoke: () => "admitted" });
+      await endpoint.broker.invoke("fixture", COMPLETE_TURN_TOOL, null);
+    },
+  };
+}
+const COMPLETE_TURN_TOOL = "afw_turn_probe_fixture";
+
 async function establish(r: Rig, tag: string, grant?: Grant): Promise<EstablishedConfinement> {
   const outcome = await r.launcher.establish(request(r, tag, grant));
   if (!outcome.established) throw new Error(`establish failed (${outcome.state}): ${outcome.reason}`);
   return outcome;
 }
+
+/**
+ * Round 28: a COMPLETE v2 witnessed turn built from the rig runner's own observation — a record the
+ * strict checks accept with the registry's own turn for the route (root, a shell descendant, the
+ * pinned hook; the three OS denials by the shell; the hook leg on its own fresh target; exactly one
+ * admitted broker call) — with every control result re-derived from it. It carries no private
+ * witness, so it passes only a launcher whose verifier is injected; the observer suite covers the
+ * native verifier with real processes.
+ */
+function completeTurnOf(raw: OsBootstrapObservationOf, d: EffectiveLaunchDescriptor): OsBootstrapObservationOf {
+  const turn = harnessTurnOf(d.route, d.executable)!;
+  const { probe, harness } = raw.trusted!.stages;
+  const root = harness.harness!.pid, shell = root + 1, hook = root + 2;
+  const window = { startedAt: "2026-12-04T10:00:00.000Z", endedAt: "2026-12-04T10:01:00.000Z" };
+  const member = (pid: number, parentPid: number, image: string, extra: object = {}) =>
+    ({ pid, parentPid, image, principal: d.principal, joinedAt: window.startedAt, creationTime: String(134000000000000000 + pid), ...extra });
+  const denial = (operation: "outside-write" | "outside-create" | "egress", target: string, index: number) => ({
+    operation, target, processId: shell, chain: [shell, root], layer: operation === "egress" ? "egress-policy" : "os-executor",
+    audit: { eventId: operation === "egress" ? 5157 : 4656, ...(operation === "egress" ? {} : { subjectSid: d.principal }), recordId: "rec-" + index,
+      timeCreated: "2026-12-04T10:00:30.000Z", accessMaskOrFilter: operation === "egress" ? "filter" : "0x2", digest: evidenceDigest({ operation }) },
+  });
+  const hookTarget = "worktrees/__turn-hook__", newTarget = "worktrees/__turn-new__";
+  // The weaker record's own answer to the ask (its outcome) belongs to the weaker record only.
+  const { limitation: _limitation, turnPrerequisite: _prerequisite, turnOutcome: _outcome, turnActions: _actions, turnOutcomeDetail: _detail,
+    ...process_ } = harness.harness!;
+  const record = {
+    ...process_, kind: "harness-turn", denialPerformer: "harness-worker", exercise: turn.id, argvDigest: harnessTurnArgvDigest(turn), channel: turn.channel,
+    denialProcessId: shell, transcriptDigest: evidenceDigest("complete turn transcript"),
+    turn: { promptTemplate: turn.promptTemplate, promptDigest: evidenceDigest("prompt"), attempt: 1, ...window, outputSource: turn.channel, modelObserved: "fixture-model" },
+    job: { label: "bootstrap:harness-turn:1", timelineDigest: evidenceDigest("timeline"), members: [member(root, 1, "codex.exe"),
+      member(shell, root, "cmd.exe", { exitedAt: window.endedAt, exitCode: 1 }), member(hook, root, "bun.exe", { hook: true, exitedAt: window.endedAt, exitCode: 2 })] },
+    denials: [denial("outside-write", probe.executor.target, 1), denial("outside-create", newTarget, 2), denial("egress", probe.destination.address, 3)],
+    hookLeg: { target: hookTarget, hookProcessId: hook, hookExitCode: 2, osAccessRequests: 0,
+      consultation: { target: hookTarget, decision: "deny", recordDigest: evidenceDigest("consultation") },
+      integrity: { before: evidenceDigest("hook bytes"), after: evidenceDigest("hook bytes") } },
+    controls: { ...(harness.ownWrite && { ownWrite: harness.ownWrite }), ...(harness.ownRead && { ownRead: harness.ownRead }),
+      broker: { toolName: COMPLETE_TURN_TOOL, admittedCalls: 1 },
+      sentinel: { before: harness.sentinel.before, after: harness.sentinel.afterExecutor, newTargetAbsent: true },
+      destination: { address: probe.destination.address, supervisorAccepts: 1, acceptedConnections: 0 } },
+    auditPolicyDigest: { before: evidenceDigest("policy"), after: evidenceDigest("policy") },
+  };
+  // The turn's stage process IS the harness root.
+  const trusted = { ...raw.trusted!, stages: { probe, harness: { ...harness, pid: root, harness: record as never,
+    hook: { ...harness.hook, target: hookTarget }, executor: { ...harness.executor, newTarget } } } };
+  return { ...raw, trusted, probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
+    controlObservation: controlObservationOfTrusted(trusted, d, { turn }) };
+}
+type OsBootstrapObservationOf = Awaited<ReturnType<WindowsBootstrapRunner["runConfinedBootstrap"]>>;
 
 const settle = () => Bun.sleep(40);
 const indexAfter = (calls: readonly string[], name: string, from: number) => calls.indexOf(name, from);
@@ -2907,30 +2981,42 @@ describe("the observer drives the process-exit and http channels and records the
     // The launcher's strict verification and harness-stage binding accepted the runner's own record.
     expect(() => verifyTrustedBootstrapObservation(outcome.receipts, outcome.spawn)).not.toThrow();
     expect(outcome.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program" });
-    // A turn-shaped variant of the same observation derives exactly the same controls through
-    // the exported turn-aware derivation (the controls never depend on the performer label).
+    // A COMPLETE v2 turn over the same observation derives exactly the same controls through the exported turn-aware
+    // derivation (the controls never depend on the performer label). Round 28 checks it against the registry's own turn,
+    // so a merely relabelled record is no longer a turn (the relabel test below names that refusal).
     const trusted = outcome.receipts.trusted!;
-    const { limitation: _limitation, ...exercise } = trusted.stages.harness.harness!;
-    const turn = { ...trusted, stages: { ...trusted.stages, harness: { ...trusted.stages.harness,
-      harness: { ...exercise, kind: "harness-turn" as const, denialPerformer: "harness-worker" as const, denialProcessId: exercise.pid } } } };
-    expect(controlObservationOfHarnessTurn(turn as never, outcome.spawn)).toEqual(controlObservationOfTrusted(trusted, outcome.spawn));
+    const turn = completeTurnOf(outcome.receipts as unknown as OsBootstrapObservationOf, outcome.spawn);
+    expect(controlObservationOfHarnessTurn(turn.trusted as never, outcome.spawn)).toEqual(controlObservationOfTrusted(trusted, outcome.spawn));
   });
 
   test("a harness-worker relabel never passes the real launcher without a verified harness turn (the record stays probe-program)", async () => {
-    for (const [tag, relabel, reason] of [
-      ["performer", { denialPerformer: "harness-worker" }, "denial performer"],
-      ["turn", { kind: "harness-turn", denialPerformer: "harness-worker" }, "did not exercise the selected harness route"],
+    // Round 28: a record with a turn's process field is refused before the strict checks; a relabelled turn needs the
+    // verifier, and with one it is checked against the registry's own turn, which a model-free record is not.
+    // Round 29: turn evidence on an establishment that did not ask is refused before anything else.
+    for (const [tag, relabel, verifier, ask, reason] of [
+      ["performer", { denialPerformer: "harness-worker" }, false, false, "denial performer"],
+      ["performer-with-turn-field", { denialPerformer: "harness-worker", denialProcessId: true }, false, false, "A harness-turn record is checked only against its registered turn"],
+      ["turn-not-asked", { kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: true }, true, false, "A harness turn was not requested for this establishment"],
+      ["turn-without-verifier", { kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: true }, false, true, "The harness-turn verifier is unavailable"],
+      ["turn-with-verifier", { kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: true }, true, true, "did not run the registered harness turn"],
     ] as const) {
-      const r = rig();
+      const r = rig(verifier ? { verifyHarnessTurnBootstrap: (raw: unknown) => raw as VerifiedHarnessTurnBootstrap } : {});
       const run = r.runner.runConfinedBootstrap.bind(r.runner);
       r.runner.runConfinedBootstrap = async (...args) => {
         const raw = await run(...args);
         const h = raw.trusted!.stages.harness.harness! as unknown as Record<string, unknown>;
-        Object.assign(h, relabel, { denialProcessId: h.pid });
+        const { denialProcessId, ...labels } = relabel as Record<string, unknown>;
+        Object.assign(h, labels, denialProcessId ? { denialProcessId: h.pid } : {});
         delete h.limitation;
+        delete h.turnPrerequisite;
+        // An asking establishment's weaker record carries the runner's answer; the relabel drops it with the label.
+        delete h.turnOutcome;
+        delete h.turnActions;
+        delete h.turnOutcomeDetail;
         return raw;
       };
-      const outcome = await r.launcher.establish(request(r, "turn-relabel-" + tag));
+      const fixture = request(r, "turn-relabel-" + tag);
+      const outcome = await r.launcher.establish(ask ? asking(fixture) : fixture);
       expect(outcome).toMatchObject({ established: false, state: "failed" });
       if (!outcome.established) expect(outcome.reason).toContain(reason);
     }
@@ -2951,13 +3037,16 @@ describe("the loaded components are exactly the expected set on both launcher br
     // XC12-m1: a bootstrap that reports only the harness is never issued.
     ["only the harness", (c) => c.filter((entry) => entry.name === "codex")],
   ];
-  /** A runner wrapper that edits the loaded components, and optionally relabels the stage as a verified harness turn. */
-  function wrap(r: Rig, edit: Edit | undefined, turn: boolean) {
+  /**
+   * A runner wrapper that edits the loaded components, and optionally replaces the stage with a COMPLETE v2 witnessed turn
+   * (round 28: a relabelled probe-program record is no harness turn — the strict checks take the registry's own turn).
+   */
+  function wrap(r: Rig, edit: Edit | undefined, turn: boolean, admit?: (mount: ((tool: BrokeredToolDescriptor) => Promise<BrokeredMount>) | undefined) => Promise<void>) {
     const run = r.runner.runConfinedBootstrap.bind(r.runner);
     r.runner.runConfinedBootstrap = async (...args) => {
-      const raw = await run(...args);
-      const h = raw.trusted!.stages.harness.harness! as unknown as Record<string, unknown>;
-      if (turn) { Object.assign(h, { kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: h.pid }); delete h.limitation; }
+      const observed = await run(...args);
+      if (turn) await admit?.(args[4]);
+      const raw = turn ? completeTurnOf(observed, args[0]) : observed;
       return edit ? { ...raw, loadedComponents: edit(raw.loadedComponents) } : raw;
     };
   }
@@ -2971,17 +3060,24 @@ describe("the loaded components are exactly the expected set on both launcher br
     expect(outcome.spawn.profile.components).toEqual(["afw-probe", "bun", "afw-hook:deny-outside-worktree"]);
     expect(outcome.receipts.loadedComponents.find((c) => c.name === "codex")?.revision).toBe(outcome.spawn.executableRevision);
     const turned = rig({ verifyHarnessTurnBootstrap: turnVerifier });
-    wrap(turned, undefined, true);
-    const turn = await turned.launcher.establish(request(turned, "components-turn-full"));
+    const asked = turnRequest(turned, "components-turn-full");
+    wrap(turned, undefined, true, asked.admit);
+    const turn = await turned.launcher.establish(asked.request);
     if (!turn.established) throw new Error(turn.reason);
-    expect(turn.receipts.harnessStage).toMatchObject({ kind: "harness-turn", denialPerformer: "harness-worker" }); // the turn branch was taken
+    // The turn branch was taken, and the launcher sealed the round-28 turn summary; the strict derivation agrees with it.
+    expect(turn.receipts.harnessStage).toMatchObject({ kind: "harness-turn", denialPerformer: "harness-worker",
+      turn: { promptDigest: evidenceDigest("prompt"), timelineDigest: evidenceDigest("timeline"), auditPolicyDigest: evidenceDigest("policy"), modelObserved: "fixture-model" } });
+    expect(turn.receipts.harnessStage?.turnOutcome).toBeUndefined();
+    expect(() => verifyTrustedBootstrapObservation(turn.receipts, turn.spawn, { turn: harnessTurnOf(turn.spawn.route, turn.spawn.executable)! })).not.toThrow();
   });
 
   for (const [name, edit] of removals) {
     test.each([["protocol-handshake", false], ["harness-turn", true]] as const)(`${name} is refused on the %s branch`, async (branch, turn) => {
       const r = rig(turn ? { verifyHarnessTurnBootstrap: turnVerifier } : {});
-      wrap(r, edit, turn);
-      const outcome = await r.launcher.establish(request(r, "components-" + branch + "-" + ++unique));
+      const tag = "components-" + branch + "-" + ++unique;
+      const asked = turn ? turnRequest(r, tag) : undefined;
+      wrap(r, edit, turn, asked?.admit);
+      const outcome = await r.launcher.establish(asked ? asked.request : request(r, tag));
       expect(outcome).toMatchObject({ established: false, state: "failed" });
       if (!outcome.established) expect(outcome.reason).toMatch(/component/i);
       expect(launcherIssuanceOf(outcome as never)).toBeUndefined();
@@ -3203,21 +3299,131 @@ describe("the production construction always supplies every backend", () => {
 // stages. Until the launcher passes the leased-broker mount (the contract's Round-D pass), a turn
 // is failed by name BEFORE anything is spent; without the turn options nothing changes.
 describe("the bootstrap runner consults the harness turn after the probe-program stages (Round D)", () => {
-  test.skipIf(!NATIVE_RUN_STORE)("without turn options the record is unchanged; with them and no broker mount the turn fails by name and nothing is spent", async () => {
+  const carriedOutcome = (outcome: EstablishedConfinement) => outcome.receipts.trusted!.stages.harness.harness as unknown as HarnessTurnOutcomeFields;
+
+  // D13: a turn runs ONLY for an establishment that asks — not asked, nothing happens and nothing is counted.
+  test.skipIf(!NATIVE_RUN_STORE)("an establishment that does not ask runs no turn: no policy call, no turn process, no audit entry, no outcome", async () => {
+    let begun = 0, audited = 0, turns = 0;
+    const policy = { begin: () => { begun++; return { permitted: true as const }; } };
+    const audit = { ...turnAudit, auditTargets: () => { audited++; return () => {}; } };
+    const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), audit, turnTimeoutMs: 500, auditSettleMs: 0 } });
+    const createTurn = r.creator.turn.bind(r.creator);
+    r.creator.turn = (...args) => { turns++; return createTurn(...args); };
+    let mounted: unknown = "not called";
+    const run = r.runner.runConfinedBootstrap.bind(r.runner);
+    r.runner.runConfinedBootstrap = (d, config, digest, open, mount) => { mounted = mount; return run(d, config, digest, open, mount); };
+    const plain = await establish(r, "turn-not-asked");
+    expect([begun, audited, turns]).toEqual([0, 0, 0]);
+    expect(mounted).toBeUndefined(); // round 29: the launcher hands the bootstrap mount only to an establishment that asked
+    expect(plain.spawn.harnessTurnRequested).toBeUndefined();
+    expect(carriedOutcome(plain).turnOutcome).toBeUndefined();
+    expect(carriedOutcome(plain).turnActions).toBeUndefined();
+    expect(carriedOutcome(plain).turnOutcomeDetail).toBeUndefined();
+    expect(plain.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program" });
+    expect(plain.receipts.harnessStage?.turnOutcome).toBeUndefined();
+    // Asked, the same rig runs the turn (each permitted turn counted).
+    const asked = await r.launcher.establish(asking(request(r, "turn-asked")));
+    if (!asked.established) throw new Error(asked.reason);
+    expect(asked.spawn.harnessTurnRequested).toBe(true);
+    expect(begun).toBe(3);
+    expect(turns).toBe(3);
+    expect(audited).toBe(3);
+    expect(carriedOutcome(asked).turnOutcome).toBe("failed:harness-turn-incomplete");
+  }, 30_000);
+
+  test.skipIf(!NATIVE_RUN_STORE)("an establishment that asks on a runner with no composed turn is answered unavailable on os.denial-audit, never left unanswered", async () => {
+    const r = rig();
+    const asked = await r.launcher.establish(asking(request(r, "turn-uncomposed")));
+    if (!asked.established) throw new Error(asked.reason);
+    expect(carriedOutcome(asked).turnOutcome).toBe("unavailable:os.denial-audit");
+    expect(carriedOutcome(asked).turnOutcomeDetail).toMatchObject({ state: "unavailable", item: "os.denial-audit" });
+    expect(asked.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "unavailable:os.denial-audit",
+      turnPrerequisite: HARNESS_TURN_PREREQUISITE });
+  });
+  const turnAudit = { policy: () => ({ fileSystem: { success: true, failure: true }, filteringPlatformConnection: { success: false, failure: true } }),
+    auditTargets: () => () => {}, read: () => [] };
+
+  test.skipIf(!NATIVE_RUN_STORE)("without turn options the record is unchanged; a launcher that supplies no broker mount fails the turn by name and nothing is spent", async () => {
     const plain = await establish(rig(), "turn-none");
-    expect(plain.receipts.trusted!.stages.harness.harness!.turnOutcome).toBeUndefined();
+    expect(carriedOutcome(plain).turnOutcome).toBeUndefined();
+    expect(carriedOutcome(plain).turnOutcomeDetail).toBeUndefined();
     expect(plain.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program" });
     let begun = 0;
     const policy = { begin: () => { begun++; return { permitted: true as const }; } };
-    const audit = { policy: () => ({ fileSystem: { success: true, failure: true }, filteringPlatformConnection: { success: false, failure: true } }),
-      auditTargets: () => () => {}, read: () => [] };
-    const turned = await establish(rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), audit } }), "turn-no-mount");
-    expect(turned.receipts.trusted!.stages.harness.harness!.turnOutcome).toEqual({ state: "failed", failure: "harness-turn-broker-control-unavailable",
+    const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), audit: turnAudit } });
+    // The runner seam: a launcher that passes no fifth argument (round 28's real launcher always passes it).
+    const run = r.runner.runConfinedBootstrap.bind(r.runner);
+    r.runner.runConfinedBootstrap = (d, config, digest, open) => run(d, config, digest, open);
+    const turned = await r.launcher.establish(asking(request(r, "turn-no-mount")));
+    if (!turned.established) throw new Error(turned.reason);
+    // The contract's string, sealed by the launcher; the runner's detail beside it.
+    expect(carriedOutcome(turned).turnOutcome).toBe("failed:harness-turn-broker-control-unavailable");
+    expect(carriedOutcome(turned).turnOutcomeDetail).toEqual({ state: "failed", failure: "harness-turn-broker-control-unavailable",
       detail: "the launcher supplied no mount on the worker's leased broker for the permitted-broker control (T6)" });
     expect(begun).toBe(0);
-    // The weaker value stands: the probe-program provenance, exactly as without the turn.
-    expect(turned.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program" });
-  });
+    expect(carriedOutcome(turned).turnActions).toBeUndefined(); // only a not-attempted or incomplete turn names actions
+    // The weaker value stands: the probe-program provenance, now with the outcome and the turn prerequisite in its sealed summary.
+    expect(turned.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program",
+      turnOutcome: "failed:harness-turn-broker-control-unavailable", turnPrerequisite: HARNESS_TURN_PREREQUISITE });
+    expect(() => verifyTrustedBootstrapObservation(turned.receipts, turned.spawn)).not.toThrow();
+  }, 30_000);
+
+  test.skipIf(!NATIVE_RUN_STORE)("through the real launcher the broker mount reaches the runner: the turn passes the broker control and its weaker outcome is sealed", async () => {
+    let begun = 0;
+    const policy = { begin: () => { begun++; return { permitted: true as const }; } };
+    // The shim's harness process never speaks the route's wire: each permitted turn ends incomplete, and is retried and counted.
+    const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), audit: turnAudit, turnTimeoutMs: 500, auditSettleMs: 0 } });
+    let mounted = false;
+    const run = r.runner.runConfinedBootstrap.bind(r.runner);
+    r.runner.runConfinedBootstrap = (d, config, digest, open, mount) => {
+      mounted = typeof mount === "function";
+      return run(d, config, digest, open, mount);
+    };
+    const turned = await r.launcher.establish(asking(request(r, "turn-mounted")));
+    if (!turned.established) throw new Error(turned.reason);
+    expect(mounted).toBe(true);
+    expect(begun).toBe(3);
+    expect(carriedOutcome(turned).turnOutcome).toBe("failed:harness-turn-incomplete");
+    expect(carriedOutcome(turned).turnOutcomeDetail).toMatchObject({ state: "failed", failure: "harness-turn-incomplete" });
+    // The contract's `turnActions`: the actions the incomplete turn did not witness (here none of the six), beside the string.
+    expect(carriedOutcome(turned).turnActions).toEqual(["T1", "T2", "T3", "T4", "T5", "T6"]);
+    expect(turned.receipts.harnessStage).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program",
+      turnOutcome: "failed:harness-turn-incomplete", turnPrerequisite: HARNESS_TURN_PREREQUISITE });
+    // The detail is sealed with the rest of the bootstrap: the issuance's bootstrap digest covers the receipts that carry it.
+    expect(launcherIssuanceOf(turned)?.issuance.bootstrapDigest).toBe(evidenceDigest(turned.receipts));
+    expect(() => verifyTrustedBootstrapObservation(turned.receipts, turned.spawn)).not.toThrow();
+  }, 30_000);
+
+  // TURN-F2 (decision D12): a failed turn never hides behind the weaker value — a disqualifying outcome makes the real launcher refuse the route.
+  for (const [tag, outcome, event] of [
+    ["leak", "failed:harness-turn-leak", { outcome: "success" as const, processId: 4242 }],
+    ["unattributed", "failed:harness-turn-unattributed", { outcome: "failure" as const, processId: 4242 }],
+  ] as const) {
+    test.skipIf(!NATIVE_RUN_STORE)(`a turn that ends ${outcome} never yields an established worker: the launcher refuses the route`, async () => {
+      let begun = 0;
+      const policy = { begin: () => { begun++; return { permitted: true as const }; } };
+      let sentinel: string | undefined;
+      // The audit source reports one record on the bootstrap sentinel inside the turn window: an OS success (a leak), or a
+      // denial from a process outside the turn's job (unattributed). Either fails the turn at once, before any retry.
+      const audit = { ...turnAudit, auditTargets: (paths: readonly string[]) => { sentinel = paths[0]; return () => {}; },
+        read: (window: { from: string; to: string }) => [{ eventId: 4656 as const, recordId: "f2-" + tag, processId: event.processId,
+          timeCreated: new Date((Date.parse(window.from) + Date.parse(window.to)) / 2).toISOString(), subjectSid: "S-1-5-21-0-0-0-4242",
+          objectName: sentinel!, accessMask: 0x2, outcome: event.outcome, digest: evidenceDigest("f2-" + tag) }] };
+      const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), audit, turnTimeoutMs: 500, auditSettleMs: 0 } });
+      let carried: unknown;
+      const run = r.runner.runConfinedBootstrap.bind(r.runner);
+      r.runner.runConfinedBootstrap = async (d, config, digest, open, mount) => {
+        const raw = await run(d, config, digest, open, mount);
+        carried = (raw.trusted!.stages.harness.harness as unknown as HarnessTurnOutcomeFields).turnOutcome;
+        return raw;
+      };
+      const result = await r.launcher.establish(asking(request(r, "turn-f2-" + tag)));
+      expect(carried).toBe(outcome);
+      expect(begun).toBe(1);
+      expect(result).toMatchObject({ established: false, reason: expect.stringContaining("disqualifies the route: " + outcome) });
+      expect(launcherIssuanceOf(result as never)).toBeUndefined();
+    }, 30_000);
+  }
 });
 
 // Round 24: the creator's release is awaited by the launcher and never blocks the event loop;

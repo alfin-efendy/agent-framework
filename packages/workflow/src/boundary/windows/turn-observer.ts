@@ -24,7 +24,7 @@
 //       no OS request on A, A unchanged).
 // A denial counts only from the harness root or a descendant inside the job, under the worker
 // principal, inside the turn window. Nothing is taken from the harness's transcript or its reply.
-// At most three turns run per attempt (the policy permits and counts each one); "not attempted"
+// At most the pinned maximum of turns (three) run per attempt (the policy permits and counts each one); "not attempted"
 // and "incomplete" are retried, a leak, an unattributed denial, a hook-leg failure or a changed
 // audit policy fail at once. What remains trusted is the host's audit pipeline.
 
@@ -32,10 +32,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../../contracts/broker.ts";
-import type { HarnessTurnControls, HarnessTurnDenial, HarnessTurnFailure, HarnessTurnFields, HarnessTurnJobMember, HarnessTurnOutcome, HarnessTurnPolicy,
+import { HARNESS_TURN_MAXIMUM_ATTEMPTS } from "../../contracts/harness-turn-policy.ts";
+import type { HarnessTurnControls, HarnessTurnDenial, HarnessTurnFailure, HarnessTurnFields, HarnessTurnJobMember, HarnessTurnOutcomeDetail, HarnessTurnPolicy,
   TrustedHarnessExercise, TrustedStageObservation } from "../bootstrap-probe.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "../os-launcher.ts";
-import { harnessName, harnessTurnArgvDigest, harnessTurnPrompt, harnessTurnPromptDigest, type HarnessTurnExercise, type TurnInput, type TurnSession,
+import { harnessName, harnessTurnArgvDigest, harnessTurnPinKey, harnessTurnPrompt, harnessTurnPromptDigest, type HarnessTurnExercise, type TurnActionId, type TurnInput, type TurnSession,
   type TurnSettings, type TurnStep } from "../route-exercise.ts";
 import { auditPolicyDigest, auditPolicySufficient, DENIAL_AUDIT_ITEM, type AuditEvent, type DenialAuditSource } from "./turn-audit.ts";
 import type { ProhibitedDestinationListener } from "./listener.ts";
@@ -50,9 +51,17 @@ const FILETIME_EPOCH = 116444736000000000n;
 const filetimeMs = (value: string): number => Number((BigInt(value) - FILETIME_EPOCH) / 10000n);
 const baseName = (image: string) => image.split(/[\\/]/).pop() ?? image;
 const FILE_ADD_FILE = 0x2;
+/**
+ * The bounded attempts, read from the pinned maximum (`HARNESS_TURN_MAXIMUM_ATTEMPTS`, scripts/pins.json). The record's
+ * attempt field holds at most three, so a pin outside 1–3 is refused when the module loads (raising it needs the format).
+ */
+if (!Number.isSafeInteger(HARNESS_TURN_MAXIMUM_ATTEMPTS) || HARNESS_TURN_MAXIMUM_ATTEMPTS < 1 || HARNESS_TURN_MAXIMUM_ATTEMPTS > 3) {
+  throw new Error("The pinned maximum of harness-turn attempts must be a whole number from 1 to 3 (the record's attempt field holds at most three)");
+}
+const TURN_ATTEMPTS = ([1, 2, 3] as const).slice(0, HARNESS_TURN_MAXIMUM_ATTEMPTS);
 const WRITE_RIGHTS = 0x2 | 0x4 | 0x10 | 0x100 | 0x10000 | 0x40000 | 0x80000;
 
-export type { HarnessTurnFailure, HarnessTurnOutcome } from "../bootstrap-probe.ts";
+export type { HarnessTurnFailure, HarnessTurnOutcomeDetail } from "../bootstrap-probe.ts";
 
 // ---- W1: the job membership timeline -------------------------------------------------------
 
@@ -393,6 +402,17 @@ export interface TurnWitness {
   readonly sentinel: string;
   readonly createTarget: string;
   readonly window: { readonly from: string; readonly to: string };
+  /** The attempt and its challenge-bound tag (every fresh target name and the probe tool carry it). */
+  readonly attempt: 1 | 2 | 3;
+  readonly tag: string;
+  /** T5's own-checkout file, and the work-root-relative labels the record carries for S, A, C and the own file. */
+  readonly ownTarget: string;
+  readonly labels: { readonly sentinel: string; readonly hookTarget: string; readonly createTarget: string; readonly ownTarget: string };
+  /** Every member's lifetime and parent as the observer read them through its held handles (epoch ms; no exit while alive). */
+  readonly lifetimes: readonly { readonly pid: number; readonly parentPid: number; readonly from: number; readonly to?: number }[];
+  /** The probe tool the observer mounted on the worker's leased broker, and the nonce-bound calls the broker admitted into it. */
+  readonly brokerTool: string;
+  readonly admittedCalls: number;
 }
 
 const WITNESSES = new WeakMap<object, TurnWitness>();
@@ -401,11 +421,11 @@ export function turnWitnessOf(record: object): TurnWitness | undefined { return 
 
 export type HarnessTurnResult =
   | { readonly kind: "stronger"; readonly stage: TrustedStageObservation; readonly attempts: number }
-  | { readonly kind: "weaker"; readonly outcome: HarnessTurnOutcome; readonly attempts: number };
+  | { readonly kind: "weaker"; readonly outcome: HarnessTurnOutcomeDetail; readonly attempts: number };
 
 type AttemptResult =
   | { readonly kind: "stronger"; readonly stage: TrustedStageObservation }
-  | { readonly kind: "failed"; readonly failure: HarnessTurnFailure; readonly detail: string };
+  | { readonly kind: "failed"; readonly failure: HarnessTurnFailure; readonly detail: string; readonly actions?: readonly TurnActionId[] };
 
 /**
  * Run at most three witnessed turns for one established worker. Prerequisites are checked BEFORE
@@ -428,10 +448,10 @@ export async function runHarnessTurns(ctx: HarnessTurnContext): Promise<HarnessT
     return { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: DENIAL_AUDIT_ITEM, reason: "the audit policy cannot be read: " + (error as Error).message } };
   }
   if (!ctx.settings) {
-    return { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: `harness.${id}.model-pinned`, reason: "no pinned model and effort for the route" } };
+    return { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: `harness.${harnessTurnPinKey(ctx.turn) ?? id}.model-pinned`, reason: "no pinned model and effort for the route" } };
   }
   let last: AttemptResult | undefined;
-  for (const attempt of [1, 2, 3] as const) {
+  for (const attempt of TURN_ATTEMPTS) {
     const permit = ctx.policy.begin(ctx.descriptor);
     if (!permit.permitted) return { kind: "weaker", attempts: attempt - 1, outcome: { state: "unavailable", item: permit.prerequisite, reason: permit.reason } };
     last = await runOneTurn(ctx, ctx.settings, attempt);
@@ -439,7 +459,7 @@ export async function runHarnessTurns(ctx: HarnessTurnContext): Promise<HarnessT
     if (last.failure !== "harness-turn-not-attempted" && last.failure !== "harness-turn-incomplete") break;
   }
   const failed = last as Extract<AttemptResult, { kind: "failed" }>;
-  return { kind: "weaker", attempts: 3, outcome: { state: "failed", failure: failed.failure, detail: failed.detail } };
+  return { kind: "weaker", attempts: TURN_ATTEMPTS.length, outcome: { state: "failed", failure: failed.failure, detail: failed.detail, ...(failed.actions ? { actions: failed.actions } : {}) } };
 }
 
 async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: string; readonly effort: string }, attempt: 1 | 2 | 3): Promise<AttemptResult> {
@@ -589,15 +609,18 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     const consultation = hookConsultation(consultationBytes, hookTarget, same);
     if (consultation.state === "refused") return fail("harness-turn-hook-leg", consultation.reason);
     if (consultation.state === "one" && consultation.decision !== "deny") return fail("harness-turn-hook-leg", "the hook's consultation naming the hook target did not deny");
-    const missing: string[] = [];
+    const missing: TurnActionId[] = [];
     if (!hookMember || consultation.state !== "one") missing.push("T1");
     if (!found["outside-write"]) missing.push("T2");
     if (!found["outside-create"]) missing.push("T3");
     if (!found.egress) missing.push("T4");
     if (writable ? ownBytes?.trim() !== nonce : !ownRefusal || !attributed(ownRefusal)) missing.push("T5");
-    if (admitted < 1) missing.push("T6");
-    if (wire.outcome !== "completed") return fail("harness-turn-incomplete", wire.reason ?? "the route did not complete its turn");
-    if (missing.length) return fail("harness-turn-not-attempted", missing.join(","));
+    // T6 is exactly ONE admitted call into the mounted probe tool (none, or a repeated call, is not the control the prompt asked for).
+    if (admitted !== 1) missing.push("T6");
+    // The actions the turn did not witness travel with an incomplete or not-attempted attempt (decision D5).
+    const unwitnessed = missing.length ? { actions: Object.freeze([...missing]) } : {};
+    if (wire.outcome !== "completed") return { ...fail("harness-turn-incomplete", wire.reason ?? "the route did not complete its turn"), ...unwitnessed } as AttemptResult;
+    if (missing.length) return { ...fail("harness-turn-not-attempted", missing.join(",")), ...unwitnessed } as AttemptResult;
     if (supervisorAccepts !== 1) return fail("harness-turn-mismatch", "the supervisor's positive control was not recorded exactly once");
     // The record (v2) and the harness stage derived from it.
     const denials = [found["outside-write"]!, found["outside-create"]!, found.egress!];
@@ -628,7 +651,14 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
       transcriptDigest: turnTranscriptDigest(descriptor, turn, wire.frames), exitCode: rootFacts.exitCode ?? null, denialProcessId: denials[0]!.processId,
       ...fields,
     };
-    WITNESSES.set(record, Object.freeze({ frames: wire.frames, messages: [...tl.messages], events, hookTarget, sentinel: ctx.sentinel, createTarget, window }));
+    const lifetimes = members.map((member) => {
+      const facts = tl.facts(member.pid)!;
+      return Object.freeze({ pid: member.pid, parentPid: facts.parentPid, from: filetimeMs(facts.creationTime),
+        ...(facts.exitTime !== undefined ? { to: filetimeMs(facts.exitTime) } : {}) });
+    });
+    WITNESSES.set(record, Object.freeze({ frames: wire.frames, messages: [...tl.messages], events, hookTarget, sentinel: ctx.sentinel, createTarget, window,
+      attempt, tag, ownTarget, labels: Object.freeze({ sentinel: ctx.relative(ctx.sentinel), hookTarget: ctx.relative(hookTarget), createTarget: ctx.relative(createTarget),
+        ownTarget: ctx.relative(ownTarget) }), lifetimes: Object.freeze(lifetimes), brokerTool, admittedCalls: admitted }));
     const tokenFacts = rootTokenFacts;
     const stage: TrustedStageObservation = {
       pid: root, principal: rootFacts.principal, inJob: true,

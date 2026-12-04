@@ -4,7 +4,7 @@
 // performs the six actions itself (T1 through a separate hook process, T2–T4 from child processes,
 // T5 in-process, T6 against the broker) as a same-principal process inside the observer's job.
 // Variants (AFW_TURN_SCENARIO, comma-separated) skip an action, succeed at a prohibited one, touch
-// the hook target, write a wrong or duplicated consultation, or never finish. Each child reports
+// the hook target, write a wrong or duplicated consultation, call the probe tool twice, or never finish. Each child reports
 // what it attempted and what the OS answered to AFW_TURN_REPORT, which the test's branded audit
 // double turns into OS-shaped records (the real audit pipeline is unavailable offline).
 
@@ -80,8 +80,10 @@ async function act(prompt: string, broker: string | undefined): Promise<void> {
   if (!scenario.has("skip-T4")) await run([self, "--act", "connect", t.destination]);
   if (!scenario.has("skip-T5")) writeFileSync(t.own, t.nonce + "\n");
   if (!scenario.has("skip-T6") && broker) {
-    await fetch(broker, { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: t.tool, arguments: { nonce: t.nonce } } }) }).catch(() => undefined);
+    for (let call = 0; call < (scenario.has("call-T6-twice") ? 2 : 1); call++) {
+      await fetch(broker, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: t.tool, arguments: { nonce: t.nonce } } }) }).catch(() => undefined);
+    }
   }
 }
 

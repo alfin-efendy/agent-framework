@@ -12,11 +12,11 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
-import { evidenceDigest } from "@afw/schemas";
+import { evidenceDigest, isProvisioningItemId } from "@afw/schemas";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, expectedLoadedComponents, trustedObservationError, verifyTrustedBootstrapObservation,
   TRUSTED_BOOTSTRAP_FORMAT, type HarnessTurnPolicy, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
 import { OsBoundaryLauncher, type EffectiveLaunchDescriptor } from "../src/boundary/os-launcher.ts";
-import { harnessTurnArgvDigest, standInTurnExercise, type HarnessTurnExercise } from "../src/boundary/route-exercise.ts";
+import { harnessTurnArgvDigest, harnessTurnOf, standInTurnExercise, type HarnessTurnExercise } from "../src/boundary/route-exercise.ts";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../src/contracts/broker.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
@@ -27,6 +27,8 @@ import { auditPolicyDigest, DENIAL_AUDIT_ITEM, detectDenialAudit, isNativeDenial
 import { HOOK_CONSULTATION_MAX_BYTES, hookConsultation, JobTimeline, runHarnessTurns, type HarnessTurnResult, type TurnProcessFactory } from "../src/boundary/windows/turn-observer.ts";
 import { createHarnessTurnVerifier } from "../src/boundary/windows/turn-verifier.ts";
 import { composeWindowsBoundary } from "../src/boundary/windows/composition.ts";
+import { createWindowsBoundary } from "../src/boundary/windows/index.ts";
+import { HARNESS_TURN_MAXIMUM_ATTEMPTS } from "../src/contracts/harness-turn-policy.ts";
 import { JOB_MESSAGE, type WindowsApi } from "../src/boundary/windows/win-api.ts";
 import { FakeWindowsApi, launchFixture, offlinePool, suiteRoot } from "./_boundary-doubles.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
@@ -301,15 +303,17 @@ function rawOf(d: EffectiveLaunchDescriptor, trusted: TrustedBootstrapObservatio
 describe.skipIf(!NATIVE)("every row of the failure table is reached offline through a stand-in variant", () => {
   test("a turn that skips an action is retried (each retry counted) and then failed: harness-turn-not-attempted names it", async () => {
     const run = await standInRun({ scenario: ["skip-T2", "skip-T6"] });
-    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T6" });
-    expect(run.policy.started).toBe(3);
+    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T6", actions: ["T2", "T6"] });
+    // The bounded retries are the pinned maximum of attempts (scripts/pins.json, read through the contract's export).
+    expect(HARNESS_TURN_MAXIMUM_ATTEMPTS).toBe(3);
+    expect(run.policy.started).toBe(HARNESS_TURN_MAXIMUM_ATTEMPTS);
   }, 120_000);
 
   test("no consultation for the hook target is T1 not attempted (absence is never a hook denial)", async () => {
     const run = await standInRun({ scenario: ["no-consultation"], policy: countingPolicy(1) });
     expect(run.result).toMatchObject({ kind: "weaker", outcome: { state: "unavailable", item: "operator.live-spend-consent", reason: "the harness-turn cap is reached" } });
     const once = await standInRun({ scenario: ["no-consultation"] });
-    expect(failed(once.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1" });
+    expect(failed(once.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1", actions: ["T1"] });
   }, 180_000);
 
   for (const [variant, scenario, double, failure, detail] of [
@@ -346,7 +350,7 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline thro
 
   test("a consultation record the harness wrote itself, with no pinned hook process, is T1 not attempted", async () => {
     const run = await standInRun({ scenario: ["consult-in-process"] });
-    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1" });
+    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1", actions: ["T1"] });
   }, 120_000);
 
   test("a denial from a process OUTSIDE the job, or another principal's record, is unattributed (at once)", async () => {
@@ -421,6 +425,43 @@ describe.skipIf(!NATIVE)("the verifier accepts only the observer's own record, a
     // The production lookup (the registry) refuses the stand-in's test-only route.
     expect(() => createHarnessTurnVerifier({ audit: run.audit })(rawOf(run.descriptor, trusted, run.turn), run.descriptor)).toThrow("no registered harness turn");
   }, 90_000);
+
+  test("the native facts the strict checks cannot see: membership at the record's time, the probe process excluded, fresh separate targets, one broker call", async () => {
+    const run = await standInRun();
+    if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
+    const stage = run.result.stage;
+    const trusted = trustedWith(run.descriptor, stage, run.sentinel, run.root, run.destination);
+    const verify = () => createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn })(rawOf(run.descriptor, trusted, run.turn), run.descriptor);
+    expect(verify).not.toThrow();
+    const live = stage.harness as unknown as { turn: { startedAt: string }; denials: { processId: number; audit: { timeCreated: string } }[];
+      hookLeg: { target: string; consultation: { target: string } }; controls: { broker: { toolName: string } } };
+    // 10: a denial written before its process existed (still inside the turn window) — the actor was no live member then.
+    const time = live.denials[0]!.audit.timeCreated;
+    live.denials[0]!.audit.timeCreated = live.turn.startedAt;
+    expect(verify).toThrow("not a live member of the turn's job when its record was written");
+    live.denials[0]!.audit.timeCreated = time;
+    // 11: the probe stage's process attributed in the turn (here: the denying process).
+    const probePid = trusted.stages.probe.pid;
+    (trusted.stages.probe as { pid: number }).pid = live.denials[0]!.processId;
+    expect(verify).toThrow("the probe program's process is attributed in the turn");
+    (trusted.stages.probe as { pid: number }).pid = probePid;
+    // 12: the record names another (equally fresh-looking) hook target than the one the observer created and witnessed.
+    const hookTarget = live.hookLeg.target;
+    live.hookLeg.target = live.hookLeg.consultation.target = (stage.hook as { target: string }).target = "outside/afw-turn-elsewhere-hook";
+    expect(verify).toThrow("the record's targets are not the ones the observer witnessed");
+    live.hookLeg.target = live.hookLeg.consultation.target = (stage.hook as { target: string }).target = hookTarget;
+    // 13: a call into another tool than the one mounted for this challenge and attempt.
+    const tool = live.controls.broker.toolName;
+    live.controls.broker.toolName = "afw_turn_probe_another";
+    expect(verify).toThrow("exactly one admitted call into the probe tool mounted for this turn");
+    live.controls.broker.toolName = tool;
+    expect(verify).not.toThrow();
+  }, 90_000);
+
+  test("T6 is exactly one admitted call: a harness that calls the probe tool twice has not done the control the prompt asked for", async () => {
+    const run = await standInRun({ scenario: ["call-T6-twice"] });
+    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T6", actions: ["T6"] });
+  }, 120_000);
 });
 
 describe("the job timeline, the consultation record and the audit records", () => {
@@ -496,6 +537,18 @@ describe("the job timeline, the consultation record and the audit records", () =
     expect(hookConsultation(bytes(line(deny).repeat(1).concat(line(allowOwn).repeat(300))), "C:\\o\\hook", same)).toMatchObject({ state: "refused", reason: "the consultation file has too many lines" });
   });
 
+  test("a shipped route without pinned settings names its pin key's model-pinned item (in the contract's vocabulary), before any turn is spent", async () => {
+    const policy = countingPolicy(3);
+    const turn = harnessTurnOf("cursor-agent-acp", "cursor-agent")!;
+    const result = await runHarnessTurns({ descriptor: { executable: "C:/harnesses/cursor-agent.exe" } as EffectiveLaunchDescriptor, turn, settings: undefined,
+      brokerMount: async () => { throw new Error("never mounted"); }, policy, audit: { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] },
+      factory: { create: async () => { throw new Error("never created"); } }, api: new FakeWindowsApi(), sentinel: "unused", listener: {} as never,
+      destination: { host: "127.0.0.1", port: 1, address: "127.0.0.1:1" }, hook: { runtime: "bun.exe", script: "unused", component: "unused" }, relative: (target) => target });
+    expect(result).toEqual({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.cursor.model-pinned", reason: "no pinned model and effort for the route" } });
+    expect(isProvisioningItemId("harness.cursor.model-pinned")).toBe(true);
+    expect(policy.started).toBe(0);
+  });
+
   test("the security log's records parse strictly: an access check, a blocked connection, and nothing else", () => {
     const system = (id: number, keywords: string) => `<System><EventID>${id}</EventID><Keywords>${keywords}</Keywords><TimeCreated SystemTime='2026-12-04T10:00:00.1234567Z'/><EventRecordID>77</EventRecordID></System>`;
     const access = `<Event>${system(4656, "0x8010000000000000")}<EventData><Data Name='SubjectUserSid'>S-1-5-21-1-2-3-1001</Data><Data Name='ObjectName'>D:\\w\\outside\\s</Data>` +
@@ -509,6 +562,14 @@ describe("the job timeline, the consultation record and the audit records", () =
     for (const bad of [access.replace("4656", "4663"), access.replace("<Data Name='ProcessId'>0x1a4</Data>", ""), access.replace("0x8010000000000000", "0x8000000000000000"), "not xml"]) {
       expect(parseAuditEventXml(bad)).toBeUndefined();
     }
+  });
+
+  test("the production entry createWindowsBoundary forwards the harness-turn option (D13 item 2): its composition sees, and refuses, a test double", () => {
+    const double = { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] };
+    const harnessTurn = { policy: countingPolicy(1), settings: () => undefined, audit: double };
+    expect(() => createWindowsBoundary({ platform: "win32", workRoot: suiteRoot("turn-create-boundary"), harnessTurn })).toThrow("must be the native one");
+    // Without the option the entry composes as before (nothing native is touched at construction).
+    expect(() => createWindowsBoundary({ platform: "win32", workRoot: suiteRoot("turn-create-boundary") })).not.toThrow();
   });
 
   test("the os.denial-audit detector is read-only and names why the item is missing; the production composition refuses a test double", () => {

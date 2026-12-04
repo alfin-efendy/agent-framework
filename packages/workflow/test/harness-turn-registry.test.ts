@@ -10,10 +10,11 @@ import { createHash } from "node:crypto";
 import {
   HARNESS_TURN_PROMPT_DIGEST, HARNESS_TURN_PROMPT_TEMPLATE, HARNESS_TURN_PROMPT_TEMPLATE_ID, STAND_IN_HARNESS, TEST_ONLY_TURN_ROUTE_PREFIX, TURN_ACTIONS,
   harnessTurnArgvDigest, harnessTurnExercises, harnessTurnOf, harnessTurnPrompt, harnessTurnPromptDigest, isTestOnlyTurnRoute, registeredExerciseKinds,
-  routeExercises, standInTurnExercise, turnCoverageError,
+  routeExercises, standInTurnExercise, turnCoverageError, harnessTurnPinKey,
   type HarnessTurnExercise, type TurnInput, type TurnProgress, type TurnSession, type TurnSettings, type TurnStep, type TurnTargets,
 } from "../src/boundary/route-exercise.ts";
 import { canonicalExerciseKind } from "../src/boundary/bootstrap-probe.ts";
+import { isProvisioningItemId } from "@afw/schemas";
 import { productionRouteLaunches } from "../src/daemon.ts";
 
 const ROOT = process.platform === "win32" ? "C:\\afw-scratch" : "/afw-scratch";
@@ -106,6 +107,19 @@ describe("every shipped route has exactly one harness-turn exercise (Round D, re
     expect(routeExercises()).toHaveLength(19);
     expect(routeExercises().some((exercise) => (exercise.kind as string) === "harness-turn")).toBe(false);
     expect([...registeredExerciseKinds()].sort()).toEqual(["diagnostic", "harness-turn", "protocol-handshake"]);
+  });
+
+  test("every shipped turn has a pin key, so its per-harness item (`harness.<id>.model-pinned`) is in the contract's closed vocabulary", () => {
+    for (const turn of harnessTurnExercises()) {
+      const key = harnessTurnPinKey(turn);
+      expect(key, turn.id).toBeDefined();
+      expect(isProvisioningItemId(`harness.${key}.model-pinned`), turn.id).toBe(true);
+    }
+    expect(harnessTurnPinKey(turnOf("cursor-agent-acp", "cursor-agent"))).toBe("cursor");
+    expect(harnessTurnPinKey(turnOf("claude-agent-acp", "claude-agent-acp"))).toBe("claude");
+    expect(harnessTurnPinKey(turnOf("pi acp", "pi"))).toBe("pi");
+    // The stand-in has none (its items never reach the launcher: the production launcher refuses its route).
+    expect(harnessTurnPinKey(standInTurnExercise("stdio-jsonl"))).toBeUndefined();
   });
 
   test("the test-only stand-in route is never answered by the production registry", () => {

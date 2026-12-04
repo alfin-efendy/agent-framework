@@ -45,6 +45,7 @@
 
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
+import { ACP_PEER_HARNESS, HARNESS_IDS, type HarnessId } from "@afw/schemas";
 
 type Frame = Record<string, unknown>;
 const object = (value: unknown): Frame | undefined =>
@@ -903,6 +904,16 @@ const TURNS: readonly HarnessTurnExercise[] = Object.freeze([
 
 const turnsByKey = new Map<string, HarnessTurnExercise>(TURNS.map((turn) => [JSON.stringify([turn.route, turn.harness]), turn]));
 if (turnsByKey.size !== TURNS.length) throw new Error("two harness-turn exercises share one launch route and executable");
+
+/**
+ * The pin key (the contract's harness id) of a turn: its harness when that is a harness id, else
+ * the covered ACP peer its route names (`ACP_PEER_HARNESS`). Undefined for the test-only stand-in.
+ * The per-harness provisioning items of a turn (`harness.<id>.model-pinned`) are named by it.
+ */
+export function harnessTurnPinKey(turn: Pick<HarnessTurnExercise, "harness" | "route">): HarnessId | undefined {
+  if ((HARNESS_IDS as readonly string[]).includes(turn.harness)) return turn.harness as HarnessId;
+  return Object.hasOwn(ACP_PEER_HARNESS, turn.route) ? ACP_PEER_HARNESS[turn.route] : undefined;
+}
 
 /** The prefix of the test-only route ids the production turn registry never answers. */
 export const TEST_ONLY_TURN_ROUTE_PREFIX = "afw-test-only:";

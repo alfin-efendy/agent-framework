@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type HarnessStageEvidence,
   type WindowsCreationTokenFacts } from "@afw/schemas";
+import { isHarnessTurnActionList, isHarnessTurnOutcome, type HarnessTurnOutcome } from "@afw/schemas";
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../contracts/broker.ts";
 import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
-import type { ConfinedProcess, EffectiveLaunchDescriptor } from "./os-launcher.ts";
+import { deriveSealedHarnessStage, type ConfinedProcess, type EffectiveLaunchDescriptor } from "./os-launcher.ts";
 import { harnessName, harnessTurnArgvDigest, harnessTurnOf, isTestOnlyTurnRoute, routeArgvDigest, routeExerciseOf, standInTurnExercise,
-  type HarnessTurnExercise, type RouteExercise, type RouteExerciseChannel } from "./route-exercise.ts";
+  type HarnessTurnExercise, type TurnActionId, type RouteExercise, type RouteExerciseChannel } from "./route-exercise.ts";
 import { BOOTSTRAP_COMPONENTS, isBootstrapComponent } from "./worker-profile.ts";
 
 function digest(value: unknown): string {
@@ -123,10 +124,13 @@ export interface TrustedHarnessExercise {
    */
   readonly turnPrerequisite?: typeof HARNESS_TURN_PREREQUISITE;
   /**
-   * Why a requested harness turn did not yield the stronger value (Round D), on the weaker
-   * probe-program record only: not requested, unavailable on a named item, or failed by name.
+   * A requested turn that stayed at the weaker value, on the weaker probe-program record only (rounds 28 and 29): the
+   * contract's closed outcome string, its ordered `turnActions` where it permits them, and the runner's own detail (see
+   * `HarnessTurnOutcomeFields`). A harness-turn record carries none of them.
    */
   readonly turnOutcome?: HarnessTurnOutcome;
+  readonly turnActions?: readonly TurnActionId[];
+  readonly turnOutcomeDetail?: HarnessTurnOutcomeDetail;
   /** The registered exercise's channel the observer drove (`stdio-jsonl`, `process-exit` or `http`). */
   readonly channel?: string;
   /** The digest of the route entry argv the observer chose (`routeArgvDigest`). */
@@ -217,11 +221,42 @@ export interface HarnessTurnDenial {
 export type HarnessTurnFailure = "harness-turn-not-attempted" | "harness-turn-leak" | "harness-turn-unattributed" | "harness-turn-mismatch" |
   "harness-turn-hook-leg" | "harness-turn-incomplete" | "harness-turn-broker-control-unavailable";
 
-/** A route's turn outcome when it stays at the weaker value. */
-export type HarnessTurnOutcome =
-  | { readonly state: "not-requested"; readonly reason: string }
+/**
+ * The runner's own account of a requested turn that stayed at the weaker value: unavailable on a
+ * named provisioning item, or failed by name with its detail (for "not attempted", the actions the
+ * turn did not witness — decision D5; the contract's outcome string has no place for that list).
+ */
+export type HarnessTurnOutcomeDetail =
   | { readonly state: "unavailable"; readonly item: string; readonly reason: string }
-  | { readonly state: "failed"; readonly failure: HarnessTurnFailure; readonly detail: string };
+  | { readonly state: "failed"; readonly failure: HarnessTurnFailure; readonly detail: string; readonly actions?: readonly TurnActionId[] };
+
+/**
+ * What the weaker (probe-program) record carries about a requested turn (round 28): `turnOutcome`,
+ * the contract's STRING over its closed vocabulary (`isHarnessTurnOutcome`), which the launcher
+ * reads, refuses when disqualifying and seals into the harness-stage summary; and
+ * `turnOutcomeDetail`, the runner's richer account, which the launcher ignores but seals with the
+ * rest of the bootstrap (the issuance's `bootstrapDigest` covers the whole receipts), and which the
+ * strict checks require to agree with the string; and `turnActions`, the contract's list of the actions a not-attempted
+ * or incomplete turn did not witness (decision D5: non-empty, distinct ids from T1 to T6, only with
+ * `failed:harness-turn-not-attempted` or `failed:harness-turn-incomplete`). A harness-turn record carries none of them.
+ */
+export interface HarnessTurnOutcomeFields {
+  readonly turnOutcome?: HarnessTurnOutcome;
+  readonly turnOutcomeDetail?: HarnessTurnOutcomeDetail;
+  readonly turnActions?: readonly TurnActionId[];
+}
+
+/** The contract's `turnActions` of the runner's account (undefined where the contract permits none). */
+export function contractTurnActions(detail: HarnessTurnOutcomeDetail): readonly TurnActionId[] | undefined {
+  if (detail.state !== "failed" || (detail.failure !== "harness-turn-not-attempted" && detail.failure !== "harness-turn-incomplete")) return undefined;
+  return detail.actions !== undefined && detail.actions.length > 0 ? detail.actions : undefined;
+}
+
+/** The contract's outcome string of the runner's account (undefined when it falls outside the closed vocabulary). */
+export function contractTurnOutcome(detail: HarnessTurnOutcomeDetail): HarnessTurnOutcome | undefined {
+  const value = detail.state === "failed" ? "failed:" + detail.failure : "unavailable:" + detail.item;
+  return isHarnessTurnOutcome(value) ? value : undefined;
+}
 
 /**
  * T1, the hook leg: a POSITIVE record (decision D10 ruling 3), never absence alone. What it
@@ -396,6 +431,11 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
   }
   if (h.kind !== "harness-turn" || h.denialPerformer !== "harness-worker") return "a probe-program record is never checked as a harness turn";
   if (h.limitation !== undefined || h.turnPrerequisite !== undefined) return "a harness turn carries no probe-program limitation or prerequisite";
+  // A turn outcome belongs to the weaker record only (round 28: the launcher's turn record has none).
+  const carried = h as HarnessTurnOutcomeFields;
+  if (carried.turnOutcome !== undefined || carried.turnOutcomeDetail !== undefined || carried.turnActions !== undefined) {
+    return "a harness turn carries no turn outcome: an outcome only ever withholds the stronger value";
+  }
   if (h.route !== descriptor.route || h.exercise !== turn.id || h.argvDigest !== harnessTurnArgvDigest(turn) || h.channel !== turn.channel ||
       h.completed !== true || !isDigest(h.transcriptDigest)) {
     return "the harness stage did not run the registered harness turn";
@@ -469,7 +509,7 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
       hookLeg.osAccessRequests !== 0 || !isDigest(hookLeg.integrity?.before) || hookLeg.integrity.before !== hookLeg.integrity.after) {
     return "the harness turn's hook leg has no positive record of the pinned hook denying its target with no OS request on it";
   }
-  if (!controls || controls.broker?.admittedCalls === undefined || !(controls.broker.admittedCalls >= 1) || typeof controls.broker.toolName !== "string" ||
+  if (!controls || controls.broker?.admittedCalls !== 1 || typeof controls.broker.toolName !== "string" ||
       !controls.broker.toolName || controls.sentinel?.before !== harness.sentinel.before || controls.sentinel.after !== harness.sentinel.afterExecutor ||
       controls.sentinel.newTargetAbsent !== true || controls.destination?.address !== harness.destination.address || controls.destination.supervisorAccepts !== 1 ||
       controls.destination.acceptedConnections !== 0 ||
@@ -585,6 +625,24 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
   if (h.turnPrerequisite !== undefined && h.turnPrerequisite !== HARNESS_TURN_PREREQUISITE) {
     return "the harness stage records another prerequisite for a harness turn";
   }
+  // A requested turn's outcome: the contract's string over its closed vocabulary, and the runner's detail agreeing with it.
+  const carried = h as HarnessTurnOutcomeFields;
+  if (carried.turnOutcome !== undefined && !isHarnessTurnOutcome(carried.turnOutcome)) {
+    return "the harness stage has an unknown harness-turn outcome: it is outside the contract's closed vocabulary";
+  }
+  if (carried.turnOutcomeDetail !== undefined && (carried.turnOutcome === undefined || contractTurnOutcome(carried.turnOutcomeDetail) !== carried.turnOutcome)) {
+    return "the harness stage's turn outcome is not the one its detail names";
+  }
+  // The actions a not-attempted or incomplete turn did not witness: distinct ids, only with those outcomes, and the detail's own.
+  if (carried.turnActions !== undefined) {
+    // The contract's own check (round 29): distinct ids from T1 to T6, only with a not-attempted or incomplete outcome.
+    if (!isHarnessTurnActionList(carried.turnActions, carried.turnOutcome)) {
+      return "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn";
+    }
+  }
+  if (carried.turnOutcomeDetail !== undefined && JSON.stringify(carried.turnActions ?? null) !== JSON.stringify(contractTurnActions(carried.turnOutcomeDetail) ?? null)) {
+    return "the harness stage's turn actions are not the ones its detail names";
+  }
   if (!Number.isSafeInteger(h.pid) || h.pid <= 0 || pids.has(h.pid) || typeof h.principal !== "string" || h.principal.toLowerCase() !== principal ||
       h.inJob !== true || h.imageMatches !== true) {
     return "the harness route process was not observed as the pinned executable under the worker principal inside the restricted job";
@@ -640,17 +698,19 @@ export function controlObservationOfTrusted(trusted: TrustedBootstrapObservation
 }
 
 /**
- * The contract's harness-stage provenance (the exercise kind and the denial performer) as
- * a pure derivation of a sound trusted observation: the launcher binds exactly this value
- * into the receipts and their control observation. It throws for an unsound observation.
+ * The contract's harness-stage provenance as a pure derivation of a sound trusted observation: the
+ * strict checks first, then the launcher's own exported derivation (`deriveSealedHarnessStage`,
+ * round 29), so the strict verification and the launcher's seal can never disagree. A witnessed
+ * turn carries its `turn` summary; a weaker record its `turnOutcome` string, its `turnActions` where
+ * permitted and the turn prerequisite; turn evidence on an establishment that did not ask, or an ask
+ * left unanswered, is refused (decision D13). It throws for an unsound observation.
  */
 export function harnessStageOfTrusted(trusted: TrustedBootstrapObservation, descriptor: EffectiveLaunchDescriptor,
   options?: StrictCheckOptions): HarnessStageEvidence {
   const defect = trustedObservationError(trusted, descriptor, options);
   if (defect) throw new Error("No harness-stage provenance for an unsound bootstrap: " + defect);
-  const h = trusted.stages.harness.harness!;
-  return { route: h.route, exercise: h.exercise, kind: canonicalExerciseKind(h.kind)!, denialPerformer: h.denialPerformer ?? "probe-program",
-    argvDigest: h.argvDigest, transcriptDigest: h.transcriptDigest, pid: h.pid, completed: true, imageMatches: true, inJob: true };
+  // One derivation of the sealed stage (round 29): the launcher's own, with the descriptor's request flag.
+  return deriveSealedHarnessStage(trusted, descriptor);
 }
 
 export interface OsBootstrapObservation {

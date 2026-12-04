@@ -37,15 +37,15 @@ import { resolveWorkRoot } from "../../../../../scripts/env-bootstrap.ts";
 import { grantCanonicalString, type Grant } from "../../permissions/grant.ts";
 import type { BoundaryConfig } from "../../execution-boundary.ts";
 import {
-  bootstrapConfigDigest, canonicalExerciseKind, controlObservationOfTrusted, controlsFromTrusted, crossRunGrantDigest, ownAccessOf, trustedObservationError,
-  TRUSTED_BOOTSTRAP_FORMAT, TRUSTED_CROSS_RUN_FORMAT,
+  bootstrapConfigDigest, canonicalExerciseKind, contractTurnActions, contractTurnOutcome, controlObservationOfTrusted, controlsFromTrusted, crossRunGrantDigest, ownAccessOf,
+  trustedObservationError, TRUSTED_BOOTSTRAP_FORMAT, TRUSTED_CROSS_RUN_FORMAT, type HarnessTurnOutcomeFields,
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
   runStoreEntryDigest, type HarnessTurnPolicy, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type StrictCheckOptions,
   type TrustedBootstrapObservation, type TrustedStageObservation,
 } from "../bootstrap-probe.ts";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../../contracts/broker.ts";
-import type { DenialAuditSource } from "./turn-audit.ts";
-import { runHarnessTurns } from "./turn-observer.ts";
+import { DENIAL_AUDIT_ITEM, type DenialAuditSource } from "./turn-audit.ts";
+import { runHarnessTurns, type HarnessTurnResult } from "./turn-observer.ts";
 import { awaitLauncherGitAdminSeal, controlDirectoryIdentity, launcherIssuanceOf, type ConfinedProcess, type EffectiveLaunchDescriptor,
   type EstablishedConfinement, type GitAdminTrialObservation, type GitAdminTrustedObservation, type LauncherCrossRunObservation,
   type LauncherCrossRunObservedReply } from "../os-launcher.ts";
@@ -286,17 +286,26 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
       const staged = this.#creator.staged(spawn);
       let observed: TrustedBootstrapObservation = trusted;
       let checks: StrictCheckOptions | undefined;
-      const turn = harnessTurnOf(spawn.route, spawn.executable);
-      if (this.#turn && turn) {
+      // A turn runs ONLY for an establishment that asked for it (decision D13): without the ask the runner consults no
+      // policy, starts no harness, creates no target, requests no audit entry and records no outcome.
+      if (spawn.harnessTurnRequested === true) {
+        const turn = harnessTurnOf(spawn.route, spawn.executable);
+        if (!turn) throw new Error("Confined bootstrap control failed: the requested harness turn has no registered turn for the selected route");
         const address = destination.host.includes(":") ? `[${destination.host}]:${destination.port}` : `${destination.host}:${destination.port}`;
-        const result = await runHarnessTurns({
-          descriptor: spawn, turn, settings: this.#turn.settings(spawn), brokerMount, policy: this.#turn.policy, audit: this.#turn.audit,
+        const composed = this.#turn;
+        // An ask on a runner without a composed turn is answered honestly: the turn's audit reader is composed only when
+        // os.denial-audit is present.
+        const result: HarnessTurnResult = !composed
+          ? { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: DENIAL_AUDIT_ITEM,
+            reason: "no witnessed harness turn is composed on this runner (its audit reader needs os.denial-audit)" } }
+          : await runHarnessTurns({
+          descriptor: spawn, turn, settings: composed.settings(spawn), brokerMount, policy: composed.policy, audit: composed.audit,
           factory: { create: (argv, attempt, environment) => this.#creator.turn(spawn, argv, attempt, environment) },
           api: this.#api, sentinel, listener, destination: { host: destination.host, port: destination.port, address },
           hook: { runtime: path.basename(this.#creator.runtimeExecutable()), script: staged.hook, component: HOOK_COMPONENT + "@" + staged.hookDigest },
           relative: (target) => this.#relative(target), tokenFacts: (pid, job) => this.#api.processTokenFacts(pid, [job]),
-          ...(this.#turn.turnTimeoutMs !== undefined ? { turnTimeoutMs: this.#turn.turnTimeoutMs } : {}),
-          ...(this.#turn.auditSettleMs !== undefined ? { auditSettleMs: this.#turn.auditSettleMs } : {}),
+          ...(composed.turnTimeoutMs !== undefined ? { turnTimeoutMs: composed.turnTimeoutMs } : {}),
+          ...(composed.auditSettleMs !== undefined ? { auditSettleMs: composed.auditSettleMs } : {}),
         });
         if (result.kind === "stronger") {
           observed = { ...trusted, stages: { probe, harness: result.stage } };
@@ -304,7 +313,13 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
           const turnDefect = trustedObservationError(observed, spawn, checks);
           if (turnDefect) throw new Error("Confined bootstrap control failed: " + turnDefect);
         } else {
-          observed = { ...trusted, stages: { probe, harness: { ...harness, harness: { ...harness.harness!, turnOutcome: result.outcome } } } };
+          // The weaker record carries the contract's outcome string (the launcher reads it, refuses a disqualifying one
+          // and seals it) and the runner's own detail beside it (the launcher ignores it; the bootstrap digest covers it).
+          const turnOutcome = contractTurnOutcome(result.outcome);
+          if (turnOutcome === undefined) throw new Error("Confined bootstrap control failed: the harness turn's outcome falls outside the contract's vocabulary");
+          const turnActions = contractTurnActions(result.outcome);
+          const carried: HarnessTurnOutcomeFields = { turnOutcome, turnOutcomeDetail: result.outcome, ...(turnActions ? { turnActions } : {}) };
+          observed = { ...trusted, stages: { probe, harness: { ...harness, harness: { ...harness.harness!, ...carried } } } };
         }
       }
       return {

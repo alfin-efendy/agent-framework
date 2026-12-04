@@ -7,13 +7,13 @@
 // descriptor's tuple. Without it nothing changes (the existing probe-program suites run unchanged).
 
 import { expect, test } from "bun:test";
-import { evidenceDigest } from "@afw/schemas";
+import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION } from "@afw/schemas";
 import {
-  bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, expectedLoadedComponents, harnessStageOfTrusted, trustedObservationError,
+  bootstrapConfigDigest, contractTurnActions, contractTurnOutcome, controlObservationOfTrusted, controlsFromTrusted, expectedLoadedComponents, harnessStageOfTrusted, trustedObservationError,
   verifyTrustedBootstrapObservation, TRUSTED_BOOTSTRAP_FORMAT,
 } from "../src/boundary/bootstrap-probe.ts";
 import { harnessTurnArgvDigest, harnessTurnOf, routeArgvDigest, routeExerciseOf, standInTurnExercise, type HarnessTurnExercise } from "../src/boundary/route-exercise.ts";
-import { OsBoundaryLauncher, type EffectiveLaunchDescriptor } from "../src/boundary/os-launcher.ts";
+import { deriveSealedHarnessStage, OsBoundaryLauncher, type EffectiveLaunchDescriptor } from "../src/boundary/os-launcher.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import { launchFixture, offlinePool, suiteRoot } from "./_boundary-doubles.ts";
@@ -28,15 +28,15 @@ const CREATE_TARGET = "worktrees/__turn-new__";
 const OWN = "worktrees/own-turn";
 const DESTINATION = "198.51.100.7:443";
 
-/** One real descriptor, captured from the launcher for (route, executable). */
-async function descriptorFor(route: string, executable: string): Promise<EffectiveLaunchDescriptor> {
+/** One real descriptor, captured from the launcher for (route, executable), asking for the witnessed turn unless `ask` is false (D13). */
+async function descriptorFor(route: string, executable: string, ask = true): Promise<EffectiveLaunchDescriptor> {
   const config: BoundaryConfig = { grant: workspaceWriteGrant(), workerAccount: "worker", worktreePath: suiteRoot("turn-checks-checkout"),
     brokerEndpoint: "127.0.0.1:52001", jobObject: "worker" };
   const r = launchFixture("turn-checks-" + route.replace(/[^a-z]/gi, ""), config);
   let captured: EffectiveLaunchDescriptor | undefined;
   const launcher = new OsBoundaryLauncher({ platform: "win32", identitySource: offlinePool(["turn-account"], undefined, () => PRINCIPAL.toLowerCase()),
     applier: new CountingApplier(), bootstrapRunner: { provisioning: "capture", async runConfinedBootstrap(d) { captured = d; throw new Error("captured"); } } });
-  await launcher.establish({ ...r, route, executable, executableRevision: "sha-256:" + "e".repeat(64) });
+  await launcher.establish({ ...r, route, executable, executableRevision: "sha-256:" + "e".repeat(64), ...(ask ? { harnessTurn: "request" as const } : {}) });
   r.broker.close();
   if (!captured) throw new Error("no descriptor captured");
   return captured;
@@ -114,6 +114,8 @@ function rawOf(d: EffectiveLaunchDescriptor, trusted: never, turn?: HarnessTurnE
 }
 
 const d = await descriptorFor("app-server", "codex");
+/** The same route for an establishment that did not ask for a turn (the launcher copies no request flag). */
+const dPlain = await descriptorFor("app-server", "codex", false);
 const turn = harnessTurnOf("app-server", "codex")!;
 const sound = trustedOf(d, turnStage(d, turn));
 
@@ -140,6 +142,95 @@ test("both wrong pairings are refused by name: a turn record without the option,
   expect(trustedObservationError(probeProgram, d)).toBeUndefined(); // unchanged without the option
   expect(trustedObservationError(probeProgram, d, { turn })).toBe("a probe-program record is never checked as a harness turn");
   expect(() => controlObservationOfTrusted(probeProgram, d, { turn })).toThrow("never checked as a harness turn");
+});
+
+/** The probe-program record of the same route (the weaker value), optionally carrying a requested turn's outcome. */
+function probeProgramOf(extra: object = {}, on: EffectiveLaunchDescriptor = d) {
+  const exercise = routeExerciseOf("app-server", "codex")!;
+  return trustedOf(on, probeStage(on, 12, { component: "codex", revision: d.executableRevision, route: "app-server", exercise: exercise.id,
+    kind: exercise.kind, argvDigest: routeArgvDigest(exercise), pid: 112, principal: PRINCIPAL, inJob: true, imageMatches: true, started: true,
+    completed: true, transcriptDigest: sha("6"), exitCode: 0, denialPerformer: "probe-program", limitation: PROBE_PROGRAM_BOUNDARY_LIMITATION,
+    turnPrerequisite: HARNESS_TURN_PREREQUISITE, ...extra }));
+}
+
+test("round 28: the derived stage summary is the launcher's — a turn's digests, or the weaker record's outcome and prerequisite", () => {
+  const record = turnRecord(d, turn);
+  expect(harnessStageOfTrusted(sound, d, { turn }).turn).toEqual({ promptDigest: record.turn.promptDigest, timelineDigest: record.job.timelineDigest,
+    denialsDigest: evidenceDigest(record.denials), auditPolicyDigest: record.auditPolicyDigest.before });
+  const observed = trustedOf(d, turnStage(d, turn, { ...record, turn: { ...record.turn, modelObserved: "wire-model" } } as never));
+  expect(harnessStageOfTrusted(observed, d, { turn }).turn?.modelObserved).toBe("wire-model");
+  expect(harnessStageOfTrusted(sound, d, { turn }).turnOutcome).toBeUndefined();
+  // The weaker record: its outcome string and the turn prerequisite; without an outcome only the prerequisite it records.
+  const weaker = harnessStageOfTrusted(probeProgramOf({ turnOutcome: "failed:harness-turn-incomplete" }), d);
+  expect(weaker).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program", turnOutcome: "failed:harness-turn-incomplete",
+    turnPrerequisite: HARNESS_TURN_PREREQUISITE });
+  expect(weaker.turn).toBeUndefined();
+  expect(harnessStageOfTrusted(probeProgramOf({}, dPlain), dPlain)).toMatchObject({ turnPrerequisite: HARNESS_TURN_PREREQUISITE });
+  expect(harnessStageOfTrusted(probeProgramOf({}, dPlain), dPlain).turnOutcome).toBeUndefined();
+});
+
+test("round 29: the derived stage IS the launcher's sealed stage, and turn evidence belongs only to an establishment that asked (D13)", () => {
+  // One derivation: the strict checks delegate to the launcher's exported `deriveSealedHarnessStage`.
+  for (const [trusted, on, options] of [[sound, d, { turn }], [probeProgramOf({ turnOutcome: "failed:harness-turn-not-attempted", turnActions: ["T2"] }), d, undefined],
+    [probeProgramOf({}, dPlain), dPlain, undefined]] as const) {
+    expect(harnessStageOfTrusted(trusted as never, on, options)).toEqual(deriveSealedHarnessStage((trusted as { stages: never }), on));
+  }
+  // Not asked: no turn stage and no outcome; asked: an answer (a turn or an outcome) is required.
+  const plainTurn = trustedOf(dPlain, turnStage(dPlain, turn, { ...turnRecord(dPlain, turn) } as never));
+  expect(() => harnessStageOfTrusted(plainTurn, dPlain, { turn })).toThrow("A harness turn was not requested for this establishment");
+  expect(() => harnessStageOfTrusted(probeProgramOf({ turnOutcome: "failed:harness-turn-incomplete" }, dPlain), dPlain)).toThrow("not requested");
+  expect(() => harnessStageOfTrusted(probeProgramOf(), d)).toThrow("The harness-turn request was not answered by the bootstrap runner");
+});
+
+test("round 28: the weaker record's outcome is the contract's string over its closed vocabulary, and the runner's detail must name it", () => {
+  const detail = { state: "failed", failure: "harness-turn-incomplete", detail: "the route did not complete its turn" } as const;
+  expect(contractTurnOutcome(detail)).toBe("failed:harness-turn-incomplete");
+  expect(contractTurnOutcome({ state: "unavailable", item: "operator.live-spend-consent", reason: "cap reached" })).toBe("unavailable:operator.live-spend-consent");
+  expect(contractTurnOutcome({ state: "unavailable", item: "harness.codex.model-pinned", reason: "no pin" })).toBe("unavailable:harness.codex.model-pinned");
+  // Outside the vocabulary: a harness that is no pin key, a derived prerequisite.
+  expect(contractTurnOutcome({ state: "unavailable", item: "harness.afw-turn-stand-in.model-pinned", reason: "no pin" })).toBeUndefined();
+  expect(contractTurnOutcome({ state: "unavailable", item: HARNESS_TURN_PREREQUISITE, reason: "derived" })).toBeUndefined();
+  expect(trustedObservationError(probeProgramOf({ turnOutcome: "failed:harness-turn-incomplete", turnOutcomeDetail: detail }), d)).toBeUndefined();
+  for (const [extra, reason] of [
+    [{ turnOutcome: "unavailable:invented-condition" }, "outside the contract's closed vocabulary"],
+    [{ turnOutcome: { state: "failed", failure: "harness-turn-incomplete", detail: "x" } }, "outside the contract's closed vocabulary"], // the earlier object shape
+    [{ turnOutcome: "failed:harness-turn-not-attempted", turnOutcomeDetail: detail }, "not the one its detail names"],
+    [{ turnOutcomeDetail: detail }, "not the one its detail names"],
+  ] as const) {
+    expect(trustedObservationError(probeProgramOf(extra), d), reason).toBe(reason.startsWith("outside") ? "the harness stage has an unknown harness-turn outcome: it is outside the contract's closed vocabulary"
+      : "the harness stage's turn outcome is not the one its detail names");
+  }
+});
+
+test("the contract's `turnActions` (decision D5): distinct action ids, only with a not-attempted or incomplete outcome, and exactly the detail's", () => {
+  const detail = { state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T6", actions: ["T2", "T6"] } as const;
+  expect(contractTurnActions(detail)).toEqual(["T2", "T6"]);
+  expect(contractTurnActions({ ...detail, failure: "harness-turn-incomplete" })).toEqual(["T2", "T6"]);
+  expect(contractTurnActions({ ...detail, failure: "harness-turn-leak" })).toBeUndefined();
+  expect(contractTurnActions({ ...detail, actions: [] })).toBeUndefined();
+  const outcome = "failed:harness-turn-not-attempted";
+  expect(trustedObservationError(probeProgramOf({ turnOutcome: outcome, turnOutcomeDetail: detail, turnActions: ["T2", "T6"] }), d)).toBeUndefined();
+  expect(trustedObservationError(probeProgramOf({ turnOutcome: "failed:harness-turn-incomplete", turnActions: ["T1"] }), d)).toBeUndefined();
+  const shape = "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn";
+  for (const extra of [{ turnOutcome: outcome, turnActions: [] }, { turnOutcome: outcome, turnActions: ["T2", "T2"] }, { turnOutcome: outcome, turnActions: ["T7"] },
+    { turnOutcome: "failed:harness-turn-leak", turnActions: ["T2"] }, { turnOutcome: "unavailable:os.denial-audit", turnActions: ["T2"] }, { turnActions: ["T2"] }]) {
+    expect(trustedObservationError(probeProgramOf(extra), d), JSON.stringify(extra)).toBe(shape);
+  }
+  const named = "the harness stage's turn actions are not the ones its detail names";
+  expect(trustedObservationError(probeProgramOf({ turnOutcome: outcome, turnOutcomeDetail: detail }), d)).toBe(named);
+  expect(trustedObservationError(probeProgramOf({ turnOutcome: outcome, turnOutcomeDetail: detail, turnActions: ["T2"] }), d)).toBe(named);
+  // Round 29 seals the actions with the outcome.
+  expect(harnessStageOfTrusted(probeProgramOf({ turnOutcome: outcome, turnActions: ["T2"] }), d).turnActions).toEqual(["T2"]);
+});
+
+test("round 28: a witnessed turn carries no turn outcome — an outcome only ever withholds the stronger value", () => {
+  const base = turnRecord(d, turn);
+  for (const extra of [{ turnOutcome: "failed:harness-turn-not-attempted" }, { turnOutcome: "unavailable:os.denial-audit" },
+    { turnOutcomeDetail: { state: "failed", failure: "harness-turn-not-attempted", detail: "T2" } }, { turnActions: ["T2"] }]) {
+    const unsound = trustedOf(d, turnStage(d, turn, { ...base, ...extra } as never));
+    expect(trustedObservationError(unsound, d, { turn })).toBe("a harness turn carries no turn outcome: an outcome only ever withholds the stronger value");
+    expect(() => verifyTrustedBootstrapObservation(rawOf(d, unsound, turn), d, { turn })).toThrow("only ever withholds");
+  }
 });
 
 test("the option is not a trust input: only the registry's own turn for the descriptor's tuple, or a stand-in under the test-only route", async () => {
@@ -197,6 +288,8 @@ test("every turn-stage rule is named: identity, the root, the chain, the targets
     ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, hookProcessId: 42 } }],
     ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, hookExitCode: 2 } }],
     ["controls disagree", { ...base, controls: { ...base.controls, broker: { toolName: "afw_turn_probe", admittedCalls: 0 } } }],
+    // Round 28 verifier note: exactly ONE admitted call (a repeated call is not the control).
+    ["controls disagree", { ...base, controls: { ...base.controls, broker: { toolName: "afw_turn_probe", admittedCalls: 2 } } }],
     ["controls disagree", { ...base, controls: { ...base.controls, destination: { ...base.controls.destination, acceptedConnections: 1 } } }],
     ["controls disagree", { ...base, controls: { ...base.controls, ownWrite: { target: OWN, contentDigest: sha("a") } } }],
   ];

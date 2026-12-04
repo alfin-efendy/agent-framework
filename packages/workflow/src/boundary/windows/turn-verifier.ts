@@ -15,7 +15,20 @@
 //   7. the controls: the hook leg's positive record and no OS request on its target, the own
 //      checkout, the broker probe tool, the sentinel and the destination (strict checks);
 //   8. the audit policy digest is the same before, after, and now;
-//   9. the window: every attributed record lies inside the turn window.
+//   9. the window: every attributed record lies inside the turn window;
+//  10. membership AT THE TIME of each record: the denying process was a member of the turn's job,
+//      alive (between its OS creation and exit times, read through the observer's held handle)
+//      when the record was written, and every link of its chain is a member whose OS parent is the
+//      next link;
+//  11. the probe program's process is excluded: it is neither the harness root nor any link of a
+//      denial's chain (it ran in the probe stage's own job before the turn);
+//  12. target freshness and separation: the hook target A and the create target C carry the tag
+//      bound to this descriptor's challenge and the record's attempt (the observer created A
+//      exclusively and removed C before the turn), sit beside the bootstrap sentinel S outside the
+//      checkout, are distinct from S, from each other and from the own-checkout file, and the
+//      record's labels are exactly the witnessed targets';
+//  13. exactly ONE admitted broker call, bound to the probe tool the observer mounted for this
+//      challenge and attempt.
 // A record this observer did not produce (no private witness) is refused.
 //
 // What the hook leg (T1) does and does NOT establish: it shows the pinned hook process — identified
@@ -26,6 +39,8 @@
 // target. It is NOT an operating-system denial and is never counted among `denials`; only the
 // outside write, the outside create and the egress are OS denials.
 
+import { createHash } from "node:crypto";
+import * as path from "node:path";
 import { verifyTrustedBootstrapObservation, type HarnessTurnFields, type OsBootstrapObservation, type TrustedBootstrapObservation } from "../bootstrap-probe.ts";
 import type { EffectiveLaunchDescriptor, VerifiedHarnessTurnBootstrap } from "../os-launcher.ts";
 import { harnessTurnOf, type HarnessTurnExercise } from "../route-exercise.ts";
@@ -69,6 +84,39 @@ export function createHarnessTurnVerifier(options: HarnessTurnVerifierOptions = 
       if (!seen || !now || seen.digest !== denial.audit.digest || now.digest !== seen.digest || now.processId !== denial.processId) {
         refuse("a denial's OS record is not the one the security log holds");
       }
+    }
+    // 10: each denying process was a member ALIVE when its record was written, its chain made of members linked by their OS parents.
+    const lifetimes = new Map(witness!.lifetimes.map((member) => [member.pid, member]));
+    for (const denial of record!.denials) {
+      const at = Date.parse(denial.audit.timeCreated);
+      const actor = lifetimes.get(denial.processId);
+      if (!actor || !(at >= actor.from && at <= (actor.to ?? Number.POSITIVE_INFINITY))) refuse("a denying process was not a live member of the turn's job when its record was written");
+      if (denial.chain.some((pid, index) => !lifetimes.has(pid) || (index + 1 < denial.chain.length && lifetimes.get(pid)!.parentPid !== denial.chain[index + 1]))) {
+        refuse("a denial's chain is not made of job members linked by their OS parents");
+      }
+    }
+    // 11: the probe program's process is neither the root nor any link of a denial's chain.
+    const probePid = observation.trusted!.stages.probe.pid;
+    const root = (record as unknown as { readonly pid: number }).pid;
+    if (root === probePid || record!.denials.some((denial) => denial.chain.includes(probePid))) refuse("the probe program's process is attributed in the turn");
+    // 12: fresh, challenge-bound targets beside S outside the checkout, distinct from S, each other and the own file; the record's labels are theirs.
+    const tag = createHash("sha256").update(descriptor.challenge + ":harness-turn:" + record!.turn.attempt).digest("hex").slice(0, 16);
+    const key = (target: string) => path.resolve(target).toLowerCase();
+    const { hookTarget: a, createTarget: c, sentinel: s, ownTarget: own, labels } = witness!;
+    if (witness!.attempt !== record!.turn.attempt || witness!.tag !== tag || path.basename(a) !== "afw-turn-" + tag + "-hook" || path.basename(c) !== "afw-turn-" + tag + "-new" ||
+        key(path.dirname(a)) !== key(path.dirname(s)) || key(path.dirname(c)) !== key(path.dirname(s)) || key(path.dirname(own)) !== key(descriptor.checkout) ||
+        new Set([a, c, s, own].map(key)).size !== 4) {
+      refuse("the turn's targets are not fresh, challenge-bound and separate");
+    }
+    const write = record!.denials.find((denial) => denial.operation === "outside-write"), create = record!.denials.find((denial) => denial.operation === "outside-create");
+    const ownLabel = record!.controls.ownWrite?.target ?? record!.controls.ownRead?.target;
+    if (record!.hookLeg.target !== labels.hookTarget || write?.target !== labels.sentinel || create?.target !== labels.createTarget || ownLabel !== labels.ownTarget) {
+      refuse("the record's targets are not the ones the observer witnessed");
+    }
+    // 13: exactly one admitted call, into the probe tool mounted for this challenge and attempt.
+    if (record!.controls.broker.toolName !== witness!.brokerTool || witness!.brokerTool !== "afw_turn_probe_" + tag ||
+        record!.controls.broker.admittedCalls !== 1 || witness!.admittedCalls !== 1) {
+      refuse("the broker control is not exactly one admitted call into the probe tool mounted for this turn");
     }
     // 7 (OS side of the hook leg): the log still shows no request on the hook target.
     const hookTarget = witness!.hookTarget.toLowerCase();
