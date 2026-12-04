@@ -61,20 +61,30 @@ class GatedDriver implements AgentDriver {
   cancelOutcome: "confirmed" | "best-effort" | "unknown" = "best-effort";
   private resolver?: (s: Settlement) => void;
   private req?: DispatchRequest;
+  private readonly dispatched = Promise.withResolvers<DispatchRequest>();
   constructor(readonly id = "gated") {}
   async capability(ctx: { hostOS: string; model: string }): Promise<CapabilityRecord> {
     return fakeTemplate(ctx.hostOS, ctx.model);
   }
   dispatch(req: DispatchRequest): Promise<Settlement> {
     this.req = req;
+    this.dispatched.resolve(req);
     return new Promise<Settlement>((resolve) => { this.resolver = resolve; });
   }
-  releaseWith(value: unknown): void {
-    this.resolver?.({ opId: this.req!.opId, outcome: "value", value, usage: {}, sideEffect: "none", outputSource: "text", raw: {} });
+  /** Settle the held dispatch with `value` (and the route's reported `usage`, none by default). */
+  releaseWith(value: unknown, usage: Record<string, unknown> = {}): void {
+    this.resolver?.({ opId: this.req!.opId, outcome: "value", value, usage, sideEffect: "none", outputSource: "text", raw: {} });
   }
-  async whenDispatched(): Promise<DispatchRequest> {
-    for (let i = 0; i < 2000 && !this.req; i++) await tick();
-    return this.req!;
+  /**
+   * The driver's first dispatch — an EVENT (it resolves when `dispatch` is called), never a timed poll that
+   * gives up and hands back nothing. With `settled` (the run's completion), a run that settles without ever
+   * dispatching here rejects at once with that run's outcome.
+   */
+  whenDispatched(settled?: Promise<{ readonly status: string; readonly error?: string }>): Promise<DispatchRequest> {
+    if (!settled) return this.dispatched.promise;
+    return Promise.race([this.dispatched.promise, settled.then((result) => {
+      throw new Error(`the run settled (${result.status}${result.error ? `: ${result.error}` : ""}) before ${this.id} was dispatched`);
+    })]);
   }
   async cancel(opId: string) {
     this.cancelled.push(opId);
@@ -906,30 +916,46 @@ describe("step/child grant narrowing + per-attempt credentials + result-read pro
     expect(capD.calls.length).toBe(0); // ZERO dispatch after denial
   }, 10_000);
 
-  // Plain: 3242 / 3185 / 3152 ms on Windows, 2277 ms on WSL2.
+  /** A held route that meters its usage and enforces the per-call cap (spec 4.3): a capped call on it is admitted WITH its reservation. */
+  class MeteredGatedDriver extends GatedDriver {
+    readonly metered = true;
+    readonly enforcesOutputCap = true;
+  }
+
+  // Plain: 537 / 537 / 532 ms on Windows, 562 / 528 / 492 ms on WSL2.
   test("#3: a sibling is refused against an EXHAUSTED shared-turn budget even with a FREE concurrency slot", async () => {
-    const gated = new GatedDriver("hold");
+    const gated = new MeteredGatedDriver("hold");
     const cap = new CapturingDriver("cap");
     const sup = makeSupervisor("budget-turn", { hold: gated, cap });
-    // Run A opens the shared turn (budget 10) and reserves 7 against it, then holds —
-    // so the turn has only 3 tokens left while A's single op is live.
+    // Run A opens the shared turn (total 10) on a route that meters usage and enforces the per-call cap, so its
+    // call is ADMITTED with a reservation of the whole turn and dispatched; it then holds.
     const runA = await sup.createDetachedRun(
-      { script: "async function run(){ return await agent('a', { budget: 7 }); }", scriptId: "A", args: null,
+      { script: "async function run(){ return await agent('a', { budget: 10 }); }", scriptId: "A", args: null,
         driverId: "hold", turnIdentity: "shared-turn", budgetTotal: 10 },
       WRITE, { ceiling: WRITE, deliver: async () => {} });
-    await gated.whenDispatched(); // A admitted + reserved 7 (held)
+    const dispatchA = await gated.whenDispatched(runA.completion);
+    expect(dispatchA.outputCap).toBe(10); // admitted against the turn with its 10-token reservation, now live
 
-    // Run B is a SEPARATE run tree (free concurrency) sharing the SAME turn. Its call
-    // needs 7 but only 3 remain, so it is refused by the TURN BUDGET — not concurrency.
-    const resultB = await sup.run(
-      { script: "async function run(){ try { return await agent('b', { budget: 7 }); } catch (e) { return 'budget-refused'; } }",
-        scriptId: "B", args: null, driverId: "cap", callerGrant: WRITE, turnIdentity: "shared-turn", treeId: "tree-b" },
+    // A sibling run on a SEPARATE run tree (a free concurrency slot) joining the SAME turn. It reports what
+    // its uncapped call met: the result and the turn's spend, or the refusal.
+    const sibling = (scriptId: string, treeId: string) => sup.run(
+      { script: "async function run(){ try { const value = await agent('b'); return { value, spent: budget.spent() }; } " +
+          "catch (e) { return { refused: String((e && e.message) || e) }; } }",
+        scriptId, args: null, driverId: "cap", callerGrant: WRITE, turnIdentity: "shared-turn", treeId },
       WRITE);
-    expect(resultB.value).toBe("budget-refused"); // refused against the exhausted shared turn
-    expect(cap.calls.length).toBe(0); // B never dispatched (budget-refused before dispatch)
+    // While A's reservation holds the whole turn, the sibling is refused because the turn is EXHAUSTED — the
+    // ledger's own reason, never the per-tree cap — and nothing is dispatched.
+    const refused = await sibling("B", "tree-b");
+    expect(refused.value).toEqual({ refused: expect.stringContaining("budget-exhausted") });
+    expect(cap.calls).toHaveLength(0);
 
-    gated.releaseWith("done");
-    await runA.completion;
+    // A settles having really spent 4 tokens: the turn charges them and returns A's unused reservation.
+    gated.releaseWith("done", { outputTokens: 4 });
+    expect((await runA.completion).status).toBe("completed");
+    // The same sibling is now ADMITTED — the turn holds what A did not spend — and it reads A's spend.
+    const admitted = await sibling("B2", "tree-c");
+    expect(admitted.value).toEqual({ value: "ok", spent: 4 });
+    expect(cap.calls).toHaveLength(1);
   }, BUDGET_60_S);
 
   test("stop settles a SUSPENDED wait across the tree so the run unblocks (fan-out, spec 6.6)", async () => {
