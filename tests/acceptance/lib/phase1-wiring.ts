@@ -373,8 +373,9 @@ export const HARNESS_TURN_RUNNER_ASK_CAPABILITY = "the boundary's turn runner an
 /**
  * The install of the route's generated root in a WORKER's harness home, which the hook leg's identity reads (decisions D12,
  * D14 and D15): no step installs it today (every worker's home is created fresh at establishment), so no plugin hook runs
- * inside a confined worker's harness. That does not block a turn (D15): its first action is judged by the operating system
- * and the sealed hook leg says `none` / `os-denial`. It stays listed until an install exists and the composition reads it.
+ * inside a confined worker's harness. That does not keep an asked turn from being started with the delivery `none` (D15);
+ * only a turn whose first action reaches the operating system and is denied there seals the hook leg `none` / `os-denial`.
+ * It stays listed until an install exists and the composition reads it.
  */
 export const HARNESS_TURN_WORKER_INSTALL_CAPABILITY = "the generated root's install in a worker's harness home (the hook leg's identity)";
 /**
@@ -510,8 +511,10 @@ export const STATIC_NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
       "can read (the framework installers' own layout for Hermes and Cursor; for Claude Code, Codex, Antigravity, Copilot CLI, " +
       "OpenCode and Pi a layout the framework defines or an install record the composition can read back) — whether confined " +
       "workers should run with the plugin's hooks installed is the operator's decision (decision D15); until then no plugin hook " +
-      "runs inside a confined worker's harness, which does not block a turn: the turn's file-tool write is stopped by the " +
-      "operating system, counted as its fourth denial (`outside-hook-write`), and the sealed hook leg says `none` / `os-denial`",
+      "runs inside a confined worker's harness and no hook identity is supplied, which does not keep an asked turn from being " +
+      "started with the hook delivery `none`: if the turn's first action reaches the operating system and is denied there, with the " +
+      "target unchanged and the other witnesses present, it is counted as the fourth denial (`outside-hook-write`) and the sealed " +
+      "hook leg reads `none` / `os-denial`; otherwise the turn ends in one of the outcomes the runbook's outcome table lists",
   }),
   Object.freeze({
     capability: HARNESS_TURN_OPERATOR_CONDITION_CAPABILITY,
@@ -529,10 +532,12 @@ export const STATIC_NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
     owner: "W6-OSB-B",
     liveWhen: "the membership and the parent chain of a turn's job are taken from the Security log's process-creation and " +
       "process-termination records, read in the same query as the denial records, with \"alive at the denial\" decided by record " +
-      "order and the completion-port timeline kept as the second witness (decision D18); until then the job timeline learns of a " +
-      "member only from the completion port and must open it, so a member that exits before it is opened leaves the attempt " +
-      "incomplete, and an honest turn whose shell tool starts short-lived children can end incomplete in every attempt — this fails " +
-      "closed (a gap can no longer hide a leak; it only withholds the stronger value)",
+      "order and the completion-port timeline kept as the second witness (decision D18), with the additional audit requirements " +
+      "that brings (see \"Denial auditing\"); until then the job timeline learns of a member only from the completion port and must " +
+      "open it, and a member that exits before it is opened has two current outcomes: with no denial record naming it, the attempt " +
+      "is incomplete and retried, so an honest turn whose shell tool starts short-lived children can end incomplete in every " +
+      "attempt; with a denial record on a turn target naming it, the establishment is disqualified at once as unattributed — both " +
+      "fail closed (a gap can no longer hide a leak; the stronger value is refused either way)",
   }),
 ]);
 
@@ -807,8 +812,8 @@ export function workerHookRuntime(runtime: string, environment: Readonly<Record<
  *   - a subprocess hook's runtime is the one the hook command names, resolved on the worker's PATH, with its bytes'
  *     digest, and the identity names the installed plugin root (`pluginRoot`) a relative hook command resolves against.
  * Whatever part cannot be established gives undefined — every route today, since no worker home carries the generated
- * root — and the boundary then runs the asked turn without a hook identity: its first action is judged by the operating
- * system and the sealed hook leg says `none` / `os-denial` (decision D15). Only a SUPPLIED identity whose delivery or
+ * root — and the boundary then starts the asked turn with the delivery `none`: only if its first action reaches the
+ * operating system and is denied there is the sealed hook leg `none` / `os-denial` (decision D15). Only a SUPPLIED identity whose delivery or
  * installed files do not match makes an asked turn `unavailable` on the route's `harness.<h>.installed` item, before
  * anything is spent.
  */
@@ -863,8 +868,7 @@ export function harnessTurnVerifierProblem(launcher: unknown): string | undefine
  * ask for a turn either). Otherwise undefined: no turn runs and every route keeps the
  * probe-program value, while the launcher's harness-turn verifier stays composed and refuses any
  * turn. Even when composed, a turn runs only for an establishment that ASKS (decision D13); with
- * no hook identity for that worker it still runs and its hook leg is `none` / `os-denial`
- * (decision D15), and only a supplied identity that does not match makes it unavailable on the
+ * no hook identity for that worker it is still started, with the delivery `none` (decision D15), and only a supplied identity that does not match makes it unavailable on the
  * route's installed item.
  */
 export function harnessTurnOptionOf(input: {

@@ -16,7 +16,7 @@
 //      five gates themselves are driven only by `tests/acceptance/run.ts`, never by
 //      `bun test` discovery.
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import * as path from "node:path";
 import {
@@ -432,6 +432,20 @@ describe("the production instrument set and detectors (no work root needed)", ()
     // says it is.
     expect(NOT_YET_LIVE.map((entry) => entry.capability)).toContain(HARNESS_TURN_OPERATOR_CONDITION_CAPABILITY);
     expect(text.replace(/\s+/g, " ")).not.toMatch(/(?<!not yet )(?<!turn as )a condition an operator can meet/);
+    // Review finding TR2-04 (decision D19 item 7): no sentence promises the stronger witness before a real harness has shown
+    // it. This guard is a phrase check, honest about its reach: it refuses the unconditional wordings that made that promise
+    // (a turn that simply "runs", a hook leg that "says" `none`, a write that "is stopped by the operating system", legs that
+    // "would rest" on it, a hook "expected to stop" it) in the runbook and in every listed entry, and requires each sentence
+    // that names what the sealed hook leg reads to carry its condition ("if"/"only if"). It cannot judge a prediction phrased
+    // in other words.
+    const corpus = [text, ...STATIC_NOT_YET_LIVE.map((entry) => entry.liveWhen), ...DERIVED_NOT_YET_LIVE.map((entry) => entry.liveWhen)]
+      .map((part) => part.replace(/\s+/g, " "));
+    const promises = [/\b(?:every |the )?asked turn runs\b/i, /\bturn runs with the hook leg\b/i, /\bhook leg says\b/i,
+      /\bwrite (?:of a turn )?is stopped by the operating system\b/i, /\bwould rest on the operating-system denials\b/i, /\bexpected to stop that write\b/i];
+    for (const promise of promises) expect({ promise: String(promise), found: corpus.some((part) => promise.test(part)) }).toEqual({ promise: String(promise), found: false });
+    const readings = corpus.flatMap((part) => part.split(/(?<=[.;])\s+/)).filter((sentence) => /sealed hook leg reads/.test(sentence));
+    expect(readings.length).toBeGreaterThan(0);
+    for (const sentence of readings) expect({ sentence, conditional: /\b(?:if|only if)\b/i.test(sentence) }).toEqual({ sentence, conditional: true });
     for (const entry of [...NOT_YET_LIVE, ...STATIC_NOT_YET_LIVE, ...DERIVED_NOT_YET_LIVE]) expect(Object.isFrozen(entry)).toBe(true);
     // What became live is no longer listed.
     expect(NOT_YET_LIVE.some((entry) => /refusal ledger|process (tree|listing)/i.test(entry.capability))).toBe(false);
@@ -439,6 +453,11 @@ describe("the production instrument set and detectors (no work root needed)", ()
     // the runbook names the process subcategories and the command-line policy only as what the item will need — never as
     // detected or required today.
     expect(NOT_YET_LIVE.map((entry) => entry.capability)).toContain(HARNESS_TURN_PROCESS_RECORDS_CAPABILITY);
+    // Review finding TR2-05: both current outcomes of a member that exits before it is opened are stated — retried as
+    // incomplete with no denial naming it, disqualified at once as unattributed when a target denial names it.
+    const d18 = STATIC_NOT_YET_LIVE.find((entry) => entry.capability === HARNESS_TURN_PROCESS_RECORDS_CAPABILITY)!.liveWhen;
+    expect(d18).toContain("the attempt is incomplete and retried");
+    expect(d18).toContain("the establishment is disqualified at once as unattributed");
     const paragraphs = text.split(/\n\s*\n/).map((paragraph) => paragraph.replace(/\s+/g, " "));
     const naming = paragraphs.filter((paragraph) => /Process Creation|Process Termination|command line into its process-creation record/.test(paragraph));
     expect(naming.length).toBe(1);
@@ -674,9 +693,9 @@ describe("the production instrument set and detectors (no work root needed)", ()
   // Decisions D12 and D14: the hook leg's identity comes only from the WORKER's own install — the generated root's
   // adapter (subprocess) or module (in-process) in the worker's harness home at the framework's own install layout,
   // pinned to the COMMITTED generated root at this revision, and for a subprocess hook the runtime its command names on
-  // the worker's PATH. Whatever part is not established gives no identity — and with no identity the asked turn RUNS,
-  // its first action judged by the operating system, its sealed hook leg `none` / `os-denial` (decision D15; the next
-  // test) — while an identity is produced only for the registry's own delivery.
+  // the worker's PATH. Whatever part is not established gives no identity — and with no identity the asked turn is still
+  // started, with the delivery `none` (decision D15; the next test) — while an identity is produced only for the
+  // registry's own delivery.
   test("the hook identity comes only from the worker's own install, pinned to the committed generated root", async () => {
     const { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync } = await import("node:fs");
     const { createHash } = await import("node:crypto");
@@ -780,9 +799,8 @@ describe("the production instrument set and detectors (no work root needed)", ()
   // The boundary decides an asked turn's hook leg before anything is spent (decisions D14 and D15). A SUPPLIED identity
   // naming another delivery than the registry's, or whose files are not at their pins, makes the turn unavailable on the
   // route's installed item: no turn is begun and the policy is never asked. NO identity (every route today: no worker
-  // home carries the generated root) does NOT stop the turn: the observer goes on to prepare the attempt, whose first
-  // action is then judged by the operating system (hook leg `none` / `os-denial`; the boundary's own suite runs that turn
-  // end to end). Here the attempt's audit-entry step is refused on purpose, so the run stops there, still before the
+  // home carries the generated root) does NOT stop the turn: the observer goes on to prepare the attempt with the delivery
+  // `none` (the boundary's own suite drives such a turn end to end with a stand-in harness and an audit double). Here the attempt's audit-entry step is refused on purpose, so the run stops there, still before the
   // policy, and its outcome names the audit item — never the installed item.
   test("a supplied hook identity off its delivery or pins is refused before any turn; no identity lets the turn proceed to its attempt", async () => {
     const { mkdirSync, mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
@@ -981,9 +999,6 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
       conditions: !HARNESS_TURN_ROUTE_CONDITIONS.every((condition) => owners.routeConditionsReported.includes(condition)) });
   }, CAPTURE_TEST_MS);
 
-  // Round D: one detection of the turn-only item decides the turn wiring AND the capture's row; the
-  // wiring is frozen; on a runner without the audit item the boundary received no turn and the
-  // run's policy names that item for every route.
   // Decision D17 item 11: the production composition's launcher carries the boundary's own observer-bound verifier (the
   // composition refuses any other: `harnessTurnVerifierProblem`, pinned against a pass-through above).
   test.if(ready)("its launcher's harness-turn verifier is the boundary's own observer-bound verifier", () => {
@@ -993,6 +1008,33 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     expect(harnessTurnVerifierProblem(composition.boundary.launcher)).toBeUndefined();
   }, CAPTURE_TEST_MS);
 
+  // Review finding TR2-06 (decision D19 item 7): the composition's OWN call of its verifier guard is pinned. The boundary's
+  // predicate is made to answer false through Bun's module mock (it updates the live bindings of every importer, the
+  // wiring's included) while the REAL `createPhase1Composition` runs: the named refusal must follow, after exactly one call
+  // of the predicate, with the launcher's own minted verifier. The healthy composition, with the predicate restored, is the
+  // positive control.
+  test.if(ready)("the composition itself calls its verifier guard: a predicate answering false makes the real composition refuse its launcher by name", async () => {
+    const verifierModule = "../../packages/workflow/src/boundary/windows/turn-verifier.ts";
+    const original = { ...(await import(verifierModule)) } as typeof import("../../packages/workflow/src/boundary/windows/turn-verifier.ts");
+    const asked: unknown[] = [];
+    mock.module(verifierModule, () => ({ ...original, isObserverBoundHarnessTurnVerifier: (verifier: unknown) => { asked.push(verifier); return false; } }));
+    try {
+      expect(() => compose()).toThrow("the Phase-1 composition refuses its launcher: its harness-turn verifier is not the boundary's " +
+        "observer-bound verifier (a pass-through or foreign function)");
+      expect(asked.length).toBe(1);
+      expect(original.isObserverBoundHarnessTurnVerifier(asked[0])).toBe(true);
+    } finally {
+      mock.module(verifierModule, () => original);
+    }
+    const healthy = compose();
+    const backends = (healthy.boundary.launcher as unknown as { backends?: Record<string, unknown> }).backends ?? {};
+    expect(isObserverBoundHarnessTurnVerifier(backends["verifyHarnessTurnBootstrap"])).toBe(true);
+    expect(harnessTurnVerifierProblem(healthy.boundary.launcher)).toBeUndefined();
+  }, CAPTURE_TEST_MS);
+
+  // Round D: one detection of the turn-only item decides the turn wiring AND the capture's row; the
+  // wiring is frozen; on a runner without the audit item the boundary received no turn and the
+  // run's policy names that item for every route.
   test.if(ready)("its turn wiring is frozen and agrees with its one provisioning capture", async () => {
     const composition = compose();
     const turn = composition.harnessTurn;

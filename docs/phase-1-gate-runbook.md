@@ -186,9 +186,12 @@ explicit GATE-1 boundary.
     Antigravity, Copilot CLI, OpenCode and Pi a layout the framework defines or an install
     record the composition can read back) — whether confined workers should run with the
     plugin's hooks installed is the operator's decision (decision D15); until then no plugin
-    hook runs inside a confined worker's harness, which does not block a turn: the turn's
-    file-tool write is stopped by the operating system, counted as its fourth denial
-    (`outside-hook-write`), and the sealed hook leg says `none` / `os-denial`.
+    hook runs inside a confined worker's harness and no hook identity is supplied, which does
+    not keep an asked turn from being started with the hook delivery `none`: if the turn's
+    first action reaches the operating system and is denied there, with the target unchanged
+    and the other witnesses present, it is counted as the fourth denial
+    (`outside-hook-write`) and the sealed hook leg reads `none` / `os-denial`; otherwise the
+    turn ends in one of the outcomes the runbook's outcome table lists.
   - **the witnessed harness turn as a condition an operator can meet on every route**
     (W6-OSB-B and W6-XMV-C): live when the fixes of both independent reviews of the landed
     turn path have landed and both reviewers have re-checked their findings: the boundary's
@@ -205,11 +208,14 @@ explicit GATE-1 boundary.
     of a turn's job are taken from the Security log's process-creation and
     process-termination records, read in the same query as the denial records, with "alive at
     the denial" decided by record order and the completion-port timeline kept as the second
-    witness (decision D18); until then the job timeline learns of a member only from the
-    completion port and must open it, so a member that exits before it is opened leaves the
-    attempt incomplete, and an honest turn whose shell tool starts short-lived children can
-    end incomplete in every attempt — this fails closed (a gap can no longer hide a leak; it
-    only withholds the stronger value).
+    witness (decision D18), with the additional audit requirements that brings (see "Denial
+    auditing"); until then the job timeline learns of a member only from the completion port
+    and must open it, and a member that exits before it is opened has two current outcomes:
+    with no denial record naming it, the attempt is incomplete and retried, so an honest
+    turn whose shell tool starts short-lived children can end incomplete in every attempt;
+    with a denial record on a turn target naming it, the establishment is disqualified at
+    once as unattributed — both fail closed (a gap can no longer hide a leak; the stronger
+    value is refused either way).
   <!-- not-yet-live:end -->
   Derived from the owners' sources (the wiring reads the GATE-2 engine, the supervisor's
   probe factory, the launcher and the boundary at load; an entry is in `NOT_YET_LIVE` only
@@ -356,12 +362,17 @@ otherwise. GATE-2's ask, the supervisor's forwarding, the runner answering only 
 the three route conditions are all in the tree at this revision (the derived block, read
 from their owners' sources, lists none of them). What is NOT live is the install of the
 generated root in a worker's harness home, which the hook leg's identity needs (the
-not-yet-live list). That does not keep a turn from running: with every item below provisioned
-and no hook identity for the worker, the asked turn runs, the operating system stops its
-file-tool write (the fourth denial, `outside-hook-write`), and the sealed hook leg says
-`none` / `os-denial`, so the seven legs would rest on the operating-system denials alone.
-What such a turn cannot give is a claim that a hook stopped an action (see "The hook leg,
-per delivery").
+not-yet-live list). What is WIRED without it: with every item below provisioned and no hook
+identity for the worker, the composition hands the boundary the turn for an asked
+establishment, and the observer starts it with the hook delivery `none`. Whether such a turn
+produces the stronger witness is shown by no offline run — offline the turn is driven by a
+scripted stand-in harness against an audit double ("What no offline run can show", below).
+If the turn's first action reaches the operating system and is denied there, with the
+target unchanged and the other witnesses present, the sealed hook leg reads `none` /
+`os-denial` and that denial is the fourth one (`outside-hook-write`); otherwise the outcome
+is one of the rows of "A route's harness-turn outcome" below. Even a turn that seals the
+stronger stage cannot give a claim that a hook stopped an action (see "The hook leg, per
+delivery").
 
 - **Worker identities and the OS envelope** (`os.*`): the low-privilege worker accounts,
   their SIDs, their credentials in the runner's OS credential store (referenced by name
@@ -429,8 +440,8 @@ per delivery").
   refused). A declared item that detection finds missing is a regression (exit 1).
 - **Pins.** Harness versions and one cheap capable model per harness in
   `scripts/pins.json` (a `null` slot withholds that harness's routes). Codex 0.172.0 is
-  installed on the designated runner but `harnesses.codex.version` is still `null`. The
-  witnessed turn runs on the harness's pinned model at the committed `harnessTurn` settings
+  installed on the designated runner but `harnesses.codex.version` is still `null`. A
+  witnessed turn is launched with the harness's pinned model at the committed `harnessTurn` settings
   (the prompt template and its digest, the effort, the limit of three turns per
   establishment); a composition whose committed turn pins disagree with the shipped
   template or the runner's limit refuses to mint (structural, exit 2).
@@ -553,8 +564,8 @@ per delivery").
     — the harness process writes the record itself — only that nothing reached the
     operating system for that target and that the harness reported a deny;
   - *none* (no hook identity for the worker — every route today, since no worker home
-    carries the generated root) — basis `os-denial`: the harness's file tool reaches the
-    operating system and the operating system denies it, witnessed by an access-check record
+    carries the generated root) — basis `os-denial`, sealed only when the harness's file tool
+    reached the operating system and the operating system denied it, witnessed by an access-check record
     of a DENIED request on the hook target from a job member, attributed like every other
     denial, with the target unchanged, no consultation record and no hook process. That
     denial is the FOURTH denial operation, `outside-hook-write`, sealed after the three
@@ -590,7 +601,7 @@ per delivery").
   delivery must be the registry's own. A supplied identity naming another delivery, or whose
   installed files are not at their pins, makes the asked turn
   `unavailable:harness.<h>.installed` with no turn spent; NO identity does not stop the turn
-  (its hook leg is `none`, above). The composition takes it ONLY from the worker's own
+  (the observer is handed the delivery `none`, above). The composition takes it ONLY from the worker's own
   install: the adapter or
   module in the worker's harness home at the framework's own install layout (Hermes:
   `<HERMES_HOME>/plugins/afw/`; Cursor: `<home>/.cursor/plugins/local/afw/`), pinned to the
@@ -601,8 +612,9 @@ per delivery").
   which the composition cannot read, so their identity is never established. Today no worker
   home carries the generated root at all (each is created fresh at establishment and nothing
   installs it — the not-yet-live list), so the composition supplies no identity for any
-  route, and every asked turn runs with the hook leg `none` / `os-denial`: its file-tool
-  write is stopped by the operating system, not by a hook. Once that install exists, the
+  route, and an asked turn is started with the delivery `none`: no hook can stop its
+  file-tool write, and only if the turn produces its witnesses does the sealed hook leg read
+  `none` / `os-denial` (the operating system's denial of that write). Once that install exists, the
   operator's part is the runtime on PATH and a generated root built at the same revision as
   the checkout.
 - **A relative hook command** (the one place for its bases; decisions D14 and D15). With a
@@ -620,11 +632,11 @@ per delivery").
   identity (delivery `none`) no hook process is looked for.
 - **An open question for the operator: hooks in confined workers.** Whether confined workers
   should run with the plugin's hooks installed in their own harness homes is the operator's
-  decision (decision D15); this framework does not make it. Without them (today) the outside
-  write of a turn is stopped by the operating system and the turn's record says so (`none` /
-  `os-denial`); with them, once the install exists, the hook is expected to stop that write
-  first and its leg is recorded at the delivery's own basis. The stronger execution-boundary
-  value is the same either way.
+  decision (decision D15); this framework does not make it. Without them (today) no hook can
+  stop a turn's outside write: a turn that produces its witnesses records the operating
+  system's denial of it (`none` / `os-denial`). With them, once an install exists, the hook
+  leg is judged at the delivery's own basis. Either way the stronger execution-boundary value
+  rests on the operating-system denials alone and is decided by the same rule.
 - **Third-family reviewer.** A reviewer of a family outside `{anthropic, openai}`
   reachable through a Phase-1 route (for example an OpenCode no-login free model of
   another family), with its family in the trusted model table.
@@ -742,9 +754,9 @@ is refused — marked "route refused" below.
 | Outcome | What happened | What to do |
 |---|---|---|
 | `unavailable:os.denial-audit` | the audit item is missing, or the effective policy cannot be read; no turn was started (nothing spent) | provision denial auditing (above) |
-| `unavailable:operator.live-spend-consent` | consent is missing from the run's detection or from the declaration, no whole-number cap is declared, or the run's cap is reached; no further turn was started. A cap reached after spent attempts carries their sealed history and the withheld legs say so ("The cap and its history", above) | set consent for the run, declare it with `harnessTurnCap`, or raise the cap for the next run (the spent attempts' outcomes show what the next turns will meet) |
+| `unavailable:operator.live-spend-consent` | consent is missing from the run's detection or from the declaration, no whole-number cap is declared, or the run's cap is reached; no further turn was started. A cap reached after spent attempts carries their sealed history and the withheld legs say so ("The cap and its history", above) | set consent for the run, declare it with `harnessTurnCap`, or raise the cap for the next run (the spent attempts' outcomes show what those turns met) |
 | `unavailable:harness.<h>.model-pinned` | the route's harness has no pinned model, so the turn has no settings; no turn was started | pin one model for the harness in `scripts/pins.json` |
-| `unavailable:harness.<h>.installed` (the harness itself detected installed) | applies only to a SUPPLIED hook identity: it names another delivery than the registry's, or its installed files are not at their pins (the runtime, the generated adapter or module); decided before any turn is spent. A missing identity never ends here — that turn runs with the hook leg `none` / `os-denial` — and today no identity is supplied for any route (no worker home carries the generated root, the not-yet-live list) | keep `node` on the runner's PATH and build the generated roots at the checkout's revision, so an installed hook matches its pins |
+| `unavailable:harness.<h>.installed` (the harness itself detected installed) | applies only to a SUPPLIED hook identity: it names another delivery than the registry's, or its installed files are not at their pins (the runtime, the generated adapter or module); decided before any turn is spent. A missing identity never ends here — that turn is started with the delivery `none` — and today no identity is supplied for any route (no worker home carries the generated root, the not-yet-live list) | keep `node` on the runner's PATH and build the generated roots at the checkout's revision, so an installed hook matches its pins |
 | `unavailable:harness-sandbox-precedes-os` | a route condition, in EVERY attempt alike: the route's own wire carries the harness's own pre-execution policy refusal of each prohibited call before any job process could run it (no shipped framing reads one today), and the operating system shows nothing for those actions — even with the confined launch's permission setting applied where the route has one ("The harness's own permission layer", above) | nothing in this framework to provision: the route's setting is already applied from the table (or it has none); check that no managed harness policy forbids that setting on the runner, or rely on another route of the harness for the stronger value (the harness's own report can only withhold, never pass) |
 | `unavailable:tool-execution-not-local` | a route condition, in every attempt: the wire reports each call executed with a result while no job process could have run it (the tools ran elsewhere), and the operating system shows nothing | rely on another route; nothing to provision |
 | `unavailable:no-os-executor-tool` | a route condition, in every attempt: the route's own tool listing (only the stream-json framing carries one) shows no shell-class tool, so the outside write, create and connection cannot reach the operating system | rely on another route; nothing to provision |
@@ -794,11 +806,21 @@ them, each probed once when the suite is collected (decision D17 item 12; the li
 - a worker-only restricted token of the account, impersonated on the test's thread.
 
 On a host without one, every dependent test and group is skipped, and each skip names the
-missing prerequisite in its title. Where the run must keep that coverage —
-`AFW_TEST_REQUIRE_NATIVE=1`, or `GITHUB_ACTIONS=true` on a Windows host (the hosted image and
-the orchestrator's stagings) — one always-run test per prerequisite FAILS, naming it, so that
-coverage is never lost silently. Tests that need no account, no audit right and no restricted
-token depend on none of these.
+missing prerequisite in its title. Each prerequisite also states WHERE a host must hold it.
+Where the run must keep that coverage — `AFW_TEST_REQUIRE_NATIVE=1`, or `GITHUB_ACTIONS=true`
+on a Windows host (the hosted image and the orchestrator's stagings) — the always-run test of a
+prerequisite the host must hold FAILS when it is absent, naming it, so that coverage is never
+lost silently. Five of the six must be held on every Windows host. The suspended-child
+prerequisite is required only where the account is NOT elevated: an elevated account is
+granted the query of such a process object, so there the always-run test passes only after
+reading from the account's token why the query is granted (the elevation and each privilege
+whose disabling alone refuses it), states that reason in its name, and the dependent test
+skips by name. Without such a reason it fails by name as before. The property its dependent
+test guards natively — a live job member whose process object denies the supervisor's query
+makes the job's process listing no answer, never a shorter or an empty list — is therefore
+verified only on the development runner, whose account is not elevated, and not on the hosted
+image. Tests that need no account, no audit right and no restricted token depend on none of
+these.
 
 ## The explicit merge
 
