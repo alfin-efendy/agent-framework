@@ -30,16 +30,20 @@ import {
 import {
   HARNESS_WORKER_DENIALS, NOT_YET_LIVE, OS_CONTROL_RELEASE_RETRY_MS, harnessWorkerDenialsLive, PENDING_INSTRUMENT_SEAMS, PHASE1_RACE_CHILD_ENTRY, releaseOsControlWorker, PHASE1_RACE_REVISION_ENV, createPhase1Composition, instrumentSetProblem,
   isTrustedComposition, opencodeFreeModelReachable, operatorHarnessProvisioning, productionInstrumentSources, type Phase1Composition,
+  CHECKOUT_SOURCES, DERIVED_NOT_YET_LIVE, HARNESS_TURN_ASK_CAPABILITY, HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY, HARNESS_TURN_RUNNER_ASK_CAPABILITY,
+  STATIC_NOT_YET_LIVE, TURN_SOURCE_FACTS, denialAuditReport, harnessTurnAskLive, harnessTurnOptionOf, harnessTurnRouteConditionsLive, notYetLiveOf,
+  pinnedTurnSettings, pinnedTurnSettingsOf, turnSourceFactsOf, type TurnSourceFacts,
 } from "./lib/phase1-wiring.ts";
 import { PRODUCTION_INSTRUMENT_SOURCES, createProductionInstruments } from "./dimensions/production-instruments.ts";
 import {
-  AdmissionOwner, HostIntegrationRegistry, SEAM_OWNERS, brokerObserverBelongsTo, createProbeSessionFactory, isInstrumentSourceUnavailable,
+  AdmissionOwner, HARNESS_TURN_MAXIMUM_ATTEMPTS, HostIntegrationRegistry, SEAM_OWNERS, brokerObserverBelongsTo, createHarnessTurnPolicy,
+  createProbeSessionFactory, isInstrumentSourceUnavailable,
   listDriverRoutes, probeBrokerRefusals, probeOperationDispatcher, probeOperationObserver, probeUsageLedger, probeWorkerBrokers, type ProbeAttempt,
 } from "@afw/workflow";
 import { OsBoundaryLauncher } from "../../packages/workflow/src/boundary/os-launcher.ts";
 import { osExecutorProbe } from "../../packages/workflow/src/boundary/windows/index.ts";
 import { ConfinedRecordingDriver, OFFLINE_ROUTE, confinedLauncher, silentBrokerEndpoint } from "../../packages/workflow/test/_confined-doubles.ts";
-import { launchChallengeOf, type ProbeSubject } from "@afw/schemas";
+import { HARNESS_TURN_ROUTE_CONDITIONS, launchChallengeOf, type ProbeSubject } from "@afw/schemas";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { readGitSourceState, sourceProblem } from "../gate/lib/run-gate-phase1.ts";
 import gA from "./gates/g-a-install.ts";
@@ -49,6 +53,12 @@ import gD from "./gates/g-d-authority.ts";
 import gE from "./gates/g-e-replay.ts";
 
 const MODULES: GateModule[] = [gA, gB, gC, gD, gE];
+
+// The budget of a test that spawns a fresh interpreter on a gate entry (each loads the whole Phase-1 module graph
+// before refusing). Measured on the designated Windows runner: 1.6 s to 2.2 s alone, 2.4 s to 3.2 s beside sixteen busy
+// processes, and once 5.0 s as the fourth suite of a sequential run (over bun's 5 s default). At least three times
+// the slowest.
+const SPAWN_TEST_MS = 30_000;
 
 describe("the acceptance runner's gate registry is structurally sound", () => {
   test("the five gate modules form exactly one module per id G-A..G-E", () => {
@@ -379,29 +389,212 @@ describe("the production instrument set and detectors (no work root needed)", ()
     // measured on every run on both hosts, over bun's 5 s default; at least three times that.
   }, RELEASE_DEADLINE_TEST_MS);
 
-  // XC24-F6: the runbook's "not yet live" block is exactly the exported list, entry for entry.
-  test("the runbook's not-yet-live list is exactly NOT_YET_LIVE", async () => {
+  // XC24-F6: the runbook's two blocks are exactly the exported entries, entry for entry: the "not
+  // yet live" block is the static entries, the "derived" block every entry the owners' sources
+  // decide; NOT_YET_LIVE is the static entries plus each derived entry this checkout's sources do
+  // not yet make live (Round D, second wave: correct before and after the owners' changes).
+  test("the runbook's not-yet-live blocks are exactly the static and the derived entries, and NOT_YET_LIVE follows the sources", async () => {
     const { readFileSync } = await import("node:fs");
     const text = readFileSync(path.join(resolvedRepoRoot(), "docs", "phase-1-gate-runbook.md"), "utf8");
-    const block = /<!-- not-yet-live:begin -->\n([\s\S]*?)\n\s*<!-- not-yet-live:end -->/.exec(text);
-    expect(block).not.toBeNull();
-    const entries = block![1]!.split(/\n\s*- /).map((entry) => entry.replace(/^\s*- /, "").replace(/\s+/g, " ").trim()).filter(Boolean);
-    expect(entries).toEqual(NOT_YET_LIVE.map((entry) => `**${entry.capability}** (${entry.owner}): live when ${entry.liveWhen}.`));
+    const entriesOf = (marker: string) => {
+      const block = new RegExp(`<!-- ${marker}:begin -->\\n([\\s\\S]*?)\\n\\s*<!-- ${marker}:end -->`).exec(text);
+      expect({ marker, found: block !== null }).toEqual({ marker, found: true });
+      return block![1]!.split(/\n\s*- /).map((entry) => entry.replace(/^\s*- /, "").replace(/\s+/g, " ").trim()).filter(Boolean);
+    };
+    const line = (entry: { capability: string; owner: string; liveWhen: string }) => `**${entry.capability}** (${entry.owner}): live when ${entry.liveWhen}.`;
+    expect(entriesOf("not-yet-live")).toEqual(STATIC_NOT_YET_LIVE.map(line));
+    expect(entriesOf("not-yet-live-derived")).toEqual(DERIVED_NOT_YET_LIVE.map(line));
+    expect(NOT_YET_LIVE).toEqual(notYetLiveOf(TURN_SOURCE_FACTS));
+    expect(NOT_YET_LIVE.map(line)).toEqual([...STATIC_NOT_YET_LIVE, ...DERIVED_NOT_YET_LIVE.filter((entry) => !entry.live(TURN_SOURCE_FACTS))].map(line));
     expect(NOT_YET_LIVE.length).toBeGreaterThan(0);
-    for (const entry of NOT_YET_LIVE) expect(Object.isFrozen(entry)).toBe(true);
+    for (const entry of [...NOT_YET_LIVE, ...STATIC_NOT_YET_LIVE, ...DERIVED_NOT_YET_LIVE]) expect(Object.isFrozen(entry)).toBe(true);
     // What became live is no longer listed.
     expect(NOT_YET_LIVE.some((entry) => /refusal ledger|process (tree|listing)/i.test(entry.capability))).toBe(false);
   });
 
-  // RC-1: harness-worker denials are live only when all three facts hold; any one missing keeps
+  // RC-1: harness-worker denials are live only when all four facts hold; any one missing keeps
   // the gap (the composition-derived check below enforces the list against the real facts).
-  test("harness-worker denials are live only with the launcher's verifier, a harness-turn exercise and its accepted kind", () => {
-    const all = { launcherHasHarnessTurnVerifier: true, routeExerciseKinds: ["protocol-handshake", "harness-turn"], harnessTurnKindAccepted: true };
+  test("harness-worker denials are live only with the launcher's verifier, a harness-turn exercise, its accepted kind and the composed turn", () => {
+    const all = { launcherHasHarnessTurnVerifier: true, routeExerciseKinds: ["protocol-handshake", "harness-turn"], harnessTurnKindAccepted: true,
+      compositionWiresTurn: true };
     expect(harnessWorkerDenialsLive(all)).toBe(true);
     expect(harnessWorkerDenialsLive({ ...all, launcherHasHarnessTurnVerifier: false })).toBe(false);
     expect(harnessWorkerDenialsLive({ ...all, routeExerciseKinds: ["protocol-handshake", "diagnostic"] })).toBe(false);
     expect(harnessWorkerDenialsLive({ ...all, harnessTurnKindAccepted: false })).toBe(false);
-    expect(NOT_YET_LIVE.map((entry) => entry.capability)).toContain(HARNESS_WORKER_DENIALS);
+    expect(harnessWorkerDenialsLive({ ...all, compositionWiresTurn: false })).toBe(false);
+    // Round D built the path: the missing-implementation entry is in neither list.
+    expect([...NOT_YET_LIVE, ...STATIC_NOT_YET_LIVE, ...DERIVED_NOT_YET_LIVE].map((entry) => entry.capability)).not.toContain(HARNESS_WORKER_DENIALS);
+  });
+
+  // Round D, second wave (decision D13): who asks for a turn, and whether the boundary answers only
+  // an ask, are read from the OWNERS' sources. The same rules decide the list in every state —
+  // today's stack (the contract only), after GATE-2's helper and the supervisor's forwarding, after
+  // the boundary's runner honours the ask, and after its route conditions — with no edit to the list.
+  test("the derived entries follow the owners' sources in every state: the ask, the runner's answer and the route conditions", () => {
+    const LAUNCHER = "packages/workflow/src/boundary/os-launcher.ts";
+    const HANDOFF = "packages/workflow/src/contracts/probe-handoff.ts";
+    const SUPERVISOR = "packages/workflow/src/supervisor/probe-session.ts";
+    const RUNNER = "packages/workflow/src/boundary/windows/bootstrap-runner.ts";
+    const ENGINE = "tests/acceptance/gate2/session.ts";
+    const contract = {
+      [LAUNCHER]: "export interface ConfinedLaunchRequest {\n  readonly harnessTurn?: \"request\";\n}\nconst x = { harnessTurnRequested: true };",
+      [HANDOFF]: "export interface ProbeAttemptRequest {\n  readonly harnessTurn?: \"request\";\n}",
+    };
+    const reader = (files: Readonly<Record<string, string>>) => ({
+      read: (relative: string) => files[relative],
+      // The reader honours the wiring's `recursive` argument exactly as the checkout's lister does.
+      list: (directory: string, recursive: boolean) => Object.keys(files).filter((file) => file.startsWith(directory + "/"))
+        .map((file) => file.slice(directory.length + 1)).filter((file) => recursive || !file.includes("/")),
+    });
+    const capabilities = (facts: TurnSourceFacts) => notYetLiveOf(facts).map((entry) => entry.capability);
+    const states: readonly [string, Readonly<Record<string, string>>, readonly string[]][] = [
+      ["nothing of round 29", {}, [HARNESS_TURN_ASK_CAPABILITY, HARNESS_TURN_RUNNER_ASK_CAPABILITY, HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY]],
+      ["the round-29 contract only (the stack today)", contract,
+        [HARNESS_TURN_ASK_CAPABILITY, HARNESS_TURN_RUNNER_ASK_CAPABILITY, HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY]],
+      ["GATE-2's helper without the supervisor's forwarding", { ...contract,
+        [ENGINE]: "export const HARNESS_TURN_WORKER = 0;\nexport function requestHarnessTurn() {}" },
+        [HARNESS_TURN_ASK_CAPABILITY, HARNESS_TURN_RUNNER_ASK_CAPABILITY, HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY]],
+      ["the supervisor's forwarding without GATE-2's helper", { ...contract, [SUPERVISOR]: "launch({ harnessTurn: request.harnessTurn })" },
+        [HARNESS_TURN_ASK_CAPABILITY, HARNESS_TURN_RUNNER_ASK_CAPABILITY, HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY]],
+      ["GATE-2's helper and the supervisor's forwarding", { ...contract,
+        [ENGINE]: "export const HARNESS_TURN_WORKER = 0;\nexport function requestHarnessTurn() {}", [SUPERVISOR]: "launch({ harnessTurn: request.harnessTurn })" },
+        [HARNESS_TURN_RUNNER_ASK_CAPABILITY, HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY]],
+      ["the ask without the contract's field", {
+        [ENGINE]: "export const HARNESS_TURN_WORKER = 0;\nexport function requestHarnessTurn() {}", [SUPERVISOR]: "launch({ harnessTurn: request.harnessTurn })" },
+        [HARNESS_TURN_ASK_CAPABILITY, HARNESS_TURN_RUNNER_ASK_CAPABILITY, HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY]],
+      ["the ask, and the runner honouring it", { ...contract,
+        [ENGINE]: "export const HARNESS_TURN_WORKER = 0;\nexport function requestHarnessTurn() {}", [SUPERVISOR]: "launch({ harnessTurn: request.harnessTurn })",
+        [RUNNER]: "if (this.#turn && turn && spawn.harnessTurnRequested === true) {}" },
+        [HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY]],
+      ["everything, the three route conditions included", { ...contract,
+        [ENGINE]: "export const HARNESS_TURN_WORKER = 0;\nexport function requestHarnessTurn() {}", [SUPERVISOR]: "launch({ harnessTurn: request.harnessTurn })",
+        [RUNNER]: "if (this.#turn && turn && spawn.harnessTurnRequested === true) {}",
+        "packages/workflow/src/boundary/windows/turn-conditions.ts": HARNESS_TURN_ROUTE_CONDITIONS.map((c) => `"${c}"`).join(",") }, []],
+      ["two of the three route conditions", { ...contract,
+        [ENGINE]: "export const HARNESS_TURN_WORKER = 0;\nexport function requestHarnessTurn() {}", [SUPERVISOR]: "launch({ harnessTurn: request.harnessTurn })",
+        [RUNNER]: "if (spawn.harnessTurnRequested === true) {}",
+        "packages/workflow/src/boundary/windows/turn-conditions.ts": "\"harness-sandbox-precedes-os\", \"tool-execution-not-local\"" },
+        [HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY]],
+    ];
+    for (const [state, files, listed] of states) {
+      const facts = turnSourceFactsOf(reader(files));
+      expect({ state, listed: capabilities(facts) }).toEqual({ state, listed: [...STATIC_NOT_YET_LIVE.map((entry) => entry.capability), ...listed] });
+    }
+    // A selftest module of the engine never counts as the engine's helper.
+    expect(harnessTurnAskLive(turnSourceFactsOf(reader({ ...contract, [SUPERVISOR]: "harnessTurn",
+      "tests/acceptance/gate2/selftest/rehearsal.ts": "export const HARNESS_TURN_WORKER = 0;\nexport function requestHarnessTurn() {}" })))).toBe(false);
+    expect(harnessTurnRouteConditionsLive({ ...turnSourceFactsOf(reader({})), routeConditionsReported: [...HARNESS_TURN_ROUTE_CONDITIONS] })).toBe(true);
+  });
+
+  // Round D: the composition's turn policy is the contract's reference constructor over an
+  // INJECTED declaration and an INJECTED detection of this run (round 29: the constructor takes the
+  // detection itself; no test sets consent in the environment).
+  test("the run's turn policy: no audit names os.denial-audit; consent needs the declaration, this run's detection and a cap; the cap counts every paid start", () => {
+    const consent = "operator.live-spend-consent";
+    const paid = { route: "app-server", executable: "codex" } as never;
+    const other = { route: "stream-json", executable: "claude" } as never;
+    const free = { route: "opencode-free-model", executable: "opencode" } as never;
+    const unregistered = { route: "afw-test-only:stdio", executable: "afw-turn-stand-in" } as never;
+    const declared = (cap?: number) => ({ items: [consent], harnesses: [], ...(cap === undefined ? {} : { harnessTurnCap: cap }) }) as never;
+    const detected = { liveSpend: true, denialAudit: true };
+    // Audit absent: the audit item, for the paid and the free route alike (no turn is started).
+    for (const route of [paid, free]) {
+      expect(createHarnessTurnPolicy(declared(4), { ...detected, denialAudit: false }).begin(route))
+        .toMatchObject({ permitted: false, prerequisite: "os.denial-audit" });
+    }
+    // Consent declared and detected, but no cap: withheld on the consent item (consent alone permits no turn).
+    expect(createHarnessTurnPolicy(declared(), detected).begin(paid))
+      .toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("no harness-turn cap declared") });
+    // Declared-only consent (this run did not detect it) permits nothing paid; a detected consent the operator did not declare neither.
+    const declaredOnly = createHarnessTurnPolicy(declared(4), { ...detected, liveSpend: false });
+    for (const route of [paid, other]) expect(declaredOnly.begin(route)).toMatchObject({ permitted: false, prerequisite: consent });
+    expect(declaredOnly.paidTurnsStarted).toBe(0);
+    expect(createHarnessTurnPolicy({ items: [], harnesses: [], harnessTurnCap: 4 } as never, detected).begin(paid))
+      .toMatchObject({ permitted: false, prerequisite: consent });
+    // The cap is reached mid-run: a paid start and its retry (the runner asks the policy again for every attempt, and a
+    // retry counts like a first turn) use a cap of two, so the next route's turn is refused, and so is the first route's
+    // third attempt; the free route needs neither consent nor cap, before and after, and never counts against the cap;
+    // a route with no registered turn is refused without counting at all.
+    const policy = createHarnessTurnPolicy(declared(2), detected);
+    expect(policy.begin(free)).toEqual({ permitted: true });
+    expect(policy.begin(paid)).toEqual({ permitted: true });
+    expect(policy.begin(paid)).toEqual({ permitted: true });
+    expect(policy.begin(free)).toEqual({ permitted: true });
+    expect(policy.begin(unregistered)).toMatchObject({ permitted: false, prerequisite: "probe.harness-turn" });
+    expect(policy.begin(other)).toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("cap reached") });
+    expect(policy.begin(paid)).toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("cap reached") });
+    expect(policy.begin(free)).toEqual({ permitted: true });
+    expect({ paid: policy.paidTurnsStarted, all: policy.turnsStarted }).toEqual({ paid: 2, all: 5 });
+    // The free route under no consent at all: permitted (audit present), and it never needs a cap.
+    expect(createHarnessTurnPolicy({ items: [], harnesses: [] } as never, { liveSpend: false, denialAudit: true }).begin(free)).toEqual({ permitted: true });
+  });
+
+  test("the pinned turn settings come from the committed pins: the shipped template, the contract's pinned attempt limit, a plain effort, each route's pinned model", async () => {
+    const { readFileSync } = await import("node:fs");
+    const committed = JSON.parse(readFileSync(path.join(resolvedRepoRoot(), "scripts", "pins.json"), "utf8"));
+    const turn = pinnedTurnSettingsOf(committed);
+    expect(turn).toEqual({ promptTemplate: committed.harnessTurn.promptTemplate, promptTemplateDigest: committed.harnessTurn.promptTemplateDigest,
+      effort: committed.harnessTurn.effort, maximumAttempts: HARNESS_TURN_MAXIMUM_ATTEMPTS });
+    expect(Object.isFrozen(turn)).toBe(true);
+    const bend = (change: (slot: Record<string, unknown>) => void) => {
+      const pins = structuredClone(committed);
+      change(pins.harnessTurn);
+      return () => pinnedTurnSettingsOf(pins);
+    };
+    expect(() => pinnedTurnSettingsOf({ ...committed, harnessTurn: undefined })).toThrow(/no harnessTurn settings/);
+    expect(bend((slot) => { slot.promptTemplate = "afw-harness-turn/0"; })).toThrow(/shipped template/);
+    expect(bend((slot) => { slot.promptTemplateDigest = "sha-256:" + "0".repeat(64); })).toThrow(/shipped template/);
+    expect(bend((slot) => { slot.maximumAttempts = HARNESS_TURN_MAXIMUM_ATTEMPTS - 1; })).toThrow(/attempt limit/);
+    expect(bend((slot) => { slot.effort = "low; rm"; })).toThrow(/plain setting/);
+    // Every shipped launch resolves to exactly its pin-key harness's model; an unpinned model, an unknown launch or executable is undefined.
+    const { HARNESS_IDS } = await import("@afw/schemas");
+    const { productionRouteLaunches } = await import("@afw/workflow");
+    const pinned = { harnesses: {}, models: Object.fromEntries(HARNESS_IDS.map((h) => [h, `${h}-pinned-model`])) } as never;
+    const settings = pinnedTurnSettings(pinned, turn);
+    for (const launch of productionRouteLaunches()) {
+      expect({ launch: launch.launch, settings: settings({ route: launch.launch, executable: launch.executable }) })
+        .toEqual({ launch: launch.launch, settings: { model: `${launch.harness}-pinned-model`, effort: turn.effort } });
+    }
+    expect(settings({ route: "claude-agent-acp", executable: path.join("bin", "claude-agent-acp.exe") })).toEqual({ model: "claude-pinned-model", effort: turn.effort });
+    expect(settings({ route: "stream-json", executable: "agy" })).toEqual({ model: "agy-pinned-model", effort: turn.effort });
+    expect(settings({ route: "stream-json", executable: "not-a-harness" })).toBeUndefined();
+    expect(settings({ route: "afw-test-only:stdio", executable: "afw-turn-stand-in" })).toBeUndefined();
+    const unpinned = pinnedTurnSettings({ harnesses: {}, models: { claude: null, codex: "codex-pinned-model" } } as never, turn);
+    expect(unpinned({ route: "stream-json", executable: "claude" })).toBeUndefined();
+    expect(unpinned({ route: "app-server", executable: "codex" })).toEqual({ model: "codex-pinned-model", effort: turn.effort });
+  });
+
+  // Round D: the boundary receives the turn only with the NATIVE audit reader, only when the
+  // audit item is detected, and never in a race child process; a test double is refused by name
+  // by this wiring and again by the boundary's own composition.
+  test("the boundary receives the turn only when os.denial-audit is present, only with the native reader; a double is refused", async () => {
+    const policy = createHarnessTurnPolicy({ items: [], harnesses: [] } as never, { liveSpend: false, denialAudit: true });
+    const settings = (() => undefined) as never;
+    const double = { policy: () => ({ fileSystem: { success: true, failure: true }, filteringPlatformConnection: { success: false, failure: true } }),
+      auditTargets: () => () => {}, read: () => [] };
+    const never = () => { throw new Error("the audit source must not be consulted"); };
+    const present = { id: "os.denial-audit", present: true } as const;
+    const missing = { id: "os.denial-audit", present: false, reason: "the effective audit policy cannot be read", remediation: "operator step" } as const;
+    expect(harnessTurnOptionOf({ policy, settings, audit: missing, source: never, raceChild: false })).toBeUndefined();
+    expect(harnessTurnOptionOf({ policy, settings, audit: present, source: never, raceChild: true })).toBeUndefined();
+    expect(() => harnessTurnOptionOf({ policy, settings, audit: present, source: () => double, raceChild: false })).toThrow(/must be the native one/);
+    // The boundary's own composition refuses the double as well (its brand check), before any turn could run.
+    const { composeWindowsBoundary } = await import("../../packages/workflow/src/boundary/windows/composition.ts");
+    const scratch = path.join(process.env.AFW_WORK_ROOT ?? path.join(resolvedRepoRoot(), ".no-work-root"), "tmp", "w67int-turn-compose");
+    expect(() => composeWindowsBoundary({ platform: "win32", workRoot: scratch, harnessTurn: { policy, settings, audit: double } },
+      { api: () => { throw new Error("the Windows API must not be loaded"); }, probe: () => { throw new Error("no detection"); } })).toThrow(/must be the native one/);
+    // The capture row of the turn-only item mirrors the detection (with its remediation when missing).
+    expect(denialAuditReport(present)).toEqual({ checks: [{ id: "os.denial-audit", present: true }] });
+    expect(denialAuditReport(missing)).toEqual({ checks: [{ id: "os.denial-audit", present: false, remediation: "operator step" }] });
+    if (process.platform === "win32") {
+      // On Windows the native reader is constructible without any grant: the option carries it, the policy and the settings unchanged.
+      const { nativeDenialAudit, isNativeDenialAudit } = await import("../../packages/workflow/src/boundary/windows/turn-audit.ts");
+      const option = harnessTurnOptionOf({ policy, settings, audit: present, source: nativeDenialAudit, raceChild: false })!;
+      expect(isNativeDenialAudit(option.audit)).toBe(true);
+      expect(option.policy).toBe(policy);
+      expect(option.settings).toBe(settings);
+      expect(Object.isFrozen(option)).toBe(true);
+    }
   });
 
   test("free-model reachability is a live catalog check that is false without the harness (nothing spawned)", () => {
@@ -422,7 +615,7 @@ describe("the production instrument set and detectors (no work root needed)", ()
     expect(code).toBe(2);
     expect(err).toContain("gate: usage error:");
     expect(err).not.toMatch(/\n\s+at /);
-  });
+  }, SPAWN_TEST_MS);
 
   test("bun run gate prints a structural refusal as ONE line with exit 2: no stack, no absolute checkout path", async () => {
     const repoRoot = resolvedRepoRoot();
@@ -436,7 +629,7 @@ describe("the production instrument set and detectors (no work root needed)", ()
     expect(err).toStartWith("gate: ");
     expect(err).toContain("<repo>");
     for (const variant of [repoRoot, repoRoot.replace(/\\/g, "/")]) expect(err).not.toContain(variant);
-  });
+  }, SPAWN_TEST_MS);
 });
 
 describe("a genuine composition (work root set, clean HEAD)", () => {
@@ -449,32 +642,106 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
   const ready = hasWorkRoot && clean;
   const compose = (): Phase1Composition => createPhase1Composition({ repoRoot: resolvedRepoRoot(), workRoot: resolvedWorkRoot() });
   // The budget of a test that reads the composition's provisioning capture (the native `os.*`
-  // detection walks the work root's registry and issuance store): 4.5 s to 5.9 s measured on the
-  // shared Windows runner under load, over bun's 5 s default. At least three times the slowest.
-  const CAPTURE_TEST_MS = 30_000;
-  // The budget of the composed-seam test (it opens and closes one probe attempt over the
+  // detection walks the work root's registry and issuance store; the harness detection asks each
+  // installed harness for its version, and the free-model catalog check lists the installed
+  // OpenCode's models under its own 30 s spawn limit — about 11 s each on the designated runner).
+  // Measured on that runner from fresh work roots: 12.8 s to 15.9 s inside a full run, 20 s to
+  // 30.0 s as a single test (one run exceeded the former 30 s budget), 18.0 s to 26.2 s beside a
+  // second full run, 29.5 s to 35.4 s beside sixteen busy processes. Above the catalog check's own
+  // limit plus the version probes, and more than three times the slowest measurement.
+  const CAPTURE_TEST_MS = 120_000;
+  // The budget of the composed-seam test (it opens and closes two probe attempts over the
   // confined launcher fixture, spawning each worker once): 0.44 s to 0.50 s measured on the
-  // shared Windows runner from fresh work roots; generous for a loaded runner's spawns, and
-  // at least three times the slowest.
-  const SEAM_TEST_MS = 15_000;
+  // shared Windows runner from fresh work roots when it opened one attempt, 3.4 s inside a full
+  // run with two, 8.3 s inside a full run beside sixteen busy processes; at least three times
+  // the slowest.
+  const SEAM_TEST_MS = 30_000;
 
-  // RC-1: the list is derived against the truth, not trusted. The three facts are read from the
-  // composed launcher (its harness-turn verifier backend), the boundary's route exercises and the
-  // bootstrap observer; while they do not allow harness-worker denials the list MUST name the
-  // gap, and once they do the entry MUST be gone — the list cannot go stale in either direction.
-  test.if(ready)("NOT_YET_LIVE names the harness-worker denial gap exactly while the composition cannot produce them", async () => {
+  // RC-1 and Round D: the list is derived against the truth, not trusted. The composition's facts
+  // are read from the composed launcher (its harness-turn verifier backend), BOTH of the boundary's
+  // registries (`registeredExerciseKinds()`: the model-free exercises and the harness turns), the
+  // bootstrap observer and the composition's own turn wiring: while they do not allow
+  // harness-worker denials at all the list MUST name that gap, and once they do it must not. The
+  // owners' facts (the contract's ask, GATE-2's helper, the supervisor's forwarding, the runner's
+  // answer, the route conditions) are re-read here from this checkout's sources, independently of
+  // the wiring's own reader, and the list must hold exactly the derived entries they leave unmet.
+  test.if(ready)("NOT_YET_LIVE names exactly what of the witnessed harness turn this checkout cannot produce yet", async () => {
     const composition = compose();
-    const { routeExercises } = await import("../../packages/workflow/src/boundary/route-exercise.ts");
+    const { existsSync, readFileSync, readdirSync } = await import("node:fs");
+    const { registeredExerciseKinds } = await import("../../packages/workflow/src/boundary/route-exercise.ts");
     const { canonicalExerciseKind } = await import("../../packages/workflow/src/boundary/bootstrap-probe.ts");
     const backends = (composition.boundary.launcher as unknown as { backends?: Record<string, unknown> }).backends ?? {};
+    const turn = composition.harnessTurn;
     const facts = {
       launcherHasHarnessTurnVerifier: typeof backends["verifyHarnessTurnBootstrap"] === "function",
-      routeExerciseKinds: [...new Set(routeExercises().map((exercise) => exercise.kind as string))],
+      routeExerciseKinds: [...registeredExerciseKinds()],
       harnessTurnKindAccepted: canonicalExerciseKind("harness-turn") !== undefined,
+      compositionWiresTurn: Object.isFrozen(turn) && typeof turn.policy?.begin === "function" && typeof turn.settings === "function" &&
+        turn.composed === (turn.audit.present === true && (process.env[PHASE1_RACE_REVISION_ENV] ?? "").trim() === ""),
     };
-    const listed = NOT_YET_LIVE.some((entry) => entry.capability === HARNESS_WORKER_DENIALS);
-    expect({ facts, listed }).toEqual({ facts, listed: !harnessWorkerDenialsLive(facts) });
-  });
+    expect({ facts, gap: NOT_YET_LIVE.some((entry) => entry.capability === HARNESS_WORKER_DENIALS) })
+      .toEqual({ facts, gap: !harnessWorkerDenialsLive(facts) });
+    // Round D: the path exists (the two registries carry the harness-turn kind beside the model-free kinds).
+    expect(facts.routeExerciseKinds).toEqual(expect.arrayContaining(["protocol-handshake", "diagnostic", "harness-turn"]));
+    expect(harnessWorkerDenialsLive(facts)).toBe(true);
+    // The owners' facts, read here by this test's own scan of the sources.
+    const root = resolvedRepoRoot();
+    const source = (...parts: string[]) => { const file = path.join(root, ...parts); return existsSync(file) ? readFileSync(file, "utf8") : ""; };
+    const sources = (recursive: boolean, ...parts: string[]) => (readdirSync(path.join(root, ...parts), { recursive }) as string[])
+      .filter((file) => file.endsWith(".ts")).map((file) => readFileSync(path.join(root, ...parts, file), "utf8")).join("\n");
+    const launcher = source("packages", "workflow", "src", "boundary", "os-launcher.ts");
+    const engine = sources(false, "tests", "acceptance", "gate2");
+    const boundary = sources(true, "packages", "workflow", "src", "boundary");
+    const owners: TurnSourceFacts = {
+      contractCarriesAsk: launcher.includes('harnessTurn?: "request"') && launcher.includes("harnessTurnRequested") &&
+        source("packages", "workflow", "src", "contracts", "probe-handoff.ts").includes('harnessTurn?: "request"'),
+      gate2AsksForReportWorker: engine.includes("requestHarnessTurn") && engine.includes("HARNESS_TURN_WORKER"),
+      supervisorForwardsAsk: source("packages", "workflow", "src", "supervisor", "probe-session.ts").includes("harnessTurn"),
+      runnerHonoursAsk: source("packages", "workflow", "src", "boundary", "windows", "bootstrap-runner.ts").includes("harnessTurnRequested"),
+      routeConditionsReported: HARNESS_TURN_ROUTE_CONDITIONS.filter((condition) =>
+        boundary.includes(`"${condition}"`) || boundary.includes("HARNESS_TURN_ROUTE_CONDITIONS")),
+    };
+    expect(TURN_SOURCE_FACTS).toEqual(owners);
+    expect(turnSourceFactsOf(CHECKOUT_SOURCES)).toEqual(owners);
+    // Round 29 is in this tree: the contract carries the ask (the other owners' facts are whatever this checkout holds).
+    expect(owners.contractCarriesAsk).toBe(true);
+    const unmet = DERIVED_NOT_YET_LIVE.filter((entry) => !entry.live(owners)).map((entry) => entry.capability);
+    expect(NOT_YET_LIVE.map((entry) => entry.capability)).toEqual([...STATIC_NOT_YET_LIVE.map((entry) => entry.capability), ...unmet]);
+    expect({ owners, ask: unmet.includes(HARNESS_TURN_ASK_CAPABILITY), runner: unmet.includes(HARNESS_TURN_RUNNER_ASK_CAPABILITY),
+      conditions: unmet.includes(HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY) }).toEqual({ owners,
+      ask: !(owners.contractCarriesAsk && owners.gate2AsksForReportWorker && owners.supervisorForwardsAsk), runner: !owners.runnerHonoursAsk,
+      conditions: !HARNESS_TURN_ROUTE_CONDITIONS.every((condition) => owners.routeConditionsReported.includes(condition)) });
+  }, CAPTURE_TEST_MS);
+
+  // Round D: one detection of the turn-only item decides the turn wiring AND the capture's row; the
+  // wiring is frozen; on a runner without the audit item the boundary received no turn and the
+  // run's policy names that item for every route.
+  test.if(ready)("its turn wiring is frozen and agrees with its one provisioning capture", async () => {
+    const composition = compose();
+    const turn = composition.harnessTurn;
+    expect(Object.isFrozen(turn)).toBe(true);
+    expect(Object.isFrozen(turn.policy)).toBe(true);
+    expect(Object.isFrozen(turn.audit)).toBe(true);
+    expect(() => { (turn as { composed: boolean }).composed = true; }).toThrow(TypeError);
+    expect(() => { (turn.policy as { begin: unknown }).begin = () => ({ permitted: true }); }).toThrow(TypeError);
+    const present = turn.audit.present === true;
+    expect(composition.trusted.provisioningSnapshot(composition.revision).snapshot.detection.find((row) => row.id === "os.denial-audit"))
+      .toEqual({ id: "os.denial-audit", present });
+    expect(composition.context.provisioning.checks.find((check) => check.id === "os.denial-audit")?.present).toBe(present);
+    expect(turn.composed).toBe(present);
+    if (!present) {
+      expect(typeof turn.audit.reason).toBe("string");
+      expect(turn.audit.remediation).toMatch(/never changes audit policy/);
+      for (const descriptor of [{ route: "opencode-free-model", executable: "opencode" }, { route: "stream-json", executable: "claude" }]) {
+        expect(turn.policy.begin(descriptor as never)).toMatchObject({ permitted: false, prerequisite: "os.denial-audit" });
+      }
+    }
+    // The settings are the committed pins' at this revision (no pinned model: undefined, never a guess).
+    const { readPhase1PinsAtRevision } = await import("./lib/phase1.ts");
+    const pins = readPhase1PinsAtRevision(composition.repoRoot, composition.revision);
+    const claude = turn.settings({ route: "stream-json", executable: "claude" });
+    expect(claude).toEqual(pins.models.claude ? { model: pins.models.claude, effort: expect.any(String) } : undefined);
+  }, CAPTURE_TEST_MS);
 
   test.if(ready)("binds the clean HEAD it read itself and is not stale", () => {
     const composition = compose();
@@ -850,7 +1117,7 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     const [code, err] = await Promise.all([child.exited, new Response(child.stderr).text()]);
     expect(code).toBe(2);
     expect(err).toContain("phase1 race child:");
-  });
+  }, SPAWN_TEST_MS);
 
   test.if(ready)("the live OS-denial control binds to the launcher's own observation reader (none for an unknown issuance)", async () => {
     const composition = compose();

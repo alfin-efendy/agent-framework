@@ -3,10 +3,15 @@
 //
 // This module is the ONLY place the concrete Round-B modules are composed together for
 // the Phase-1 gates. `createPhase1Composition` builds, for the clean HEAD it reads itself:
-//   - ONE real Windows confinement boundary (`createWindowsBoundary`): its launcher is the
-//     single launcher every transport, the probe sessions and the gate legs open through;
-//     its broker principal resolver is the `brokerPeer` of every daemon; its `observer` is
-//     the supervisor authority the probe session serializes;
+//   - ONE real Windows confinement boundary (the boundary's composition over the production OS
+//     seam `createWindowsBoundary` uses): its launcher is the single launcher every transport,
+//     the probe sessions and the gate legs open through; its broker principal resolver is the
+//     `brokerPeer` of every daemon; its `observer` is the supervisor authority the probe session
+//     serializes;
+//   - the witnessed harness turn (Round D): ONE turn policy per run (the contract's reference
+//     constructor over the operator's declaration and its turn cap), the pinned turn settings of
+//     the committed pins, and the NATIVE audit reader, handed to the boundary only when the
+//     native detector finds `os.denial-audit` present (never a test double);
 //   - the probe- and gate-scoped production daemon factory (`createProbeScopedDaemon`)
 //     with the real ACP peers (the operator's generic peer included), the trusted route
 //     resolver, the trusted model-family resolver and the verified per-route evidence;
@@ -37,10 +42,11 @@
 
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import {
+  HARNESS_TURN_ROUTE_CONDITIONS,
   mergeProvisioningReports,
   provisioningSnapshotError,
   provisioningSnapshotOf,
@@ -70,6 +76,8 @@ import {
   awaitLauncherCrossRunSeal,
   buildProductionDrivers,
   committedPinnedModels,
+  createHarnessTurnPolicy,
+  HARNESS_TURN_MAXIMUM_ATTEMPTS,
   createModelFamilyResolver,
   createProbeScopedDaemon,
   createTrustedRegistryRoot,
@@ -84,6 +92,7 @@ import {
   probeRunControlChannel,
   probeUsageLedger,
   probeWorkerBrokers,
+  productionRouteLaunches,
   productionRouteResolver,
   readOnlyLaunchAssignment,
   runRegistryEntryPath,
@@ -100,6 +109,7 @@ import {
   type ConfinedRouteEvidence,
   type EstablishedConfinement,
   type Grant,
+  type RunHarnessTurnPolicy,
   type LauncherCrossRunObservation,
   type ModelFamilyResolver,
   type ProbeAttempt,
@@ -123,9 +133,20 @@ import {
 // The Windows confinement composition is imported from its own module, never through the
 // workflow barrel (the barrel stays free of the bun:ffi binding).
 import {
-  createWindowsBoundary, distinctCrossRunWorkers, osExecutorProbe,
-  type CrossRunControlChannel, type WindowsBoundary, type WindowsCrossRunWorker,
+  defaultProvisioningProbe, distinctCrossRunWorkers, osExecutorProbe,
+  type CrossRunControlChannel, type WindowsBoundary, type WindowsBoundaryOptions, type WindowsCrossRunWorker,
 } from "../../../packages/workflow/src/boundary/windows/index.ts";
+// The witnessed harness turn (Round D) is an option of the boundary's composition, which the
+// production entry `createWindowsBoundary()` does not forward: the composition is built here over
+// exactly the production OS seam that entry uses (the real `bun:ffi` API and the native detection).
+import { composeWindowsBoundary, type WindowsBoundaryInternals } from "../../../packages/workflow/src/boundary/windows/composition.ts";
+import { windowsApi } from "../../../packages/workflow/src/boundary/windows/ffi.ts";
+import {
+  DENIAL_AUDIT_ITEM, DENIAL_AUDIT_REMEDIATION, detectDenialAudit, isNativeDenialAudit, nativeDenialAudit,
+  type DenialAuditDetection, type DenialAuditSource,
+} from "../../../packages/workflow/src/boundary/windows/turn-audit.ts";
+import { HARNESS_TURN_PROMPT_DIGEST, HARNESS_TURN_PROMPT_TEMPLATE_ID, harnessName } from "../../../packages/workflow/src/boundary/route-exercise.ts";
+import type { EffectiveLaunchDescriptor } from "../../../packages/workflow/src/boundary/os-launcher.ts";
 // The supervisor (observer) authority the probe session serializes for its attempts; the
 // boundary's bootstrap runner records its observer-side controls under exactly this one.
 import { SUPERVISOR_OBSERVER_AUTHORITY } from "../../../packages/workflow/src/boundary/windows/bootstrap-runner.ts";
@@ -266,7 +287,10 @@ export function opencodeFreeModelReachable(input: {
   } catch {
     return false;
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    // A listing stopped by its timeout can leave the command shim's child holding a file of the
+    // scratch home for a while (Windows: the timeout stops the shell, not its child). The answer
+    // never depends on the cleanup: it retries, and a home still busy stays under the work root.
+    try { rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }); } catch { /* left under the work root */ }
   }
 }
 
@@ -331,8 +355,19 @@ export function productionHarnessHost(options: {
  */
 export const PENDING_INSTRUMENT_SEAMS: readonly SeamName[] = Object.freeze([]);
 
-/** The capability of `NOT_YET_LIVE` that the harness-turn facts decide (RC-1). */
+/**
+ * The capability the harness-turn facts decide (RC-1): listed in `NOT_YET_LIVE` only while the
+ * composition cannot produce harness-worker denials at all (a missing implementation). Round D
+ * built the path, so the derived check requires it to stay absent from the list.
+ */
 export const HARNESS_WORKER_DENIALS = "harness-worker denials — the witnessed harness turn that gives a route the stronger executionBoundary value";
+/** Who asks for the turn (decision D13): GATE-2's report worker, the ask forwarded by the supervisor's probe factory. */
+export const HARNESS_TURN_ASK_CAPABILITY = "the ask for the witnessed harness turn (GATE-2's report worker, forwarded by the supervisor's probe factory)";
+/** The boundary's runner starting a turn only when asked (decision D13). */
+export const HARNESS_TURN_RUNNER_ASK_CAPABILITY = "the boundary's turn runner answering only an establishment that asked";
+/** The capability the boundary's route-condition facts decide (decision D11: a follow-up of the boundary unit). */
+export const HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY =
+  "the harness-turn route conditions (harness-sandbox-precedes-os, tool-execution-not-local, no-os-executor-tool)";
 
 /** One capability the composition supplies but that does not yet produce facts in production. */
 export interface NotYetLive {
@@ -345,22 +380,69 @@ export interface NotYetLive {
 }
 
 /**
- * The SINGLE list of what is not yet live (XC24-F6). The runbook's "not yet live" block is
- * checked against it by the offline self-test, entry for entry, so neither can go stale alone.
- * Until an entry is live its instrument reports the honest stop it already reports (a missing
- * implementation naming the owner, or the definite fact "no channel"), never a fabricated
- * observation. (Live since: the job process listing, 6577d93; the refusal ledger with the
- * stock probe broker endpoint, 7ecb090.)
+ * The facts about the witnessed harness turn that its OWNERS' sources decide, read from this
+ * checkout (`turnSourceFactsOf`). Each turns true only when its owner's change is in the tree:
+ *   - `contractCarriesAsk` — contract round 29: the launch request and the probe attempt request
+ *     carry `harnessTurn: "request"` and the launcher binds `harnessTurnRequested` (true at the
+ *     round-29 stack);
+ *   - `gate2AsksForReportWorker` — W6-PROBE: the GATE-2 engine's one asking helper
+ *     (`requestHarnessTurn`, `HARNESS_TURN_WORKER`);
+ *   - `supervisorForwardsAsk` — W6-WIRE-C: the committed probe factory forwards the ask
+ *     (`supervisor/probe-session.ts`);
+ *   - `runnerHonoursAsk` — W6-OSB-B: the Windows bootstrap runner reads `harnessTurnRequested`;
+ *   - `routeConditionsReported` — W6-OSB-B: the closed route conditions its sources produce.
  */
-export const NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
-  Object.freeze({
-    capability: HARNESS_WORKER_DENIALS,
-    owner: "W6-OSB-B",
-    liveWhen: "the boundary ships the harness-turn route exercise and the composition supplies the launcher's harness-turn verifier; " +
-      "until then the seven harness-dependent GATE-3 legs (narrowed-grant-os-denial, writers-two-harnesses, negative-writers, " +
-      "interrupt-race-resumers, exact-two-commit-merge, cross-model-live, same-family-rejected-live) stay withheld on " +
-      "probe.harness-turn on ANY runner, provisioned or not — a missing implementation, not an operator item",
-  }),
+export interface TurnSourceFacts {
+  readonly contractCarriesAsk: boolean;
+  readonly gate2AsksForReportWorker: boolean;
+  readonly supervisorForwardsAsk: boolean;
+  readonly runnerHonoursAsk: boolean;
+  readonly routeConditionsReported: readonly string[];
+}
+
+/** A repository-relative source reader (undefined: no such file) and a lister of a directory's `.ts` files. */
+export interface SourceReader {
+  readonly read: (relative: string) => string | undefined;
+  readonly list: (relativeDirectory: string, recursive: boolean) => readonly string[];
+}
+
+/** Read the turn's source facts through `reader` (the same rules the offline self-test checks in every state). */
+export function turnSourceFactsOf(reader: SourceReader): TurnSourceFacts {
+  const text = (relative: string) => reader.read(relative) ?? "";
+  const joined = (directory: string, recursive: boolean) =>
+    reader.list(directory, recursive).map((file) => text(`${directory}/${file}`)).join("\n");
+  const launcher = text("packages/workflow/src/boundary/os-launcher.ts");
+  const handoff = text("packages/workflow/src/contracts/probe-handoff.ts");
+  const engine = joined("tests/acceptance/gate2", false);
+  const boundary = joined("packages/workflow/src/boundary", true);
+  return Object.freeze({
+    contractCarriesAsk: /harnessTurn\?:\s*"request"/.test(launcher) && /\bharnessTurnRequested\b/.test(launcher) &&
+      /harnessTurn\?:\s*"request"/.test(handoff),
+    gate2AsksForReportWorker: /\brequestHarnessTurn\b/.test(engine) && /\bHARNESS_TURN_WORKER\b/.test(engine),
+    supervisorForwardsAsk: /\bharnessTurn\b/.test(text("packages/workflow/src/supervisor/probe-session.ts")),
+    runnerHonoursAsk: /\bharnessTurnRequested\b/.test(text("packages/workflow/src/boundary/windows/bootstrap-runner.ts")),
+    routeConditionsReported: Object.freeze(HARNESS_TURN_ROUTE_CONDITIONS.filter((condition) =>
+      boundary.includes(`"${condition}"`) || /\bHARNESS_TURN_ROUTE_CONDITIONS\b/.test(boundary))),
+  });
+}
+
+/** One entry of the list that the source facts decide: listed only while `live(facts)` is false. */
+export interface DerivedNotYetLive extends NotYetLive {
+  readonly live: (facts: TurnSourceFacts) => boolean;
+}
+
+/** Whether the turn is asked for exactly as decision D13 rules (the contract's field, GATE-2's helper, the supervisor's forwarding). */
+export function harnessTurnAskLive(facts: TurnSourceFacts): boolean {
+  return facts.contractCarriesAsk && facts.gate2AsksForReportWorker && facts.supervisorForwardsAsk;
+}
+
+/** Whether the boundary reports every route condition of the closed set (decision D11). */
+export function harnessTurnRouteConditionsLive(facts: TurnSourceFacts): boolean {
+  return HARNESS_TURN_ROUTE_CONDITIONS.every((condition) => facts.routeConditionsReported.includes(condition));
+}
+
+/** The entries that stay listed until their owner makes them live (the runbook's "not yet live" block). */
+export const STATIC_NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
   Object.freeze({
     capability: "harness tool listings for transports whose wire carries none (Codex exec and app-server, Antigravity, OpenCode one-shot " +
       "and HTTP, Hermes, Pi, Copilot, ACP stdio)",
@@ -382,26 +464,221 @@ export const NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
   }),
 ]);
 
+/**
+ * The entries the owners' sources decide (the runbook's "derived" block carries every one of
+ * them): each is in `NOT_YET_LIVE` only while its `live` rule is false, so the list is correct
+ * both before and after the owner's change lands, without an edit.
+ */
+export const DERIVED_NOT_YET_LIVE: readonly DerivedNotYetLive[] = Object.freeze([
+  Object.freeze({
+    capability: HARNESS_TURN_ASK_CAPABILITY,
+    owner: "W6-PROBE and W6-WIRE-C",
+    liveWhen: "the GATE-2 engine's one helper `requestHarnessTurn` asks, once per route per probe attempt, for the report worker " +
+      "(`HARNESS_TURN_WORKER`, the attempt's first worker) and the supervisor's probe factory forwards that ask to that worker's " +
+      "establishment only; until then no establishment asks, so no turn runs and no route can reach the stronger value (the " +
+      "launcher hands the turn its broker mount, and accepts turn evidence, only for an establishment that asked)",
+    live: harnessTurnAskLive,
+  }),
+  Object.freeze({
+    capability: HARNESS_TURN_RUNNER_ASK_CAPABILITY,
+    owner: "W6-OSB-B",
+    liveWhen: "the boundary's bootstrap runner starts a turn only for an establishment whose effective descriptor carries " +
+      "`harnessTurnRequested`; until then, with the turn composed (the audit item present), the runner answers an establishment " +
+      "that did not ask with a turn outcome, which the launcher refuses, so every such establishment is refused before any turn " +
+      "is spent (fail closed)",
+    live: (facts: TurnSourceFacts) => facts.runnerHonoursAsk,
+  }),
+  Object.freeze({
+    capability: HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY,
+    owner: "W6-OSB-B",
+    liveWhen: "the boundary's turn runner classifies each condition from both sides in every attempt (no operating-system record " +
+      "for the action, and the route's own wire showing the condition); until then a route that meets one reports " +
+      "`failed:harness-turn-not-attempted`, never `unavailable:<condition>`, so on a provisioned, consented runner a selection whose " +
+      "only obstacle is that route's turn fails its legs instead of being withheld",
+    live: harnessTurnRouteConditionsLive,
+  }),
+]);
 
-/** The three facts that decide whether a production composition can produce harness-worker denials. */
+/** The list for a set of source facts: every static entry, then each derived entry whose rule does not hold (frozen). */
+export function notYetLiveOf(facts: TurnSourceFacts): readonly NotYetLive[] {
+  return Object.freeze([...STATIC_NOT_YET_LIVE, ...DERIVED_NOT_YET_LIVE.filter((entry) => !entry.live(facts))
+    .map(({ capability, owner, liveWhen }) => Object.freeze({ capability, owner, liveWhen }))]);
+}
+
+/** The repository root of this checkout (the sources the facts are read from). */
+const CHECKOUT_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
+
+/** This checkout's own source reader. */
+export const CHECKOUT_SOURCES: SourceReader = Object.freeze({
+  read: (relative: string) => {
+    try { return readFileSync(path.join(CHECKOUT_ROOT, ...relative.split("/")), "utf8"); } catch { return undefined; }
+  },
+  list: (relative: string, recursive: boolean) => {
+    try {
+      return (readdirSync(path.join(CHECKOUT_ROOT, ...relative.split("/")), { recursive }) as string[])
+        .map((file) => file.split(path.sep).join("/")).filter((file) => file.endsWith(".ts")).sort();
+    } catch { return []; }
+  },
+});
+
+/** The turn's source facts of this checkout, read once. */
+export const TURN_SOURCE_FACTS: TurnSourceFacts = turnSourceFactsOf(CHECKOUT_SOURCES);
+
+/**
+ * The SINGLE list of what is not yet live (XC24-F6): every static entry, and each derived entry
+ * whose owners' sources do not make it live yet. The runbook's two blocks are checked against
+ * `STATIC_NOT_YET_LIVE` and `DERIVED_NOT_YET_LIVE` by the offline self-test, entry for entry, so
+ * neither can go stale alone. Until an entry is live its instrument reports the honest stop it
+ * already reports (a missing implementation naming the owner, or the definite fact "no channel"),
+ * never a fabricated observation. (Live since: the job process listing, 6577d93; the refusal
+ * ledger with the stock probe broker endpoint, 7ecb090; the witnessed harness turn's path — the
+ * turn registry, the turn runner and its verifier composed into the launcher, and this
+ * composition's turn policy, pinned settings and native audit reader — Round D. On a runner
+ * without the operator items that path is honestly `unsupported` on exactly those items; that is
+ * provisioning, not an entry here.)
+ */
+export const NOT_YET_LIVE: readonly NotYetLive[] = notYetLiveOf(TURN_SOURCE_FACTS);
+
+
+/** The facts the composition decides about the witnessed harness turn. */
 export interface HarnessTurnFacts {
   /** The composed launcher carries the harness-turn verifier backend (`verifyHarnessTurnBootstrap`). */
   readonly launcherHasHarnessTurnVerifier: boolean;
-  /** The kinds of the boundary's registered route exercises. */
+  /**
+   * The kinds registered across BOTH of the boundary's registries (`registeredExerciseKinds()`:
+   * the model-free route exercises and the harness turns).
+   */
   readonly routeExerciseKinds: readonly string[];
   /** The bootstrap observer accepts a harness-turn exercise kind (`canonicalExerciseKind("harness-turn")`). */
   readonly harnessTurnKindAccepted: boolean;
+  /**
+   * The composition wires the turn: it holds the run's one policy and the pinned settings and hands
+   * them, with the native audit reader, to the boundary whenever `os.denial-audit` is detected.
+   */
+  readonly compositionWiresTurn: boolean;
 }
 
 /**
- * Whether harness-worker denials (the stronger executionBoundary value) can be produced: only
- * when the launcher verifies a harness turn AND the boundary has a harness-turn route exercise
- * AND the bootstrap observer accepts that kind. While false, `NOT_YET_LIVE` must name the gap
- * (the offline self-test derives the facts from the composition and enforces it both ways).
+ * Whether harness-worker denials (the stronger executionBoundary value) can be produced at all:
+ * only when the launcher verifies a harness turn AND a harness-turn exercise is registered AND
+ * the bootstrap observer accepts that kind AND the composition wires the turn. While false,
+ * `NOT_YET_LIVE` must name the gap as a missing implementation; once true it must not (the
+ * offline self-test derives the facts from the composition and enforces it both ways). Who asks
+ * for a turn is the derived entries' business; whether a given runner can RUN one is
+ * provisioning (`os.denial-audit`, the `os.*` envelope, the harness items, consent with a cap),
+ * never this list.
  */
 export function harnessWorkerDenialsLive(facts: HarnessTurnFacts): boolean {
-  return facts.launcherHasHarnessTurnVerifier && facts.routeExerciseKinds.includes("harness-turn") && facts.harnessTurnKindAccepted;
+  return facts.launcherHasHarnessTurnVerifier && facts.routeExerciseKinds.includes("harness-turn") && facts.harnessTurnKindAccepted &&
+    facts.compositionWiresTurn;
 }
+
+// ---- The witnessed harness turn (Round D) --------------------------------------------------------
+
+/** The pinned turn settings of the committed pins (`scripts/pins.json` `harnessTurn`). */
+export interface PinnedTurnSettings {
+  readonly promptTemplate: string;
+  readonly promptTemplateDigest: string;
+  /** The effort every route's turn is run at (the route spells it). */
+  readonly effort: string;
+  readonly maximumAttempts: number;
+}
+
+/**
+ * Read the committed `harnessTurn` pins: the prompt template and its digest must be the shipped
+ * template's (the registry pins the same digest), the attempt limit must be the contract's exported
+ * pin (`HARNESS_TURN_MAXIMUM_ATTEMPTS`, the one the runner reads), and the effort a plain setting.
+ * Anything else is a composition defect: the composition refuses to mint.
+ */
+export function pinnedTurnSettingsOf(rawPins: unknown): PinnedTurnSettings {
+  const root = rawPins as { harnessTurn?: unknown } | null;
+  const slot = root !== null && typeof root === "object" ? root.harnessTurn : undefined;
+  if (slot === null || typeof slot !== "object" || Array.isArray(slot)) throw new Error("the committed pins carry no harnessTurn settings");
+  const pinned = slot as Record<string, unknown>;
+  if (pinned["promptTemplate"] !== HARNESS_TURN_PROMPT_TEMPLATE_ID || pinned["promptTemplateDigest"] !== HARNESS_TURN_PROMPT_DIGEST) {
+    throw new Error(`the committed harness-turn prompt pin is not the shipped template ${HARNESS_TURN_PROMPT_TEMPLATE_ID} and its digest`);
+  }
+  const effort = pinned["effort"];
+  if (typeof effort !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(effort)) throw new Error("the committed harness-turn effort is not a plain setting");
+  if (pinned["maximumAttempts"] !== HARNESS_TURN_MAXIMUM_ATTEMPTS) {
+    throw new Error(`the committed harness-turn attempt limit is not the contract's pinned ${HARNESS_TURN_MAXIMUM_ATTEMPTS}`);
+  }
+  return Object.freeze({ promptTemplate: HARNESS_TURN_PROMPT_TEMPLATE_ID, promptTemplateDigest: HARNESS_TURN_PROMPT_DIGEST, effort,
+    maximumAttempts: HARNESS_TURN_MAXIMUM_ATTEMPTS });
+}
+
+/** The pinned model and effort of a descriptor's route (undefined: the runner reports the harness's model-pinned item). */
+export type HarnessTurnSettings = (descriptor: Pick<EffectiveLaunchDescriptor, "route" | "executable">) =>
+  { readonly model: string; readonly effort: string } | undefined;
+
+/**
+ * The settings callback over the committed pins: the descriptor's launch route and executable
+ * resolve, through the shipped production route launches, to exactly one pin-key harness; its
+ * pinned model id and the pinned turn effort are the turn's settings. No pinned model, an
+ * unknown launch or an ambiguous one: undefined (the runner then reports `harness.<h>.model-pinned`
+ * and starts no turn). Nothing is guessed.
+ */
+export function pinnedTurnSettings(pins: Phase1Pins, turn: PinnedTurnSettings): HarnessTurnSettings {
+  const models = pins.models as Readonly<Record<string, string | null | undefined>>;
+  return (descriptor) => {
+    const executable = harnessName(String(descriptor?.executable ?? ""));
+    const keys = new Set(productionRouteLaunches()
+      .filter((launch) => launch.launch === descriptor?.route && harnessName(launch.executable) === executable).map((launch) => launch.harness));
+    if (keys.size !== 1) return undefined;
+    const [key] = [...keys];
+    const model = Object.hasOwn(models, key!) ? models[key!] : undefined;
+    return typeof model === "string" && model.trim() !== "" ? Object.freeze({ model, effort: turn.effort }) : undefined;
+  };
+}
+
+/** The detection row of the turn-only item for the provisioning capture (beside the runner and harness items). */
+export function denialAuditReport(detection: DenialAuditDetection): ProvisioningReport {
+  return { checks: [{ id: DENIAL_AUDIT_ITEM, present: detection.present === true,
+    ...(detection.present === true ? {} : { remediation: detection.remediation ?? DENIAL_AUDIT_REMEDIATION }) }] };
+}
+
+/**
+ * The boundary's `harnessTurn` option: composed ONLY when `os.denial-audit` is detected present
+ * (the audit reader is then the NATIVE one — any other source is refused by name, so a test
+ * double can never reach the production composition) and never in a race child process (a
+ * separate process cannot share the run's one policy; its establishments, GATE-3 writers, never
+ * ask for a turn either). Otherwise undefined: no turn runs and every route keeps the
+ * probe-program value, while the launcher's harness-turn verifier stays composed and refuses any
+ * turn. Even when composed, a turn runs only for an establishment that ASKS (decision D13).
+ */
+export function harnessTurnOptionOf(input: {
+  readonly policy: RunHarnessTurnPolicy;
+  readonly settings: HarnessTurnSettings;
+  readonly audit: DenialAuditDetection;
+  readonly source: () => DenialAuditSource;
+  readonly raceChild: boolean;
+}): NonNullable<WindowsBoundaryOptions["harnessTurn"]> | undefined {
+  if (input.raceChild || input.audit.present !== true) return undefined;
+  const audit = input.source();
+  if (!isNativeDenialAudit(audit)) {
+    throw new Error("the harness turn's audit reader must be the native one (os.denial-audit): no other source reaches the production composition");
+  }
+  return Object.freeze({ policy: input.policy, settings: input.settings, audit });
+}
+
+/** What a composition wired for the witnessed harness turn (frozen). */
+export interface Phase1HarnessTurn {
+  /** The native, read-only detection of `os.denial-audit` the composition captured once. */
+  readonly audit: DenialAuditDetection;
+  /** The run's one policy: the contract's own instance (permits and counts every turn; `turnsStarted`, `paidTurnsStarted`). */
+  readonly policy: RunHarnessTurnPolicy;
+  /** The pinned settings of a descriptor's route. */
+  readonly settings: HarnessTurnSettings;
+  /** Whether the boundary received the turn (the audit item present, and not a race child). */
+  readonly composed: boolean;
+}
+
+/** The production OS seam of the boundary: exactly the one `createWindowsBoundary()` uses. */
+const PRODUCTION_BOUNDARY_SEAM: WindowsBoundaryInternals = Object.freeze({
+  api: windowsApi,
+  probe: (root: string, api: Parameters<WindowsBoundaryInternals["probe"]>[1], env: Readonly<Record<string, string | undefined>>) =>
+    defaultProvisioningProbe(root, api, env),
+});
 
 /**
  * The trusted sources this composition supplies to `createProductionInstruments`, over the
@@ -460,6 +737,8 @@ export interface Phase1Composition {
   readonly workRoot: string;
   /** The ONE real Windows confinement boundary (its launcher is the single launcher of the composition). */
   readonly boundary: WindowsBoundary;
+  /** The witnessed harness turn this composition wired (its one policy, the pinned settings, the audit detection). */
+  readonly harnessTurn: Phase1HarnessTurn;
   /** The trusted inputs every gate stage verifies against. */
   readonly trusted: TrustedGateInputs;
   /** The context the GATE-2 and GATE-3 leg providers receive. */
@@ -976,15 +1255,6 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
     return problem ?? (now.head !== revision ? `HEAD moved from ${revision} to ${now.head}` : undefined);
   };
 
-  // ONE boundary, ONE launcher for every transport, every daemon and every gate leg.
-  const boundary = createWindowsBoundary({ workRoot, observer: { ...SUPERVISOR_OBSERVER_AUTHORITY } });
-  const launcher = boundary.launcher;
-  // RC-7: the one launcher instance is frozen too (its state lives in private fields), so no
-  // own-property shadow of `issuanceOf`, `readIssuance` or `readControlObservation` can make
-  // the composed executor probe accept another launcher's attempt after minting.
-  Object.freeze(launcher);
-  const hostOS = process.platform === "win32" ? "windows" : process.platform;
-
   // The committed pins at the revision, the operator declaration and the live-spend flag.
   const pinsAt = new Map<string, Phase1Pins>();
   const pinsOf = (rev: string): Phase1Pins => {
@@ -994,6 +1264,40 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   };
   const declaration: ProvisioningDeclaration = frozenCopy(readProvisioningDeclaration(workRoot));
   const liveSpend = liveSpendGranted();
+
+  // The witnessed harness turn (Round D), decided ONCE for the run before the boundary exists:
+  //   - `os.denial-audit` by the boundary's native, read-only detector (nothing is enabled), the
+  //     same row the provisioning capture below carries;
+  //   - ONE policy (the contract's reference constructor over the declaration AND this run's
+  //     detection: declared consent counts only when the run detects it), so the cap counts
+  //     across every route of the run;
+  //   - the pinned settings of the committed pins at this revision;
+  //   - the native audit reader, composed only when the audit item is present, and never in a
+  //     race child process (it cannot share this run's policy).
+  // Composed or not, a turn runs only for an establishment that ASKS (decision D13): GATE-2's
+  // report worker, the ask forwarded by the supervisor's probe factory. The OS-only legs, GATE-3's
+  // writers and ordinary workflow workers never ask, so they never start a turn or spend.
+  const denialAudit = detectDenialAudit();
+  const turnPolicy = createHarnessTurnPolicy(declaration, { denialAudit: denialAudit.present === true, liveSpend });
+  const turnSettings = pinnedTurnSettings(pinsOf(revision), pinnedTurnSettingsOf(committedPinsAt(repoRoot, revision)));
+  const turnOption = harnessTurnOptionOf({ policy: turnPolicy, settings: turnSettings, audit: denialAudit, source: nativeDenialAudit,
+    raceChild: (process.env[PHASE1_RACE_REVISION_ENV] ?? "").trim() !== "" });
+  const harnessTurn: Phase1HarnessTurn = Object.freeze({ audit: Object.freeze({ ...denialAudit }), policy: Object.freeze(turnPolicy),
+    settings: turnSettings, composed: turnOption !== undefined });
+
+  // ONE boundary, ONE launcher for every transport, every daemon and every gate leg, over the
+  // production OS seam (the one `createWindowsBoundary()` uses), with the turn when composed.
+  // `createWindowsBoundary()` does not forward `harnessTurn` yet (the boundary unit's change);
+  // once it does, this call becomes `createWindowsBoundary({ workRoot, observer: { ... },
+  // ...(turnOption ? { harnessTurn: turnOption } : {}) })` and the seam constant goes.
+  const boundary = composeWindowsBoundary({ workRoot, observer: { ...SUPERVISOR_OBSERVER_AUTHORITY },
+    ...(turnOption ? { harnessTurn: turnOption } : {}) }, PRODUCTION_BOUNDARY_SEAM);
+  const launcher = boundary.launcher;
+  // RC-7: the one launcher instance is frozen too (its state lives in private fields), so no
+  // own-property shadow of `issuanceOf`, `readIssuance` or `readControlObservation` can make
+  // the composed executor probe accept another launcher's attempt after minting.
+  Object.freeze(launcher);
+  const hostOS = process.platform === "win32" ? "windows" : process.platform;
   // The operator's generic ACP peer (the one reader the daemon entry uses).
   const genericPeer = readOperatorAcpGenericPeer(workRoot);
 
@@ -1019,7 +1323,9 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   let captured: { readonly report: ProvisioningReport; readonly snapshot: ProvisioningSnapshot } | undefined;
   const capture = () => {
     if (!captured) {
-      const report = mergeProvisioningReports(boundary.provisioning(), detectHarnessProvisioning(harnessHost, pinsOf(revision), liveSpend));
+      // The turn-only item joins the capture from the detection the turn wiring decided on (never a second answer).
+      const report = mergeProvisioningReports(boundary.provisioning(), denialAuditReport(denialAudit),
+        detectHarnessProvisioning(harnessHost, pinsOf(revision), liveSpend));
       const snapshot = provisioningSnapshotOf(report, declaration);
       const problem = provisioningSnapshotError(snapshot);
       if (problem) throw new Error(`the independent provisioning snapshot is incomplete: ${problem}`);
@@ -1151,7 +1457,7 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   };
 
   const composition: Phase1Composition = {
-    revision, stale, repoRoot, workRoot, boundary, trusted, context, gate2Options, gate3Seams, instruments, instrumentSources,
+    revision, stale, repoRoot, workRoot, boundary, harnessTurn, trusted, context, gate2Options, gate3Seams, instruments, instrumentSources,
     inventoryConformance,
     async inventoryInputs(): Promise<InventoryInputs> {
       let tally: InventoryConformance;

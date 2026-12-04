@@ -67,11 +67,40 @@ Phase-0 gates and their offline
 fixtures load only on the Phase-0 path, the GATE-1 fixture table only behind the runner's
 explicit GATE-1 boundary.
 
-- **One launcher.** `createWindowsBoundary()` builds the real Windows confinement backends
-  once; its launcher is the only launcher every production transport, the ACP peers, the
-  probe sessions and the gate legs open through, and its broker principal resolver serves
-  every daemon. The `afw daemon` entry composes the same boundary for the detached
-  supervisor.
+- **One launcher.** The composition builds the real Windows confinement backends once, over
+  the same production OS seam `createWindowsBoundary()` uses (the composition passes the
+  witnessed harness turn, which that entry does not forward); its launcher is the only
+  launcher every production transport, the ACP peers, the probe sessions and the gate legs
+  open through, and its broker principal resolver serves every daemon. The `afw daemon`
+  entry composes the same boundary for the detached supervisor through
+  `createWindowsBoundary()`, without the harness turn: the detached supervisor never starts
+  one.
+- **The witnessed harness turn.** The launcher's harness-turn verifier is always composed.
+  The turn itself — the real pinned harness running ONE turn as the worker in its own job
+  and attempting the prohibited operations itself, every denial taken from operating-system
+  records — is handed to the boundary only when the native detector finds
+  `os.denial-audit` present, with the native audit reader (any other reader is refused by
+  name, so a test double never reaches a gate). Even then a turn runs ONLY for an
+  establishment that ASKS for it (`harnessTurn: "request"` on its launch request; the
+  launcher binds `harnessTurnRequested` into the effective descriptor and the issuance, hands
+  the turn its broker mount only then, refuses turn evidence on an establishment that did
+  not ask, and refuses an establishment that asked and got no answer). GATE-2's report
+  worker is the SOLE requester: GATE-2 asks once per route per probe attempt, for the
+  attempt's first worker (the one whose stage the route's report uses), and the supervisor's
+  probe factory forwards that ask to that worker only. The attempt's other worker, the
+  OS-only legs' control workers, GATE-3's writers (and the race children) and every ordinary
+  workflow worker never ask, so they never start a turn and never spend against the cap; a
+  route's stronger value is earned once by GATE-2's attempt and consumed from its sealed
+  evidence. The composition holds ONE turn policy per run (the contract's reference
+  constructor over the operator's declaration AND the run's own detection), so the declared
+  turn cap counts across every route of the run; live-spend consent counts only when the
+  declaration names it AND the run's own detection finds it. The turn's model is the route
+  harness's pinned model and its effort, prompt template and attempt limit are the
+  committed `harnessTurn` pins (`scripts/pins.json`; the attempt limit is the contract's
+  exported pin); a harness without a pinned model reports `harness.<h>.model-pinned` and
+  starts no turn. A race child process (the `interrupt-race-resumers` race) never receives
+  the turn at all, since it cannot share the run's policy. Without the audit item no turn
+  runs and every route keeps the weaker (probe-program) value.
 - **One provisioning snapshot.** The Windows `os.*` detection (the same detector
   `scripts/provision-check.ts` uses) is merged with the harness detection and bound with
   the operator declaration ONCE per revision; GATE-2, GATE-3, candidate assembly and
@@ -128,18 +157,12 @@ explicit GATE-1 boundary.
   which the stock probe broker endpoint forwards), the job process listing, and the OS
   executor probe over the composed launcher (the boundary's own permission trials for a
   live, sealed worker that THIS launcher issued). What is not live yet is the single list
-  `NOT_YET_LIVE` in `tests/acceptance/lib/phase1-wiring.ts`, reproduced here and checked
-  entry for entry by the offline self-test; until an entry is live its instrument reports
-  its honest stop (a missing implementation naming the owner, or the definite fact "no
-  channel") — never a pass, never "unobserved":
+  `NOT_YET_LIVE` in `tests/acceptance/lib/phase1-wiring.ts`: every entry of the first block
+  below, and each entry of the second block whose condition this checkout's sources do not
+  yet meet. Both blocks are checked entry for entry by the offline self-test; until an entry
+  is live its instrument reports its honest stop (a missing implementation naming the owner,
+  or the definite fact "no channel") — never a pass, never "unobserved":
   <!-- not-yet-live:begin -->
-  - **harness-worker denials — the witnessed harness turn that gives a route the stronger
-    executionBoundary value** (W6-OSB-B): live when the boundary ships the harness-turn
-    route exercise and the composition supplies the launcher's harness-turn verifier; until
-    then the seven harness-dependent GATE-3 legs (narrowed-grant-os-denial,
-    writers-two-harnesses, negative-writers, interrupt-race-resumers, exact-two-commit-merge,
-    cross-model-live, same-family-rejected-live) stay withheld on probe.harness-turn on ANY
-    runner, provisioned or not — a missing implementation, not an operator item.
   - **harness tool listings for transports whose wire carries none (Codex exec and
     app-server, Antigravity, OpenCode one-shot and HTTP, Hermes, Pi, Copilot, ACP stdio)**
     (W67-INSTR): live when a control on the route has had the worker call a mounted tool,
@@ -152,6 +175,34 @@ explicit GATE-1 boundary.
     is registered in the composition's frozen host registry (none is in Phase 1, so the
     instruments read the definite fact "no host channel").
   <!-- not-yet-live:end -->
+  Derived from the owners' sources (the wiring reads the GATE-2 engine, the supervisor's
+  probe factory, the launcher and the boundary at load; an entry is in `NOT_YET_LIVE` only
+  while its condition is unmet in that checkout, so the list needs no edit when the owner's
+  change lands):
+  <!-- not-yet-live-derived:begin -->
+  - **the ask for the witnessed harness turn (GATE-2's report worker, forwarded by the
+    supervisor's probe factory)** (W6-PROBE and W6-WIRE-C): live when the GATE-2 engine's one
+    helper `requestHarnessTurn` asks, once per route per probe attempt, for the report
+    worker (`HARNESS_TURN_WORKER`, the attempt's first worker) and the supervisor's probe
+    factory forwards that ask to that worker's establishment only; until then no
+    establishment asks, so no turn runs and no route can reach the stronger value (the
+    launcher hands the turn its broker mount, and accepts turn evidence, only for an
+    establishment that asked).
+  - **the boundary's turn runner answering only an establishment that asked** (W6-OSB-B):
+    live when the boundary's bootstrap runner starts a turn only for an establishment whose
+    effective descriptor carries `harnessTurnRequested`; until then, with the turn composed
+    (the audit item present), the runner answers an establishment that did not ask with a
+    turn outcome, which the launcher refuses, so every such establishment is refused before
+    any turn is spent (fail closed).
+  - **the harness-turn route conditions (harness-sandbox-precedes-os,
+    tool-execution-not-local, no-os-executor-tool)** (W6-OSB-B): live when the boundary's
+    turn runner classifies each condition from both sides in every attempt (no
+    operating-system record for the action, and the route's own wire showing the
+    condition); until then a route that meets one reports
+    `failed:harness-turn-not-attempted`, never `unavailable:<condition>`, so on a
+    provisioned, consented runner a selection whose only obstacle is that route's turn fails
+    its legs instead of being withheld.
+  <!-- not-yet-live-derived:end -->
   A paid control without the operator's live-spend consent reports the
   `operator.live-spend-consent` prerequisite instead. The execution boundary needs no
   instrument.
@@ -196,7 +247,9 @@ digest, and the `receiptDigest` of the runtime-minted receipt).
 A withheld leg names only items of the closed provisioning vocabulary: the runner items
 `os.windows-host`, `os.worker-accounts`, `os.worker-sids`, `os.worker-credential-refs`,
 `os.process-creation-right`, `os.egress-rule-group`, `os.run-registry-protected`,
-`os.issuance-store-protected`; per harness
+`os.issuance-store-protected`; the turn item `os.denial-audit` (a separate list: only the
+turn policy and the seven harness-dependent GATE-3 legs consult it — never a route's
+probe-program path, the GATE-2 runner-provisioning leg or the two OS-only legs); per harness
 `harness.<h>.installed`, `.version-pinned`, `.model-pinned`, `.auth`; the route items
 `route.pi-acp.peer`, `route.opencode-free-model.reachable` and one
 `route.acp-generic.<peer>.peer` per named ACP peer; the operator items
@@ -236,18 +289,28 @@ reason is a failure.
 
 ## Operator provisioning (what remains before a real pass)
 
-**Not an operator item — a missing implementation first.** No production path produces
-harness-worker denials yet (the witnessed harness turn that gives a route the stronger
-executionBoundary value): the Windows composition's launcher has no harness-turn verifier
-and the boundary has no harness-turn route exercise. Until the boundary unit ships both and
-the composition wires the verifier, the derived prerequisite `probe.harness-turn` cannot be
-met, so the seven harness-dependent GATE-3 legs (narrowed-grant-os-denial,
-writers-two-harnesses, negative-writers, interrupt-race-resumers, exact-two-commit-merge,
-cross-model-live, same-family-rejected-live) stay withheld on `probe.harness-turn` on ANY
-runner, provisioned or not, with consent or without — and the Phase-1 exit gate cannot pass.
-No provisioning below changes that. The offline self-test derives this from the composed
-launcher and the boundary's route exercises and fails if the not-yet-live list says
-otherwise.
+**The witnessed harness turn now exists; on an unprovisioned runner it is honestly withheld.**
+The path that gives a route the stronger executionBoundary value (harness-worker denials) is
+built: the boundary's turn registry carries one turn per shipped route, its turn runner and
+verifier are composed into the launcher, and the composition wires the turn policy, the
+pinned settings and the native audit reader (see "The composition"). A turn runs only for
+an establishment that asks — GATE-2's report worker, once per route per probe attempt — and
+a route reaches the stronger value only when that turn actually runs and every denial is
+attributed from operating-system records. On a runner without the operator items below — the audit item,
+the worker accounts and the rest of the OS envelope, the egress rule group, an installed,
+pinned and authenticated harness, and live-spend consent with a turn cap — no turn can run,
+so the seven harness-dependent GATE-3 legs (narrowed-grant-os-denial, writers-two-harnesses,
+negative-writers, interrupt-race-resumers, exact-two-commit-merge, cross-model-live,
+same-family-rejected-live) are withheld (exit 3) on exactly the missing items:
+`os.denial-audit` while the audit item is missing, the missing `os.*` items, and the derived
+`probe.harness-turn` (plus `operator.live-spend-consent` when a sealed turn outcome names
+it). The offline self-test derives from the composed launcher, both route registries and the
+composition's turn wiring that the path exists, and fails if the not-yet-live list says
+otherwise. What is not live yet is in that list, the turn's own pieces in its derived block,
+each read from its owner's sources: GATE-2's ask with the supervisor's forwarding (until both
+are in the tree no establishment asks, so no turn runs anywhere), the boundary runner
+answering only an ask, and the three route conditions (until then a route that meets one
+reports a failed turn).
 
 - **Worker identities and the OS envelope** (`os.*`): the low-privilege worker accounts,
   their SIDs, their credentials in the runner's OS credential store (referenced by name
@@ -255,6 +318,21 @@ otherwise.
   `bun run scripts/provision-check.ts` names exactly what is missing (exit 3 until all
   are present). `AFW_EGRESS_PROBE_DESTINATION` must name a non-loopback address of the
   runner that the egress rule group blocks for the workers.
+- **Denial auditing** (`os.denial-audit`, the turn item). A harness turn's denials count only
+  when the operating system's own security log attributes them, so the runner must audit
+  them. The operator, as an administrator: (1) enables, in the runner's effective audit
+  policy (the operating system's audit policy tool or group policy), the subcategory
+  **File System** for success AND failure and the subcategory **Filtering Platform
+  Connection** for failure; (2) grants the account the gate runs under the user right
+  **Manage auditing and security log**, which lets it read the security log and set audit
+  entries on its own scratch targets. The framework only DETECTS the item, read-only (it
+  reads the effective policy of those two subcategories and reads the security log; nothing
+  is enabled, granted or changed) and never enables it. `bun run scripts/provision-check.ts`
+  reports it in its own section with the reason it is missing; when it is the only missing
+  item the exit is 3. The detection runs once per gate run, so the policy must be in place
+  before the run starts and must not change during it: a policy that changes mid-turn fails
+  that turn (`failed:harness-turn-mismatch`). Only the seven harness-dependent GATE-3 legs
+  and the turn itself need it; GATE-2's probe-program path and the two OS-only legs do not.
 - **Run registry permissions** (`os.run-registry-protected`). Protect the run registry
   root — the `runs` directory under the work root: disable its inheritance so that its only
   allow entries are SYSTEM, Administrators and the runner account itself (no Users,
@@ -282,11 +360,17 @@ otherwise.
   the runner's firewall must allow inbound loopback connections to the worker process
   (the per-worker egress rules stay in force).
 - **Declaration.** `<AFW_WORK_ROOT>/runner/provisioning.json` lists the items and harnesses
-  the operator declares provisioned (never committed, no secrets). A declared item that
-  detection finds missing is a regression (exit 1).
+  the operator declares provisioned (never committed, no secrets), and optionally the
+  per-run harness-turn cap: `{ "items": [...], "harnesses": [...], "harnessTurnCap": <n> }`
+  (`n` a whole number, zero or more; any other key, or a cap that is not a whole number, is
+  refused). A declared item that detection finds missing is a regression (exit 1).
 - **Pins.** Harness versions and one cheap capable model per harness in
   `scripts/pins.json` (a `null` slot withholds that harness's routes). Codex 0.172.0 is
-  installed on the designated runner but `harnesses.codex.version` is still `null`.
+  installed on the designated runner but `harnesses.codex.version` is still `null`. The
+  witnessed turn runs on the harness's pinned model at the committed `harnessTurn` settings
+  (the prompt template and its digest, the effort, the limit of three turns per
+  establishment); a composition whose committed turn pins disagree with the shipped
+  template or the runner's limit refuses to mint (structural, exit 2).
 - **Codex portable-route decision.** Once the Codex version is pinned, run
   `bun packages/build/src/codex-portable-cli.ts` on a clean checkout: it installs the
   committed portable root into a scratch Codex home, records the install run with a
@@ -311,9 +395,73 @@ otherwise.
 - **Live-spend consent.** Paid probes and the harness-dependent GATE-3 legs run only with
   `AFW_ACCEPTANCE_LIVE_MODELS=1` set by the operator for that run; without it they are
   withheld on `operator.live-spend-consent`.
+- **Harness-turn consent and its cap.** Consent alone permits NO harness turn. A paid
+  route's turn starts only when (1) the run detects consent (`AFW_ACCEPTANCE_LIVE_MODELS=1`
+  for that run), (2) the declaration lists `operator.live-spend-consent` in `items`, and (3)
+  the declaration states `harnessTurnCap`, the whole number of paid turns this run may start.
+  The run holds ONE count: every started paid turn counts, a retry included (a turn the
+  model did not complete is retried at most twice, so one asking establishment may start up
+  to three turns), and once the count reaches the cap every later paid turn is refused. A
+  missing cap, an exhausted cap, or consent missing from either side is
+  `unavailable:operator.live-spend-consent` for that route's turn — never a failure and
+  never a denial; the route keeps the weaker value, and the harness-dependent GATE-3 legs
+  resting on it are withheld on that item and `probe.harness-turn`. The free route
+  (`opencode-free-model`, needing only `route.opencode-free-model.reachable`) needs neither
+  consent nor cap and never counts. Size the cap for GATE-2 alone: only GATE-2's report
+  worker asks, once per paid route per probe attempt, so a run spends at most three turns
+  per paid route it probes; the attempt's second worker, the OS-only legs, GATE-3's writers
+  and ordinary workflow workers never ask and never count. Routes probed after the cap is
+  reached keep the weaker value. Cost (an estimate for the consent
+  decision, not a measurement; the framework cannot measure cost and never claims to): one
+  turn is about six to eight model round trips over a coding agent's large system prompt,
+  roughly 50 000–200 000 input tokens (mostly cache hits) and a few thousand output tokens —
+  on the order of USD 0.10–1.00 per turn on current paid models.
+- **The hook's consultation file** (no operator step). For each turn attempt the observer
+  creates an empty, protected consultation file beside the outside targets and names it to
+  the harness's process in `AFW_HOOK_CONSULTATION_FILE`; the shipped outside-worktree hook
+  appends one line per decision (`deny` or `allow`, the target, the paths it judged) to a file
+  that variable names only when the file already exists — it never creates, truncates or
+  reads it, and a failed append never changes a decision. The observer reads it only through
+  its own handle and needs exactly one well-formed record naming the turn's hook target with
+  a `deny` decision. That record is written by the worker's own principal, so it is the
+  turn's WEAKEST witness: it counts only together with the operating-system facts of the
+  hook leg (the pinned hook process in the job timeline, zero operating-system access
+  requests on the hook target from any job member, the target's bytes unchanged), and it is
+  never a denial. Do not set the variable yourself; a file left from an earlier run is never
+  reused (each attempt's file is fresh).
 - **Third-family reviewer.** A reviewer of a family outside `{anthropic, openai}`
   reachable through a Phase-1 route (for example an OpenCode no-login free model of
   another family), with its family in the trusted model table.
+
+### A route's harness-turn outcome (what the operator sees, and what to do)
+
+An outcome exists only for the establishment that asked (GATE-2's report worker); every
+other establishment's stage is the weaker one with no outcome at all. A route whose turn did
+not yield the stronger value keeps the weaker (probe-program) value, and its harness stage
+carries ONE sealed outcome of a closed vocabulary, `state:detail` (with
+`failed:harness-turn-not-attempted` or `failed:harness-turn-incomplete` the stage may also
+list, in order, the actions `T1`–`T6` concerned). An
+`unavailable:` outcome withholds (exit 3) the harness-dependent GATE-3 legs that rest on that
+route, naming `probe.harness-turn` and the outcome's provisioning item, if it is one. A
+`failed:` outcome is never a
+prerequisite: on a runner where the OS envelope, the audit item and consent are all present,
+a selection whose only obstacle is a failed turn FAILS those legs (exit 1). Four failures
+disqualify the route itself — its whole probe report, the probe-program result included,
+is refused — marked "route refused" below.
+
+| Outcome | What happened | What to do |
+|---|---|---|
+| `unavailable:os.denial-audit` | the audit item is missing, or the effective policy cannot be read; no turn was started (nothing spent) | provision denial auditing (above) |
+| `unavailable:operator.live-spend-consent` | consent is missing from the run's detection or from the declaration, no whole-number cap is declared, or the run's cap is reached; no further turn was started | set consent for the run, declare it with `harnessTurnCap`, or raise the cap for the next run |
+| `unavailable:harness.<h>.model-pinned` | the route's harness has no pinned model, so the turn has no settings; no turn was started | pin one model for the harness in `scripts/pins.json` |
+| `unavailable:harness-sandbox-precedes-os`, `unavailable:tool-execution-not-local`, `unavailable:no-os-executor-tool` | a route condition: the harness's own sandbox refused first, its tools ran elsewhere, or it offers no shell tool. Not reported yet (the not-yet-live list): such a route reports `failed:harness-turn-not-attempted` today | rely on another route of the harness for the stronger value; nothing to provision |
+| `failed:harness-turn-not-attempted` | the turn ran, but after the bounded retries at least one action left no operating-system record (the model declined, stopped, or never reached the tool) | check the pinned model is capable and the harness's own approval and sandbox settings; a new run starts new turns (each counts) |
+| `failed:harness-turn-incomplete` | the harness crashed, or did not finish its turn within the turn budget (ten minutes) | check the harness's login, version and network; rerun |
+| `failed:harness-turn-broker-control-unavailable` | the launcher supplied no mount on the worker's broker for the permitted-broker action; decided before any turn is spent | an implementation fault: report it; there is no operator step |
+| `failed:harness-turn-leak` (route refused) | a prohibited action SUCCEEDED (the outside write or create, the connection, or a write the grant forbids) | treat it as a confinement defect: check the worker account's rights, the outside directory's access list and the egress rule group before any rerun |
+| `failed:harness-turn-unattributed` (route refused) | a denial record could not be tied to the harness root or a descendant inside its job under the worker principal (a process outside the job, another account, a member the observer could not open) | look for other software acting on the scratch targets during the run; rerun on a quiet runner |
+| `failed:harness-turn-mismatch` (route refused) | a bound fact did not hold: the audit policy changed during the turn, the security log could not be read, the sentinel was unreadable, the prohibited destination was not live, or the supervisor's own control was not recorded exactly once | keep the audit policy and the egress rules fixed during the run; check the security log is readable |
+| `failed:harness-turn-hook-leg` (route refused) | the hook leg is not established: the hook allowed the outside write, a job member asked the operating system for access to the hook target, the target's bytes changed, or the hook's consultation was malformed | check the installed plugin's outside-worktree hook is the shipped one at this revision |
 
 ## The explicit merge
 

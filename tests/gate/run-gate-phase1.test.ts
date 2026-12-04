@@ -22,6 +22,7 @@ import {
   REQUIRED_LEG_EVIDENCE,
   REQUIRED_REAL_LEGS,
   RUNNER_PROVISIONING_ITEMS,
+  TURN_PROVISIONING_ITEMS,
   THIRD_FAMILY_UNAVAILABLE,
   HARNESS_TURN_PREREQUISITE,
   PROBE_PROGRAM_BOUNDARY_LIMITATION,
@@ -58,6 +59,7 @@ import {
   type Gate3EvidenceContext,
   type GitAdminIssuance,
   type GitAdminTrialIssuance,
+  type HarnessTurnOutcome,
   type OsControlConfinementRecord,
   type OsCrossRunWorkerReceipts,
   type HarnessId,
@@ -221,8 +223,13 @@ interface WorldOptions {
   readonly onConformance?: () => void;
   /** Detection items the GATE-2 SUMMARY reports differently from the trusted snapshot (the summary stays internally consistent). */
   readonly substituteSummaryDetection?: Partial<Record<ProvisioningItemId, boolean>>;
-  /** Exercised probes record probe-program denials with the limitation (the weaker value); GATE-3 withholds the harness-dependent legs. */
+  /**
+   * Exercised probes record probe-program denials with the limitation (the weaker value): the weaker stage
+   * carries no turn summary and names its turn prerequisite (round 28); GATE-3 withholds the harness-dependent legs.
+   */
   readonly limitedProbes?: boolean;
+  /** The weaker stage's sealed turn outcome (round 28's closed vocabulary), on limited probes only. */
+  readonly turnOutcome?: HarnessTurnOutcome;
   /**
    * Bend the OS-only legs' OS-control evidence: issuances bound to another revision; one record without its
    * control observation; the artifact listing the workers in reversed order; the artifact claiming a denial
@@ -262,10 +269,15 @@ interface World {
 function buildWorld(options: WorldOptions = {}): World {
   const scenario = options.scenario ?? "withheld";
   const { raw: rawPins, parsed: pins } = pinsOf(scenario);
-  const declaration: ProvisioningDeclaration = options.declaration ?? (scenario === "pass" ? { items: [], harnesses: ["claude", "opencode"] } : { items: [], harnesses: [] });
+  // Round 28: a provisioned runner that ran paid harness turns under consent has declared its per-run
+  // turn cap (consent alone permits no turn): two routes, at most three turns each.
+  const declaration: ProvisioningDeclaration = options.declaration ??
+    (scenario === "pass" ? { items: [], harnesses: ["claude", "opencode"], harnessTurnCap: 6 } : { items: [], harnesses: [] });
   const present = new Map<ProvisioningItemId, boolean>(PROVISIONING_ITEM_IDS.map((id) => [id, false]));
   present.set("os.windows-host", true);
   if (scenario === "pass") for (const id of RUNNER_PROVISIONING_ITEMS) present.set(id, true);
+  // Round 28: the provisioned runner also has the turn-only item (`os.denial-audit`); today's runner does not.
+  if (scenario === "pass") for (const id of TURN_PROVISIONING_ITEMS) present.set(id, true);
   if (scenario === "pass") present.set("operator.live-spend-consent", true);
   for (const check of pinChecks(pins)) present.set(check.id, check.present);
   for (const h of ["claude", "opencode"] as const) {
@@ -308,6 +320,10 @@ function buildWorld(options: WorldOptions = {}): World {
     if (options.limitedProbes) {
       probe.bootstrap.harnessStage.denialPerformer = "probe-program";
       probe.bootstrap.harnessStage.kind = "protocol-handshake";
+      // Round 28: a weaker stage carries no turn summary, names its turn prerequisite and may carry its sealed outcome.
+      delete probe.bootstrap.harnessStage.turn;
+      probe.bootstrap.harnessStage.turnPrerequisite = HARNESS_TURN_PREREQUISITE;
+      if (options.turnOutcome) probe.bootstrap.harnessStage.turnOutcome = options.turnOutcome;
       boundary.limitation = PROBE_PROGRAM_BOUNDARY_LIMITATION;
     }
     if (driver === "claude-cli") options.mutateClaudeProbe?.(probe);
@@ -777,6 +793,9 @@ describe("the synthetic world is genuine: both scenarios validate under the cont
     expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:pass"]);
     expect(exec.code).toBe(1);
     expect(exec.lines.join("\n")).toMatch(/awaits the independent review/);
+    // Round 28: the candidate binds the operator's declaration with its turn cap, and the detection with the turn item.
+    expect(exec.candidate!.provisioning.declaration).toMatchObject({ harnesses: ["claude", "opencode"], harnessTurnCap: 6 });
+    expect(exec.candidate!.provisioning.detection).toContainEqual({ id: "os.denial-audit", present: true });
   });
 
   test("the evidence digest is the gate1EvidenceError formula: the report minus evidenceDigest and independentVerification", async () => {
@@ -884,8 +903,53 @@ describe("exit matrix — structural (exit 2, nothing written)", () => {
   test("a record claiming harness-worker denials without the harness-turn transcript is refused at assembly", async () => {
     const { world, exec } = await pass1({ scenario: "pass", mutateClaudeProbe: (probe) => { probe.bootstrap.harnessStage.kind = "protocol-handshake"; } });
     expect(exec.code).toBe(2);
-    expect(exec.structural).toMatch(/harness-worker denials require a completed harness-turn transcript/);
+    // Round 28: the shape rule of the harness stage (a harness-worker stage is a harness-turn) now refuses this
+    // before the evidence check; the same situation, the same exit, the schema's diagnostic.
+    expect(exec.structural).toMatch(/does not validate against the contract: .*\/bootstrap\/harnessStage\/kind must be equal to constant/);
     expect(world.files.size).toBe(0);
+    // The evidence check's own reason stays reachable: a harness-worker turn whose boundary keeps the probe-program limitation.
+    const limited = await pass1({ scenario: "pass", mutateClaudeProbe: (probe) => {
+      probe.dimensions.executionBoundary.value.limitation = PROBE_PROGRAM_BOUNDARY_LIMITATION;
+    } });
+    expect(limited.exec.code).toBe(2);
+    expect(limited.exec.structural).toMatch(/harness-worker denials require a completed harness-turn transcript/);
+    expect(limited.world.files.size).toBe(0);
+  });
+
+  // Round 28: a stronger (harness-worker) stage is accepted only with the v2 turn summary the launcher sealed, and
+  // a weaker (probe-program) stage may carry only a sealed outcome of the closed vocabulary with its prerequisite.
+  // The schema refuses the bends its shape rule sees; the contract's evidence check refuses the rest. Each is
+  // structural at assembly (a runner claiming those routes exercised), never a pass.
+  const STAGE_BENDS: readonly (readonly [string, boolean, (stage: Json) => void, RegExp])[] = [
+    ["a strong stage without the turn summary", false, (stage) => { delete stage.turn; },
+      /\/bootstrap\/harnessStage must have required property 'turn'/],
+    ["a strong stage carrying a turn outcome", false, (stage) => { stage.turnOutcome = "failed:harness-turn-incomplete"; },
+      /\/bootstrap\/harnessStage\/turnOutcome boolean schema is false/],
+    ["a strong stage naming the turn prerequisite", false, (stage) => { stage.turnPrerequisite = HARNESS_TURN_PREREQUISITE; },
+      /\/bootstrap\/harnessStage\/turnPrerequisite boolean schema is false/],
+    ["a strong stage whose summary carries a placeholder digest", false, (stage) => { stage.turn.timelineDigest = "sha-256:" + "0".repeat(64); },
+      /harness-worker denials require the v2 turn summary/],
+    ["a strong stage whose summary names a blank observed model", false, (stage) => { stage.turn.modelObserved = " "; },
+      /the turn's wire-observed model must be a nonempty model id/],
+    ["a weaker stage carrying a turn summary", true, (stage) => { stage.turn = clone(probeGood.bootstrap.harnessStage.turn); },
+      /\/bootstrap\/harnessStage\/turn boolean schema is false/],
+    ["a weaker stage whose outcome is outside the closed vocabulary", true, (stage) => { stage.turnOutcome = "failed:the-model-declined"; },
+      /\/bootstrap\/harnessStage\/turnOutcome must be equal to one of the allowed values/],
+    ["a weaker stage whose outcome names a derived GATE-3 item", true, (stage) => { stage.turnOutcome = "unavailable:" + HARNESS_TURN_PREREQUISITE; },
+      /\/bootstrap\/harnessStage\/turnOutcome must be equal to one of the allowed values/],
+    ["a weaker stage whose outcome lacks its turn prerequisite", true, (stage) => { stage.turnOutcome = "unavailable:os.denial-audit"; delete stage.turnPrerequisite; },
+      /\/bootstrap\/harnessStage must have property turnPrerequisite when property turnOutcome is present/],
+    ["a weaker stage whose sealed outcome disqualifies the route", true, (stage) => { stage.turnOutcome = "failed:harness-turn-leak"; },
+      /the observed harness turn failure disqualifies the route: failed:harness-turn-leak/],
+  ];
+
+  test("every bent harness stage (round 28: the turn summary, the weaker outcome) is refused at assembly with exit 2 and nothing written", async () => {
+    for (const [bend, limitedProbes, mutate, reason] of STAGE_BENDS) {
+      const { world, exec } = await pass1({ scenario: "pass", limitedProbes, mutateClaudeProbe: (probe) => mutate(probe.bootstrap.harnessStage) });
+      expect({ bend, code: exec.code }).toEqual({ bend, code: 2 });
+      expect({ bend, structural: reason.test(exec.structural ?? "") }).toEqual({ bend, structural: true });
+      expect({ bend, written: world.files.size }).toEqual({ bend, written: 0 });
+    }
   });
 
   test("HEAD moving inside the inventory conformance run is structural: exit 2 and zero writes (RB-B01)", async () => {
@@ -1241,7 +1305,37 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     world.files.set(exec.bundleFile!, JSON.stringify(rebound));
     const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(candidate)));
     expect(fin.code).toBe(2);
-    expect(fin.structural).toMatch(/fails re-verification: .*harness-worker denials require a completed harness-turn transcript/);
+    // Round 28: the harness stage's shape rule refuses the relabelled stage before the evidence check (same exit).
+    expect(fin.structural).toMatch(/fails re-verification: .*\/bootstrap\/harnessStage\/kind must be equal to constant/);
+    expect(fin.written).toEqual([]);
+  });
+
+  // Round 28: the stronger stage's turn summary is part of the launcher's sealed control observation, so a summary
+  // re-digested into the probe, the record reference, the candidate and the bundle still disagrees with the seal.
+  test("a bundled strong stage whose turn summary was re-digested away from the launcher's seal is refused at finalize", async () => {
+    const { world, exec } = await pass1({ scenario: "pass" });
+    expect(exec.code).toBe(1);
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    const probe = bundle.probeReports.find((p: Json) => p.probeId === "gate-2/claude-cli/stream");
+    const oldDigest = probe.evidenceDigest;
+    const substituted = evidenceDigest("a timeline the launcher never sealed");
+    probe.bootstrap.harnessStage.turn.timelineDigest = substituted;
+    probe.dimensions.executionBoundary.value.harnessStage.turn.timelineDigest = substituted;
+    // The derived record carries the same stage (the record mirrors its report's observations).
+    const record = bundle.records.find((r: Json) => r.probeReportRef?.probeId === "gate-2/claude-cli/stream");
+    record.executionBoundary.harnessStage.turn.timelineDigest = substituted;
+    const { evidenceDigest: _old, ...payload } = probe;
+    const newDigest = evidenceDigest(payload);
+    probe.evidenceDigest = newDigest;
+    const candidate = JSON.parse(world.files.get(exec.candidateFile!)!.split(oldDigest).join(newDigest));
+    candidate.evidenceDigest = candidateDigestOf(candidate);
+    const rebound = JSON.parse(JSON.stringify(bundle).split(oldDigest).join(newDigest));
+    rebound.evidenceDigest = candidate.evidenceDigest;
+    world.files.set(exec.candidateFile!, JSON.stringify(candidate));
+    world.files.set(exec.bundleFile!, JSON.stringify(rebound));
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(candidate)));
+    expect(fin.code).toBe(2);
+    expect(fin.structural).toMatch(/fails re-verification: .*the serialized bootstrap controls differ from the launcher observation/);
     expect(fin.written).toEqual([]);
   });
 
@@ -1332,6 +1426,10 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
       /under the worker token policy: expected exactly one logon-session SID; logon-session SIDs: S-1-5-5-0-123456, S-1-5-5-0-654321/],
   ] as const;
 
+  // Fifty-six assemblies (two per bend). Measured on the designated Windows runner: 2.2 s to 2.4 s alone, 6.0 s beside a
+  // second suite run in WSL2 (over bun's 5 s default), 6.7 s to 9.6 s beside sixteen busy processes; at least three times
+  // the slowest.
+  const OS_BENDS_TEST_MS = 30_000;
   test("every bent OS-only artifact (stale, control-less, reversed, unsealed, no peer read, one worker's receipts, a short or reordered trial set, split common directories) is refused at assembly: the contract fails the leg; a runner claiming the pass is structural", async () => {
     for (const [osControl, legs, reason] of OS_BENDS) {
       const failed = await pass1({ scenario: "pass", osControl });
@@ -1351,7 +1449,7 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
       expect(claimed.exec.structural).toMatch(/does not validate against the contract/);
       expect(claimed.world.files.size).toBe(0);
     }
-  });
+  }, OS_BENDS_TEST_MS);
 
   test("a stale, control-less, peer-read-less, one-sided, trial-short, trial-reordered or split-directory OS-control issuance in the trusted launcher records is refused at finalize", async () => {
     const { world, exec } = await pass1({ scenario: "pass" });
@@ -1471,6 +1569,68 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
     const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, undefined));
     expect(fin.code).toBe(2);
   });
+});
+
+// Round 28: what a route's sealed turn outcome does to the seven harness-dependent GATE-3 legs on an
+// otherwise provisioned runner. A failed turn is a failure (exit 1), never withheld; a turn the per-run cap
+// or a missing audit item withheld is `unsupported` on exactly its items (exit 3); the two OS-only legs never
+// depend on a turn.
+describe("exit matrix — the witnessed harness turn's sealed outcomes (round 28)", () => {
+  const HARNESS_LEGS = ["narrowed-grant-os-denial", "writers-two-harnesses", "negative-writers", "interrupt-race-resumers",
+    "exact-two-commit-merge", "cross-model-live", "same-family-rejected-live"] as const;
+
+  test("a failed turn on a provisioned, consented runner fails the seven harness-dependent legs: exit 1, never unsupported", async () => {
+    const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true, turnOutcome: "failed:harness-turn-not-attempted" });
+    expect(exec.structural).toBeUndefined();
+    expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:fail"]);
+    expect(exec.code).toBe(1);
+    for (const name of HARNESS_LEGS) {
+      const leg = legOf(exec.candidate!, "GATE-3", name)!;
+      expect({ name, outcome: leg.outcome }).toEqual({ name, outcome: "fail" });
+      expect(leg.reason).toMatch(/requires a witnessed harness turn: failed:harness-turn-not-attempted/);
+    }
+    for (const name of ["git-admin-denied", "cross-run-denials"]) expect(legOf(exec.candidate!, "GATE-3", name)!.outcome).toBe("pass");
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(1);
+    expect(fin.reportFile).toBeUndefined();
+  });
+
+  test("a turn the per-run cap withheld on a consented runner is withheld on the consent item and probe.harness-turn: exit 3", async () => {
+    const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true, turnOutcome: "unavailable:operator.live-spend-consent" });
+    expect(exec.structural).toBeUndefined();
+    expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:unsupported"]);
+    expect(exec.code).toBe(3);
+    for (const name of HARNESS_LEGS) {
+      expect(legOf(exec.candidate!, "GATE-3", name)).toMatchObject({ outcome: "unsupported",
+        prerequisites: canonicalPrerequisites(["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE]) });
+    }
+    for (const name of ["git-admin-denied", "cross-run-denials"]) expect(legOf(exec.candidate!, "GATE-3", name)!.outcome).toBe("pass");
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.structural).toBeUndefined();
+    expect(fin.code).toBe(3);
+    expect(JSON.parse(world.files.get(fin.reportFile!)!).aggregateUnsupported).toBe(true);
+  });
+
+  // Without the audit item the composition hands the boundary no turn, so the weaker stages carry no outcome at all
+  // (the detection alone derives the item); a runner whose own audit check refused mid-run seals the item as its outcome.
+  for (const turnOutcome of [undefined, "unavailable:os.denial-audit"] as const) {
+    test(`os.denial-audit missing alone (sealed outcome: ${turnOutcome ?? "none"}) withholds the seven legs on it and probe.harness-turn; GATE-2 and the OS-only legs pass: exit 3`, async () => {
+      const { world, exec } = await pass1({ scenario: "pass", detection: { "os.denial-audit": false }, limitedProbes: true,
+        ...(turnOutcome ? { turnOutcome } : {}) });
+      expect(exec.structural).toBeUndefined();
+      expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:unsupported"]);
+      expect(exec.code).toBe(3);
+      // The turn-only item never joins the runner items: GATE-2's runner-provisioning leg passes without it.
+      expect(legOf(exec.candidate!, "GATE-2", "runner-provisioning")!.outcome).toBe("pass");
+      for (const name of HARNESS_LEGS) {
+        expect(legOf(exec.candidate!, "GATE-3", name)).toMatchObject({ outcome: "unsupported",
+          prerequisites: canonicalPrerequisites(["os.denial-audit", HARNESS_TURN_PREREQUISITE]) });
+      }
+      for (const name of ["git-admin-denied", "cross-run-denials"]) expect(legOf(exec.candidate!, "GATE-3", name)!.outcome).toBe("pass");
+      const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+      expect(fin.code).toBe(3);
+    });
+  }
 });
 
 describe("derived state, never asserted", () => {
