@@ -436,10 +436,21 @@ describe("RB-R04: the exact route binding is validated BEFORE provisioning is co
 
 describe("the handed-off run store is the daemon's own (no fallback to a store it never used)", () => {
   test("a work root outside the external work root is refused before any worker is established", async () => {
-    const fixture = confinedLauncher();
-    const establish = spyOn(fixture.launcher, "establish");
-    const outside = path.join(path.dirname(resolveWorkRoot().workRoot), `afw-probe-outside-${process.pid}-${++unique}`);
+    // The test's own fresh root holds BOTH the external work root this test configures and the
+    // candidate, its sibling: outside the configured root exactly as a sibling of the externally
+    // configured root would be, yet never beside that root (a drive root whenever it sits directly
+    // under one), and outside the checkout and every worker grant (no worker is established).
+    const own = freshWorkRoot("wc-outside");
+    const configured = path.join(own, "configured");
+    mkdirSync(configured);
+    const outside = path.join(own, `afw-probe-outside-${process.pid}-${++unique}`);
+    const previous = process.env.AFW_WORK_ROOT;
+    process.env.AFW_WORK_ROOT = configured;
+    let establish: ReturnType<typeof spyOn> | undefined;
     try {
+      expect(path.relative(resolveWorkRoot().workRoot, outside).startsWith("..")).toBe(true);
+      const fixture = confinedLauncher();
+      establish = spyOn(fixture.launcher, "establish");
       const factory = createProbeSessionFactory({ launcher: fixture.launcher,
         drivers: { opencode: new ConfinedRecordingDriver(fixture.launcher, {}, { id: "opencode" }) }, route: fixture.seam().route,
         workRoot: outside, hostOS: HOST });
@@ -448,7 +459,13 @@ describe("the handed-off run store is the daemon's own (no fallback to a store i
       expect((outcome as { reason: string }).reason).toMatch(/run store must resolve inside the external work root/);
       expect(establish).not.toHaveBeenCalled();
       expect(existsSync(outside)).toBe(false);
-    } finally { establish.mockRestore(); }
+    } finally {
+      establish?.mockRestore();
+      if (previous === undefined) delete process.env.AFW_WORK_ROOT;
+      else process.env.AFW_WORK_ROOT = previous;
+      // Only the exact candidate path, should a regression have created it.
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });
 
