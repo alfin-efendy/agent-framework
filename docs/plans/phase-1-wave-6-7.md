@@ -807,6 +807,39 @@ this section and a later section follows this section and raises the conflict.
    review can close offline stays stated as such: three route-specific native exchanges, the native audit
    source, the real harness from its production descriptor, the egress rule, worker accounts as a second
    principal, and consent with a cap.
+   That fix round has landed as one sequence — contract round 32 (the outcome for "every action witnessed, no
+   terminal result"; the spent attempts sealed by digest and persisted; the step bound to its route's harness;
+   the second-gate summary bound to the gate invocation), the drivers' one table of harness permission settings
+   applied only to a confined launch, the boundary's fix round and its adoption, the second gate's, third
+   gate's, dimensions suite's and integration's adoptions, two seam patches where the boundary now refuses
+   first in its own words, and a fix of the boundary's executor probe, which had thrown for every worker
+   whose harness stage is a witnessed turn (found only when another unit ran the whole probe). Two findings
+   came from the hosted run of that sequence, not from a review. A ruling of this record was wrong: it made a
+   hosted Windows job require every native test prerequisite, but one of them cannot hold for an elevated
+   account; each prerequisite now states where a host must hold it, and on an elevated account that one's
+   always-run test passes only after reading from the token why the query is granted. And an intermittent
+   failure of one authority test turned out to be a product defect: the in-process transport checked a
+   request for private values AFTER attaching its own random identifier, so a value made only of hexadecimal
+   characters was refused in about six of a thousand requests (nothing leaked; the request was wrongly
+   refused). The test no longer uses such a value; moving the transport's check before anything the transport
+   generates is in progress with the second fix round.
+   The two reviewers then re-checked the landed sequence and disagree. The Anthropic re-review found every
+   earlier finding of both reviews closed, the earlier major closed as far as offline evidence can show, and
+   five minors. The OpenAI re-review confirmed eleven of its fifteen findings closed and returned needs-rework
+   on four blockers, two of which it reproduced through the real observer, verifier and launcher with
+   synthetic inputs: the verifier re-reads only the winning attempt, so a success record that becomes visible
+   after the observer's read escapes; a cap can end the establishment before an available earlier leak is
+   judged; a capped record can lose its history because the launcher decides from the wording of a reason;
+   and the runbook and this plan predicted a witness no real harness has produced. One major concerns the new
+   table: a driver trusted a confinement flag that a caller can construct. The stricter verdict stands, and a
+   second fix round is in progress under these rulings: the verifier adjudicates the whole establishment at
+   seal time over every started attempt; no weaker seal before the pending audit evidence is judged; successes
+   are scanned first; a restoration survives a failure to put the privilege back; a setting is authorized by
+   the launcher's own admission of the request, not by a flag; a capped record is typed, not worded. Decided
+   and NOT built: membership of a turn's job taken from the operating system's process records — today a job
+   member that exits before the timeline can open it leaves the attempt incomplete, or disqualifies it when
+   a denial names that member, so an honest turn whose tools start short-lived children may never earn the
+   stronger value; it fails closed.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
@@ -1410,23 +1443,30 @@ W6-OSB, its registration per route in W6-PROBE, its composition in W67-INT. Unti
 not-yet-live list and the gate runbook; the rule of §1.1 that a missing implementation never surfaces
 as a provisioning item is restored only when that deliverable lands.
 
-**Status of that deliverable (landed; both reviews returned needs-rework; a fix round is in progress).** The
-exercise, the observer's record and the verifier, the launcher's acceptance of a turn and its seal, the
-consumers' adoption, the integration's composition and the route conditions have landed (§1.1): the real
-pinned harness can run one asked turn as the confined worker in its own job, every denial is taken from
-operating-system records, and the launcher seals what was witnessed. The deliverable is NOT closed. Two
-independent reviews found that a leak coinciding with an observer fault can be sealed over by a later
-attempt, and that the confined worker's launch never sets the harness's own permission layer, so on routes
-without an approval request on the wire the harness's defaults can stop an action before the operating
-system sees it (§1.1 lists every finding and ruling). Until those are fixed and re-reviewed,
+**Status of that deliverable (landed; a first fix round landed; a second is in progress after a re-review).**
+The exercise, the observer's record and the verifier, the launcher's acceptance of a turn and its seal, the
+consumers' adoption, the integration's composition and the route conditions have landed (§1.1). What is
+WIRED: for an asked establishment the launcher starts the real pinned harness for one turn as the confined
+worker in its own job, takes a denial only from operating-system records, and seals what was witnessed. What
+is NOT shown: no real harness has run such a turn — offline it is exercised with a stand-in harness and an
+audit double — so nothing here says what a real turn will produce. The deliverable is NOT closed. The first
+pair of reviews found, among others, that a leak coinciding with an observer fault could be sealed over by a
+later attempt and that a confined worker's launch never set the harness's own permission layer; both were
+fixed in a round that has landed. The re-reviews of that round disagree: one finds the path sound as far as
+offline evidence goes; the other reproduced two further ways for a success record to escape adjudication (a
+record that becomes visible after the observer's read; a cap that ends the establishment first) and found a
+capped record's history resting on the wording of a reason and a driver trusting a confinement flag a caller
+can construct (§1.1 lists every finding and ruling). Until the second round has landed and been re-reviewed,
 `probe.harness-turn` is not yet a condition an operator can meet on every route, and the rule that a missing
-implementation never surfaces as a provisioning item is not yet restored for these seven legs. Two limits
+implementation never surfaces as a provisioning item is not yet restored for these seven legs. Three limits
 hold in any case. First, no plugin hook is installed in a worker's harness home today, so every sealed turn
 carries the hook leg `none` on the basis `os-denial`, and a pass of these legs certifies operating-system
 confinement, not that a hook stopped an action. Second, the path has not yet run on a provisioned runner:
 offline the turn is exercised with a stand-in harness and an audit double, while the real audit source, the
 real harness and the real egress rule are shown only with every prerequisite present, live-spend consent and
-its turn cap — so on this runner the legs remain `unsupported` and the exit is 3.
+its turn cap — so on this runner the legs remain `unsupported` and the exit is 3. Third, a job member that
+exits before the timeline can open it leaves the attempt incomplete, or disqualifies it when a denial names
+that member; taking membership from the operating system's process records is decided and not built.
 
 ---
 
