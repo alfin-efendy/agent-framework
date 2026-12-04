@@ -804,12 +804,19 @@ describe("receiver-bound authority over the REAL IPC server (blockers)", () => {
 
     // A SELF-ASSERTED human identity (humanEvidence) with no interactive adapter is
     // refused: human-evidence-required, and the gate stays pending (zero decisions).
+    // The in-process transport refuses, before the receiver sees it, any request whose
+    // presentation value occurs in the public frame, and that frame carries a fresh
+    // random hex correlation id: a value of hex letters only (such as "ada") occurs in it
+    // about once in 170 requests. This value has characters no hex id contains, so the
+    // refusal asserted below is the RECEIVER's, every run.
+    const selfAsserted = "self-asserted-reviewer";
+    expect(/[^0-9a-f-]/.test(selfAsserted)).toBe(true);
     const decider = ipc.openClient({ session });
     await decider.connect();
     const refused = await decider.request(
       { protocol: "afw-ipc/1", id: "d1", op: "approve",
         params: { runId, opId, revision, decision: "approve" } },
-      { runCapability: capability, humanEvidence: "ada" });
+      { runCapability: capability, humanEvidence: selfAsserted });
     expect(refused.ok).toBe(false);
     expect(refused.error?.code).toBe("human-evidence-required");
     expect(sup.pendingItemOf(runId)).toBeDefined(); // still pending: zero journaled decisions
