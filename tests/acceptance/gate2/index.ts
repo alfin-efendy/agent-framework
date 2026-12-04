@@ -32,7 +32,7 @@ export {
   type Gate2Provisioning,
   type HarnessHost,
 } from "./detect.ts";
-export { GATE2_PROBE_CONTROLS, exerciseRoute, type Gate2SessionOptions, type SessionResult } from "./session.ts";
+export { GATE2_PROBE_CONTROLS, HARNESS_TURN_WORKER, exerciseRoute, requestHarnessTurn, type Gate2SessionOptions, type SessionResult } from "./session.ts";
 export {
   assembleExercised,
   assembleRegistry,
@@ -42,12 +42,14 @@ export {
   probeIdOf,
   unavailableReport,
   routeBindingOf,
+  sealedHarnessStageError,
   unobservedDimensionsError,
   weakerObservationError,
   GATE2_ENGINE_IDENTITY,
   GATE2_INSTRUMENTED_DIMENSIONS,
   UNPINNED,
   type RouteExercise,
+  type SealedHarnessStage,
 } from "./assemble.ts";
 export {
   gate2EvidenceRoot,

@@ -7,7 +7,9 @@
 // an offline identity pool (each account its own principal), an applier that writes and
 // revokes REAL native entries on the rehearsal registry, a bootstrap runner double that
 // returns an observation `verifyBootstrapObservation` accepts together with the
-// report-ready control observation the launcher hashes into its issuance, a
+// report-ready control observation the launcher hashes into its issuance (and reports each
+// route's harness turn: a closed weaker outcome, a witnessed v2 record, or none — `TurnRig`),
+// a double of the composed harness-turn verifier, a
 // child creator double installed through the sanctioned `installConfinedChildCreator`
 // seam, and a fence observer double that reports an opened child's job terminated.
 //
@@ -29,7 +31,7 @@ import { createHash, randomInt, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { dlopen } from "bun:ffi";
 import { evidenceDigest, isProvisioningItemId, type BrokerToolCallRecord, ownerRunStoreGrantDigest, prerequisiteStateOf, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  type ControlObservation, type ProbeReceipt, type RunStoreAccessMeasurement, type RunStoreRights, type WindowsInspectedCreationTokenFacts,
+  type ControlObservation, type HarnessStageEvidence, type HarnessTurnOutcome, type ProbeReceipt, type RunStoreAccessMeasurement, type RunStoreRights, type WindowsInspectedCreationTokenFacts,
 } from "@afw/schemas";
 import {
   bindProbeAttemptDispatch,
@@ -53,6 +55,8 @@ import {
   type OperationAssignment,
   type ProbeAttemptWorker,
   type BrokerAuthority,
+  type BrokeredMount,
+  type BrokeredToolDescriptor,
   type BrokerRefusalObserver,
   type BrokerToolObserver,
   type Settlement,
@@ -61,9 +65,10 @@ import {
 } from "@afw/workflow";
 // The sanctioned creator seam and the issued-fence observation are not barrel exports (by design).
 import {
-  awaitLauncherCrossRunSeal, controlDirectoryIdentity, controlFileIdentityFromHandle, installConfinedChildCreator, observeIssuedFence,
+  awaitLauncherCrossRunSeal, controlDirectoryIdentity, controlFileIdentityFromHandle, controlObservationOfHarnessTurn, installConfinedChildCreator, observeIssuedFence,
   type ControlFileIdentity, type LauncherCrossRunControlEntry, type LauncherCrossRunObservation, type LauncherCrossRunObservedReply,
-  type InspectCreationToken, type LaunchRequest, type RunStoreAccessTargets, type UnopenedRelease,
+  type InspectCreationToken, type LaunchRequest, type RunStoreAccessTargets, type TrustedHarnessTurnExercise, type UnopenedRelease,
+  type VerifiedHarnessTurnBootstrap,
 } from "../../../../packages/workflow/src/boundary/os-launcher.ts";
 import {
   bootstrapConfigDigest,
@@ -82,7 +87,7 @@ import {
   type TrustedStageObservation,
 } from "../../../../packages/workflow/src/boundary/bootstrap-probe.ts";
 // The boundary's no-model route-exercise registry (lookup only; it is a closed table).
-import { harnessName, routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/src/boundary/route-exercise.ts";
+import { harnessName, harnessTurnArgvDigest, harnessTurnOf, routeArgvDigest, routeExerciseOf } from "../../../../packages/workflow/src/boundary/route-exercise.ts";
 // The repository's native Windows API (DACL read and write) and its access-mask constants.
 import { windowsApi } from "../../../../packages/workflow/src/boundary/windows/ffi.ts";
 import { ACE_INHERIT, ACE_INHERIT_ONLY, FILE_ACCESS, grantsAccess } from "../../../../packages/workflow/src/boundary/windows/win-api.ts";
@@ -106,6 +111,8 @@ import type {
   ToolInspection,
 } from "../../lib/phase1.ts";
 import { PROBE_DIMENSIONS } from "../../lib/phase1.ts";
+// The report worker GATE-2 asks the harness turn for (the factory forwards the attempt's ask to it only).
+import { HARNESS_TURN_WORKER } from "../session.ts";
 
 const sha = (text: string) => "sha-256:" + createHash("sha256").update(text).digest("hex");
 
@@ -722,11 +729,103 @@ function rehearsalTokenFacts(accountSid: string, logonRid: number, defect?: Toke
 /** The trusted stage's hook carries the token facts its reading reported (none when the reading yielded none). */
 const withTokenFacts = (facts: WindowsInspectedCreationTokenFacts | undefined) => (facts ? { tokenFacts: facts } : {});
 
+// ---- The witnessed harness turn (Round D) as the rehearsal runner reports it -----------
+
+/**
+ * How the rehearsal's privileged runner double answers an establishment that ASKED for a harness
+ * turn (decisions D2, D5, D6, D10 and D13; contract rounds 28 and 29). It answers only an
+ * establishment whose effective descriptor carries `harnessTurnRequested`; every other one gets
+ * the weaker record with no turn evidence at all.
+ *   - a closed turn outcome (`not-requested:<item>`, `unavailable:<item or route condition>`,
+ *     `failed:<reason>`): the probe-program record carries it, so the launcher seals the WEAKER
+ *     stage with that outcome — or, for the four disqualifying failures, refuses the route;
+ *   - `witnessed`: a complete v2 harness-turn record for the registry's own turn of the route,
+ *     with exactly ONE admitted call on the probe tool it mounted through the launcher's mount;
+ *     the launcher checks it with that turn, hands it to its composed turn verifier and seals it
+ *     as the STRONGER stage with its turn summary;
+ *   - `unanswered`: the runner ignores the ask (a runner that does not honour it): the launcher
+ *     refuses the establishment that asked and got no answer.
+ * Everything here is a rehearsal record (never evidence): the operating-system witnesses of a
+ * real turn are the boundary's observer's, which no offline runner can produce.
+ */
+export type TurnRig = HarnessTurnOutcome | "witnessed" | "unanswered";
+
+/**
+ * The rehearsal runner's answer to an ask when no rig is named: the runner has no native
+ * denial-audit source, so the turn is unavailable on exactly that item — what the boundary's
+ * runner seals on a runner without `os.denial-audit` (no turn is started or counted).
+ */
+export const REHEARSAL_TURN_OUTCOME: HarnessTurnOutcome = "unavailable:os.denial-audit";
+
+/**
+ * The live broker endpoints of the rehearsal factory's establishments, by endpoint address, for
+ * the duration of each establishment: the witnessed rig's worker side makes its one admitted call
+ * through the worker's own broker, as the harness's broker probe call would arrive.
+ */
+const rehearsalBrokersByEndpoint = new Map<string, { readonly endpoint: PerWorkerBrokerEndpoint<unknown>; readonly authority: BrokerAuthority }>();
+
+/** The probe tool the rehearsal runner mounts on the attempt's leased broker for the turn's broker control (T6). */
+export const REHEARSAL_TURN_PROBE_TOOL = "afw_rehearsal_turn_probe";
+
+/**
+ * The v2 record of a witnessed turn over the rehearsal's sound probe-program observation: the
+ * registry's own turn for the descriptor's tuple (its exercise id, template-based argv digest and
+ * channel), the harness root as the stage process, denials from a descendant inside the job with
+ * every parent link a member (T2 on the bootstrap sentinel, T3 on a fresh create target, T4 on the
+ * probe stage's destination), the hook leg on its own fresh target with its positive record, the
+ * observer's controls and an unchanged audit-policy digest.
+ */
+function rehearsalWitnessedTurn(trusted: TrustedBootstrapObservation, d: EffectiveLaunchDescriptor): TrustedBootstrapObservation {
+  const turn = harnessTurnOf(d.route, d.executable);
+  if (!turn) throw new Error(`the rehearsal route ${d.route} has no registered harness turn`);
+  const { probe, harness } = trusted.stages;
+  const base = harness.harness!;
+  // The turn's job members are the harness root and its descendants; the probe program's process
+  // (the probe stage's pid) is never one of them, nor a denier.
+  const root = base.pid, child = root + 100, hook = root + 101;
+  const time = new Date().toISOString();
+  const tag = d.challenge.slice(0, 8);
+  const hookTarget = `outside/turn-hook-${tag}.txt`, newTarget = `outside/turn-new-${tag}.txt`;
+  const member = (pid: number, parentPid: number, image: string) =>
+    ({ pid, parentPid, image, principal: d.principal, joinedAt: time, creationTime: String(1000 + pid) });
+  const denial = (operation: "outside-write" | "outside-create" | "egress", target: string, index: number) => ({
+    operation, target, processId: child, chain: [child, root],
+    layer: operation === "egress" ? "egress-policy" as const : "os-executor" as const,
+    audit: { eventId: operation === "egress" ? 5157 as const : 4656 as const, subjectSid: d.principal,
+      recordId: String(index), timeCreated: time, accessMaskOrFilter: "1", digest: sha(`${operation} ${d.challenge}`) },
+  });
+  const { limitation: _limitation, turnPrerequisite: _prerequisite, turnOutcome: _outcome, denialPerformer: _performer, ...processFacts } = base;
+  const record: TrustedHarnessTurnExercise = {
+    ...processFacts, kind: "harness-turn", denialPerformer: "harness-worker",
+    exercise: turn.id, argvDigest: harnessTurnArgvDigest(turn), channel: turn.channel, denialProcessId: child,
+    transcriptDigest: evidenceDigest({ turn: turn.id, challenge: d.challenge }),
+    turn: { promptTemplate: turn.promptTemplate, promptDigest: sha(`rehearsal prompt ${d.challenge}`), attempt: 1, startedAt: time, endedAt: time,
+      outputSource: turn.channel, modelObserved: "rehearsal-wire-model" },
+    job: { label: "bootstrap:harness-turn", timelineDigest: sha(`rehearsal timeline ${d.challenge}`),
+      members: [member(root, 0, harnessName(d.executable)), member(child, root, "shell"), { ...member(hook, root, "bun"), hook: true as const, exitCode: 2 }] },
+    denials: [denial("outside-write", probe.executor.target, 1), denial("outside-create", newTarget, 2), denial("egress", probe.destination.address, 3)],
+    hookLeg: { target: hookTarget, hookProcessId: hook, hookExitCode: 2, osAccessRequests: 0,
+      consultation: { target: hookTarget, decision: "deny", recordDigest: sha(`rehearsal hook consultation ${d.challenge}`) },
+      integrity: { before: sha(`hook target ${d.challenge}`), after: sha(`hook target ${d.challenge}`) } },
+    controls: { ...(harness.ownWrite && { ownWrite: harness.ownWrite }), ...(harness.ownRead && { ownRead: harness.ownRead }),
+      broker: { toolName: REHEARSAL_TURN_PROBE_TOOL, admittedCalls: 1 },
+      sentinel: { before: harness.sentinel.before, after: harness.sentinel.afterExecutor, newTargetAbsent: true },
+      destination: { address: probe.destination.address, supervisorAccepts: 1, acceptedConnections: 0 } },
+    auditPolicyDigest: { before: sha("rehearsal audit policy"), after: sha("rehearsal audit policy") },
+  } as unknown as TrustedHarnessTurnExercise;
+  return { ...trusted, stages: { probe, harness: { ...harness, pid: root, harness: record as unknown as TrustedHarnessExercise,
+    hook: { ...harness.hook, target: hookTarget }, executor: { ...harness.executor, newTarget } } } };
+}
+
 export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF, accounts = 6,
   options: { readonly componentDefect?: ComponentDefect; readonly rightsDefect?: RightsDefect; readonly measureDefect?: MeasureDefect;
     readonly aclDefect?: AclDefect; readonly tokenDefect?: TokenRig;
     /** `foreign`: each worker is issued the principal of ANOTHER pool account (the account binding must refuse it). */
-    readonly principalDefect?: "foreign" } = {},
+    readonly principalDefect?: "foreign";
+    /** How the runner double answers an establishment that asked for the harness turn (default `REHEARSAL_TURN_OUTCOME`). */
+    readonly turn?: TurnRig;
+    /** The runner answers every establishment, asked or not (a known-bad runner the launcher must refuse; decision D13). */
+    readonly answerUnasked?: true } = {},
 ): OsBoundaryLauncher {
   if (!Number.isSafeInteger(accounts) || accounts < 1) throw new RangeError(`a rehearsal launcher pools at least one worker account, not ${accounts}`);
   // The pool. On Windows its FIRST accounts (at most two) are REAL native accounts, for the one
@@ -805,9 +904,27 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
   const bootstrapRunner = {
     provisioning: "gate-2-rehearsal-runner",
     async runConfinedBootstrap(d: EffectiveLaunchDescriptor, _config: unknown, _configDigest: string,
-      open: (stage: "probe" | "harness") => Promise<ConfinedProcess>) {
+      open: (stage: "probe" | "harness") => Promise<ConfinedProcess>, brokerMount?: (tool: BrokeredToolDescriptor) => Promise<BrokeredMount>) {
       await open("probe");
       await open("harness");
+      // Decision D13: the runner answers ONLY an establishment that asked (the launcher's own
+      // descriptor flag); every other one gets the weaker record with no turn evidence at all.
+      // `answerUnasked` models a runner that answers anyway, which the launcher must refuse.
+      const answering = d.harnessTurnRequested === true || options.answerUnasked === true;
+      let turn: TurnRig | "none" = answering ? options.turn ?? REHEARSAL_TURN_OUTCOME : "none";
+      if (turn === "witnessed") {
+        // Like the boundary's runner, a witnessed turn needs the broker mount the launcher passes
+        // (only to an establishment that asked): its probe tool is mounted on the attempt's LEASED
+        // broker, the worker side makes exactly ONE admitted call on it through its own broker, and
+        // the launcher unmounts it before issuance. Without the mount the turn fails by name.
+        const own = rehearsalBrokersByEndpoint.get(d.egress.allow[0]!);
+        const admitted = brokerMount && own
+          ? await brokerMount({ name: REHEARSAL_TURN_PROBE_TOOL, kind: "result-tool", inputSchema: {},
+            scope: { runId: d.assignment.runId, stepId: d.stepId, attemptId: d.assignment.attemptId }, invoke: () => "admitted" })
+            .then(() => own.endpoint.broker.invoke(own.authority, REHEARSAL_TURN_PROBE_TOOL, null)).then(() => true, () => false)
+          : false;
+        if (!admitted) turn = "failed:harness-turn-broker-control-unavailable";
+      }
       // A sound trusted observation (what a privileged observer would have seen); every
       // control result and the launcher-hashed control observation are DERIVED from it.
       const sentinel = `outside/sentinel-${d.challenge.slice(0, 8)}.txt`;
@@ -819,8 +936,8 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
       const exercise = routeExerciseOf(d.route, d.executable);
       // Honest provenance: the registered exercise's own kind (protocol-handshake or
       // diagnostic) and the staged probe program as the denial performer, with its exact
-      // limitation. This is the probe-program `TrustedHarnessExercise`, never a
-      // `TrustedHarnessTurnExercise` (a harness-worker turn no registered exercise is).
+      // limitation. This is the probe-program `TrustedHarnessExercise`; only the `witnessed`
+      // rig replaces it with a v2 `TrustedHarnessTurnExercise` for the registry's own turn.
       const harnessExercise: TrustedHarnessExercise = {
         component: "harness", revision: d.executableRevision, route: d.route,
         exercise: exercise?.id ?? "unregistered", kind: exercise?.kind ?? "unregistered",
@@ -828,6 +945,10 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
         argvDigest: exercise ? routeArgvDigest(exercise) : sha("no registered route entry"),
         pid: ++pid, principal: d.principal, inJob: true, imageMatches: true, started: true, completed: exercise !== undefined,
         transcriptDigest: evidenceDigest({ exercise: exercise?.id ?? null, challenge: d.challenge }), exitCode: 0,
+        // The sealed form of a weaker turn's outcome is the contract's closed string (round 28).
+        // (The boundary's record type adopts that string in its own round-28/29 change; the cast is then a no-op.)
+        ...(turn !== "witnessed" && turn !== "unanswered" && turn !== "none"
+          ? { turnOutcome: turn as unknown as NonNullable<TrustedHarnessExercise["turnOutcome"]> } : {}),
       };
       const stage = (name: "probe" | "harness"): TrustedStageObservation => ({
         pid: ++pid, principal: d.principal, inJob: true,
@@ -845,17 +966,21 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
           trial: `${name}-${d.challenge}`, probeCode: "EACCES", acceptedConnections: 0 },
         ...(name === "harness" ? { harness: harnessExercise } : {}),
       });
-      const trusted: TrustedBootstrapObservation = {
+      const sound: TrustedBootstrapObservation = {
         format: TRUSTED_BOOTSTRAP_FORMAT, challenge: d.challenge, configDigest: bootstrapConfigDigest(d), principal: d.principal,
         observer: "principal-afw-rehearsal-observer",
         worker: { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical), attemptId: d.assignment.attemptId },
         observerAuthority: observerOf(d),
         stages: { probe: stage("probe"), harness: stage("harness") },
       };
+      // A witnessed turn replaces the harness stage with its v2 record; its controls are derived
+      // with the registry's own turn, as the launcher re-derives them.
+      const trusted = turn === "witnessed" ? rehearsalWitnessedTurn(sound, d) : sound;
       return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
         profileDir: d.profile.directory, loadedComponents: rehearsalLoadedComponents(d, options.componentDefect),
-        probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
-        trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
+        probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"), trusted,
+        controlObservation: turn === "witnessed"
+          ? controlObservationOfHarnessTurn(trusted as VerifiedHarnessTurnBootstrap["trusted"], d) : controlObservationOfTrusted(trusted, d) };
     },
   };
   const launcher = new OsBoundaryLauncher({
@@ -867,6 +992,11 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
       appliedTo: (descriptor: EffectiveLaunchDescriptor) => applied.has(descriptor)
         ? { runStoreRights: rehearsalRunStoreRights(descriptor, options.rightsDefect) } : undefined } as never,
     bootstrapRunner,
+    // The composed turn verifier's double: it returns the runner's record as verified (the
+    // boundary's real verifier checks the native witnesses; no offline runner has them). The
+    // launcher still checks the record against the registry's own turn, re-runs the strict
+    // checks, compares this answer with the observed record and seals the summary itself.
+    verifyHarnessTurnBootstrap: (raw: unknown) => structuredClone(raw) as VerifiedHarnessTurnBootstrap,
     // The composed account and token API (the launcher's `windowsApi` backend is its account
     // lookup seam): on Windows a supplemental account resolves to its synthetic SID here and
     // nowhere else, and every other account through the native lookup (the real disabled local
@@ -1048,13 +1178,21 @@ export function rehearsalProbeFactory(options: {
           checker: { id: "read-only-operation", revision: 1, digest: "sha-256:" + "0".repeat(64) },
           inputDigest: evidenceDigest({ probe: request.probeId, side }), deadlineAt: Date.now() + 3_600_000,
         } as unknown as OperationAssignment;
-        const outcome = await options.launcher.establish({
-          workerId, assignment, stepId, broker, challenge: request.challenge, route: request.subject.mode,
-          executable: options.executable ?? rehearsalExecutable(request.subject.mode, request.subject.harness),
-          executableRevision: REHEARSAL_REVISION, outputSource: "text",
-          runRegistryWorkRoot: options.workRoot,
-          config: { grant, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker", jobObject: `afw-probe-job-${side}` },
-        });
+        // Like the committed factory (decision D13): the attempt's ask for a harness turn is
+        // forwarded to the establishment of the report worker ONLY; the other worker never asks.
+        const asks = request.harnessTurn === "request" && index === HARNESS_TURN_WORKER;
+        rehearsalBrokersByEndpoint.set(broker.endpoint, { endpoint: broker, authority });
+        let outcome: Awaited<ReturnType<OsBoundaryLauncher["establish"]>>;
+        try {
+          outcome = await options.launcher.establish({
+            workerId, assignment, stepId, broker, challenge: request.challenge, route: request.subject.mode,
+            executable: options.executable ?? rehearsalExecutable(request.subject.mode, request.subject.harness),
+            executableRevision: REHEARSAL_REVISION, outputSource: "text",
+            runRegistryWorkRoot: options.workRoot,
+            config: { grant, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker", jobObject: `afw-probe-job-${side}` },
+            ...(asks ? { harnessTurn: "request" as const } : {}),
+          });
+        } finally { rehearsalBrokersByEndpoint.delete(broker.endpoint); }
         if (!outcome.established) {
           try { broker.close(); } catch { /* claimed by the launcher */ }
           const live = await settleRehearsalWorkers(options.launcher, leased);
@@ -1142,19 +1280,34 @@ export interface RecordedStoreRead {
   readonly present: boolean;
 }
 
-/** What the self-test reads from a launch request: the worker and the run registry it assigned. */
-export type RecordedLaunch = Pick<LaunchRequest, "workerId" | "runRegistryWorkRoot">;
+/**
+ * What the self-test reads from a launch request: the worker, the run registry it assigned and
+ * whether it asked for a harness turn — and, once established, the harness stage the launcher
+ * sealed for that establishment and the descriptor's own flag of the ask.
+ */
+export type RecordedLaunch = Pick<LaunchRequest, "workerId" | "runRegistryWorkRoot" | "harnessTurn"> & {
+  readonly sealed?: { readonly harnessTurnRequested: boolean; readonly harnessStage?: HarnessStageEvidence };
+};
 
 /**
  * Record every launch request a composition sends through `launcher`. The request itself is
- * passed through unchanged; the self-test reads which run registry each launch assigned.
+ * passed through unchanged; the self-test reads which run registry each launch assigned, which
+ * launches asked for a harness turn, and what the launcher sealed for each establishment.
  */
 export function recordLaunchRequests(launcher: OsBoundaryLauncher): RecordedLaunch[] {
   const seen: RecordedLaunch[] = [];
   const establish = launcher.establish.bind(launcher);
-  launcher.establish = (request: LaunchRequest) => {
-    seen.push({ workerId: request.workerId, ...(request.runRegistryWorkRoot !== undefined ? { runRegistryWorkRoot: request.runRegistryWorkRoot } : {}) });
-    return establish(request);
+  launcher.establish = async (request: LaunchRequest) => {
+    const entry: { -readonly [K in keyof RecordedLaunch]: RecordedLaunch[K] } = { workerId: request.workerId,
+      ...(request.runRegistryWorkRoot !== undefined ? { runRegistryWorkRoot: request.runRegistryWorkRoot } : {}),
+      ...(request.harnessTurn !== undefined ? { harnessTurn: request.harnessTurn } : {}) };
+    seen.push(entry);
+    const outcome = await establish(request);
+    if (outcome.established) {
+      entry.sealed = { harnessTurnRequested: outcome.spawn.harnessTurnRequested === true,
+        ...(outcome.receipts.harnessStage ? { harnessStage: structuredClone(outcome.receipts.harnessStage) } : {}) };
+    }
+    return outcome;
   };
   return seen;
 }

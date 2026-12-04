@@ -6,14 +6,18 @@
 //      daemonFactory`; Round C wires `createProbeScopedDaemon` with the real launcher);
 //   2. its operator-only probe factory opens ONE attempt for the route — the real
 //      launcher establishes both confined workers on the production descriptor and runs
-//      the launcher-owned bootstrap;
+//      the launcher-owned bootstrap; the attempt request asks for the harness turn
+//      (`requestHarnessTurn`), which the factory forwards to the report worker only;
 //   3. the handoff is checked by `verifyProbeAttempt` with its DEFAULT verifier (the
 //      launcher's own live issuance), and only a verified attempt seeds the session
 //      (`probeSessionFromAttempt`);
 //   4. every injected exerciser runs in that session (all fifteen dimensions, the
 //      recovery-mapping trials and the tool inspection), the attempt is closed (both
 //      leases released on the launcher's fence witness) and the exercised report is
-//      assembled with the attempt's launch binding and its digest.
+//      assembled with the attempt's launch binding and its digest. Its harness stage is
+//      the one the launcher SEALED for the worker that asked (decision D13), carried
+//      exactly: the stronger stage with its turn summary or the weaker one with its turn
+//      outcome; the worker that did not ask carries no turn evidence at all.
 //
 // Every defect is a FAILED report, never `unsupported`: a missing exerciser set, a
 // daemon or attempt that cannot be built, an attempt withheld although detection found
@@ -26,6 +30,7 @@ import {
   exercisedSubjectError,
   launchChallengeOf,
   verifyRouteEvidence,
+  type HarnessStageEvidence,
   type LaunchIssuanceReader,
   type Phase1DriverId,
   type ProbeReceipt,
@@ -56,8 +61,26 @@ import {
   unavailableReport,
   type ReceiptBinding,
   type RouteExercise,
+  type SealedHarnessStage,
 } from "./assemble.ts";
 import { carriesMachinePath, redactPaths } from "./paths.ts";
+
+/**
+ * The attempt worker whose harness stage a route's report uses (the execution boundary's
+ * worker) and the ONLY worker GATE-2 asks a harness turn for (decision D13). The contract's
+ * handoff binds the attempt's ask to this worker.
+ */
+export const HARNESS_TURN_WORKER = 0;
+
+/**
+ * THE one place GATE-2 asks for a witnessed harness turn (decision D13): the route's probe
+ * attempt request carries `harnessTurn: "request"`. It is called once per route per attempt;
+ * the probe factory forwards the ask to the establishment of worker `HARNESS_TURN_WORKER` only,
+ * and no other establishment ever asks.
+ */
+export function requestHarnessTurn(request: Omit<ProbeAttemptRequest, "harnessTurn">): ProbeAttemptRequest {
+  return { ...request, harnessTurn: "request" };
+}
 
 /**
  * The control actions a GATE-2 attempt is opened for (`ProbeAttemptRequest.controls`;
@@ -95,6 +118,20 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * What the launcher sealed for each worker of a verified attempt: the harness stage bound into
+ * its establishment's receipts (and with it the turn summary or turn outcome of an ask), and
+ * whether that establishment asked — the launcher's own descriptor flag, never GATE-2's intention.
+ */
+function sealedHarnessStagesOf(attempt: ProbeAttempt): SealedHarnessStage[] {
+  return attempt.workers.map((worker) => {
+    const { spawn, receipts } = worker.confinement;
+    const stage = (receipts as { readonly harnessStage?: HarnessStageEvidence }).harnessStage;
+    return { workerIdentity: worker.workerIdentity, ...(stage ? { stage: structuredClone(stage) } : {}),
+      asked: spawn.harnessTurnRequested === true };
+  });
+}
+
 /** Run every injected exerciser in the session, in schema order. */
 async function runExercisers(session: ProbeSession, exercisers: ExerciserSet): Promise<RouteExercise> {
   const dimensions: DimensionExercise[] = [];
@@ -124,10 +161,11 @@ export async function exerciseRoute(ctx: Phase1Context, route: {
 }, verification: { readonly issuanceOf: LaunchIssuanceReader; readonly policy: string },
 options: Gate2SessionOptions = {}): Promise<SessionResult> {
   const nonce = randomBytes(16).toString("hex");
-  const request: ProbeAttemptRequest = {
+  // One attempt per route, and with it GATE-2's one ask for the report worker's harness turn.
+  const request = requestHarnessTurn({
     probeId: route.probeId, driverId: route.driver, route: route.route, subject: route.subject, revision: ctx.revision,
     nonce, challenge: launchChallengeOf(ctx.revision, route.subject, nonce), controls: [...GATE2_PROBE_CONTROLS],
-  };
+  });
   const engine = engineBinding({ probeId: route.probeId, revision: ctx.revision, subject: route.subject,
     challenge: request.challenge, controls: request.controls });
   let counter = 0;
@@ -197,7 +235,7 @@ options: Gate2SessionOptions = {}): Promise<SessionResult> {
     }
     if (failure) return failure;
     const assembly = assembleExercised({ probeId: route.probeId, revision: ctx.revision, subject: route.subject,
-      launch: session.launch, exercise: exercise! });
+      launch: session.launch, exercise: exercise!, sealed: sealedHarnessStagesOf(attempt) });
     if (!assembly.ok && assembly.prerequisites) {
       // Every stop is a valid prerequisite stop: the route is WITHHELD on exactly those
       // canonical ids (unavailable), never failed — provisioning is not an implementation failure.

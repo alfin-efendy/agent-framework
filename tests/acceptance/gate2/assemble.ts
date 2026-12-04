@@ -14,9 +14,10 @@
 //   - `assembleRegistry`: the harness-tools registry rows are exactly the tools of the
 //     exercised reports, each with the report's subject and provenance.
 
-import { evidenceDigest, weakerObservationReceiptMatchesDimension } from "@afw/schemas";
+import { canonicalJson, evidenceDigest, weakerObservationReceiptMatchesDimension } from "@afw/schemas";
 import type {
   CapabilityRecord,
+  HarnessStageEvidence,
   HarnessToolsRegistry,
   Phase1DriverId,
   Phase1Pins,
@@ -314,12 +315,69 @@ function dimensionStopsOf(dimensions: Partial<Exercised["dimensions"]> | undefin
   return { missingImplementation, invalidWeaker, invalidPrerequisite, missingPrerequisite };
 }
 
+/**
+ * What the launcher sealed for one of the attempt's two workers, taken by the session from the
+ * worker's establishment (never from an exerciser): its bound harness stage, and whether that
+ * establishment ASKED for a harness turn — read from the launcher's own effective descriptor
+ * (`harnessTurnRequested`, decision D13), never from GATE-2's intention.
+ */
+export interface SealedHarnessStage {
+  readonly workerIdentity: string;
+  readonly stage?: HarnessStageEvidence;
+  readonly asked: boolean;
+}
+
+/** Whether a sealed stage carries any turn evidence: the stronger stage, a turn summary, an outcome or turn actions. */
+const carriesTurnEvidence = (stage: HarnessStageEvidence) =>
+  stage.denialPerformer === "harness-worker" || stage.kind === "harness-turn" || stage.turn !== undefined ||
+  stage.turnOutcome !== undefined || stage.turnActions !== undefined;
+
+/**
+ * Why an exercised route's harness stage is not the launcher's sealed one (undefined when it
+ * is). Decision D13: GATE-2 asks for the turn once per route per attempt, for the worker whose
+ * stage the report uses, so
+ *   - exactly one worker of the attempt asked, and the report's execution-boundary worker is it;
+ *   - the report carries that worker's stage EXACTLY as sealed, in the bootstrap and in the
+ *     boundary value alike;
+ *   - the asking worker's stage answers the ask: the stronger stage with its `turn` summary, or
+ *     the weaker stage with its `turnOutcome`;
+ *   - every worker that did not ask carries the weaker stage with NO turn evidence at all.
+ * GATE-2 never derives, re-words or completes a stage or an outcome; whether a stronger stage
+ * earns the stronger value is the contract's `checkHarnessStage` against the issuance.
+ */
+export function sealedHarnessStageError(report: Pick<Exercised, "dimensions" | "bootstrap">,
+  sealed: readonly SealedHarnessStage[]): string | undefined {
+  // The boundary's claimed value is recognised by its shape (rule 2.4 keeps the observed
+  // state's name inside the record derivation): a value naming its worker account.
+  const value = (report.dimensions.executionBoundary as { readonly value?: { readonly workerAccount?: unknown; readonly harnessStage?: unknown } }).value;
+  const account = value?.workerAccount;
+  if (typeof account !== "string") return report.bootstrap?.harnessStage ? "a harness stage is reported without the execution boundary's worker" : undefined;
+  const owner = sealed.find((worker) => worker.workerIdentity.toLowerCase() === account.toLowerCase());
+  if (!owner) return `the execution boundary's worker ${account} is not one of the attempt's workers`;
+  const asking = sealed.filter((worker) => worker.asked).length;
+  if (asking !== 1) return `GATE-2 asks for the harness turn for exactly one worker of the attempt, but ${asking} asked`;
+  if (!owner.asked) return `the report takes its harness stage from ${account}, a worker that did not ask for the harness turn`;
+  if (!owner.stage) return `the launcher sealed no harness stage for the execution boundary's worker ${account}`;
+  const carried = [report.bootstrap?.harnessStage, value?.harnessStage];
+  if (carried.some((stage) => stage === undefined || canonicalJson(stage) !== canonicalJson(owner.stage))) {
+    return `the reported harness stage is not the one the launcher sealed for ${account}`;
+  }
+  if (owner.stage.denialPerformer !== "harness-worker" && owner.stage.turnOutcome === undefined) {
+    return `GATE-2 asked ${account} for the harness turn, but its sealed stage carries neither a turn summary nor a turn outcome`;
+  }
+  const unasked = sealed.find((worker) => !worker.asked && worker.stage !== undefined && carriesTurnEvidence(worker.stage));
+  if (unasked) return `a harness turn was answered for ${unasked.workerIdentity}, a worker that did not ask (decision D13)`;
+  return undefined;
+}
+
 export function assembleExercised(input: {
   readonly probeId: string;
   readonly revision: string;
   readonly subject: ProbeSubject;
   readonly launch: ProbeLaunchBinding;
   readonly exercise: RouteExercise;
+  /** What the launcher sealed for each of the attempt's workers (see `SealedHarnessStage`). */
+  readonly sealed: readonly SealedHarnessStage[];
 }): ExercisedAssembly {
   const { exercise } = input;
   const byDimension = new Map<ProbeDimension, DimensionExercise>();
@@ -396,6 +454,9 @@ export function assembleExercised(input: {
     const prerequisites = canonicalPrerequisites(prerequisiteStopsOf(dimensions).flatMap((stop) => stop.ids));
     return { ok: false, prerequisites, reason: `${unobserved}: withheld on ${formatPrerequisiteReason(prerequisites)}` };
   }
+  // The harness stage (and with it the route's turn outcome) is the launcher's sealed one.
+  const unsealed = sealedHarnessStageError({ dimensions, ...(bootstrap.value !== undefined ? { bootstrap: bootstrap.value } : {}) }, input.sealed);
+  if (unsealed) return { ok: false, reason: unsealed + note };
   const report = withDigest({
     probeId: input.probeId,
     revision: input.revision,
