@@ -20,7 +20,7 @@ import {
   type ConfinementRecord, type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifier, type LegArtifactVerifiers,
   type OsControlConfinementRecord, type OsCrossRunWorkerReceipts, type ProbeReport, type RequiredRealLeg,
 } from "@afw/schemas";
-import type { LauncherCrossRunObservation } from "@afw/workflow";
+import { gate3StepHarnessError, type LauncherCrossRunObservation } from "@afw/workflow";
 import { CUT_BOUNDARIES, CUT_EXIT_CODE, CUT_TABLE } from "./cutting.ts";
 import {
   CROSS_MODEL_FORMAT, OS_DENIAL_ENFORCEMENT, osDenialControlsOf, RECEIVER_FORMAT, WRITER_SEQUENCE_FORMAT,
@@ -653,7 +653,10 @@ function osDenialVerifier(issuanceOf: LaunchIssuanceReader | undefined): LegArti
     // denials, whichever way its first action was handled (any of the three sealed hook deliveries, round 31).
     if (!hasHarnessWorkerDenials(route)) return "the leg's verified confinement route carries no witnessed harness turn";
     const problems = osDenialViolations(record, issuanceOf);
-    return problems.length > 0 ? problems.join("; ") : undefined;
+    if (problems.length > 0) return problems.join("; ");
+    // Round 32 (decisions D17 item 10): the issuance-bound step stage is bound to the SELECTED route's harness through its
+    // registered exercise and argv digest, not the launch mode alone — two shipped routes share a launch mode.
+    return gate3StepHarnessError(record.observation?.harnessStage, { mode: route.subject.mode, harness: route.subject.harness });
   };
 }
 

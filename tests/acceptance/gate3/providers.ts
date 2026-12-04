@@ -29,10 +29,10 @@
 
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
-import type { ControlObservation, LaunchIssuanceRecord, LegEvidence, OsControlConfinementRecord } from "@afw/schemas";
+import { gate3TurnWithholdingReason, type ControlObservation, type LaunchIssuanceRecord, type LegEvidence, type OsControlConfinementRecord } from "@afw/schemas";
 import type { LauncherCrossRunObservation } from "@afw/workflow";
 import {
-  formatPrerequisiteReason, gateEvidenceDir, isOsOnlyConfinementLeg, readLauncherIssuance,
+  gateEvidenceDir, isOsOnlyConfinementLeg, readLauncherIssuance,
   type LegProvider, type Phase1Context, type Phase1Leg, type RouteOutcome,
 } from "../lib/phase1.ts";
 import { HermeticGitRunner } from "../lib/git.ts";
@@ -126,7 +126,9 @@ function realLeg(name: WriterLeg | CrossModelLeg | ConfinedLeg, run: (ctx: Phase
       const failure = gate3LegTurnFailure(name, plan);
       if (failure) return [fail(name, "real", failure)];
       const ids = gate3LegPrerequisites(name, plan);
-      if (ids.length > 0) return [{ name, kind: "real", outcome: "unsupported", reason: formatPrerequisiteReason(ids), prerequisites: ids }];
+      // Round 32: the contract's reason — for a route withheld by the cap after spent attempts it names the cap, the number
+      // of spent attempts and their outcomes, so such a row never reads like a route refused before spending.
+      if (ids.length > 0) return [{ name, kind: "real", outcome: "unsupported", reason: gate3TurnWithholdingReason(name, ids, plan.context), prerequisites: ids }];
       return [await run(ctx, plan)];
     },
   };

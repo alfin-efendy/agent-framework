@@ -15,12 +15,20 @@
 // `runGate3` VERIFIES the summary before any route-dependent provider runs and binds the
 // verified context to the providers' context (plan.ts), so an unverified row can never
 // select a route or start paid work.
+//
+// The invocation binding (round 32; decisions D17 item 10): `runGate3` is the production
+// assembler's entry and accepts ONLY the GATE-2 summary minted in this gate invocation — the
+// composition runs GATE-2 through the contract's `runGate2ForInvocation` and hands its opaque
+// `Gate2InvocationBinding` here as `invocation`. A coherent same-revision summary of another run,
+// even one whose durable issuances the reader still holds, supplies no selection; a call that
+// brings no binding fails closed. The standalone verification (`verifiedGate3Context`,
+// `evaluateGate3` without `invocation`) still verifies a historical summary as what it is.
 
 import { canonicalJson, type LegArtifactVerifiers } from "@afw/schemas";
 import {
   aggregatePhase1, collectLegs, gate3EvidenceContextFromSummary, provisioningSnapshotOf,
-  type Gate2Summary, type Gate3EvidenceContext, type LaunchIssuanceReader, type LegProvider, type Phase1Context, type Phase1GateResult,
-  type Phase1Leg, type Phase1RunnerTuple, type RevisionBoundProvisioning, type RouteInventory,
+  type Gate2InvocationBinding, type Gate2Summary, type Gate3EvidenceContext, type LaunchIssuanceReader, type LegProvider, type Phase1Context,
+  type Phase1GateResult, type Phase1Leg, type Phase1RunnerTuple, type RevisionBoundProvisioning, type RouteInventory,
 } from "../lib/phase1.ts";
 import { bindVerifiedGate3 } from "./plan.ts";
 import { gate3ArtifactReader } from "./records.ts";
@@ -42,6 +50,11 @@ export interface Gate3TrustedInputs {
   readonly modelFamilies?: NonNullable<Phase1RunnerTuple["modelFamilies"]>;
   /** The other owners' mechanism verifiers (the detached-client legs); W6-X's always apply. */
   readonly verifiers?: Readonly<Partial<LegArtifactVerifiers>>;
+  /**
+   * The binding of the GATE-2 summary minted in THIS gate invocation (`runGate2ForInvocation`): when given, only
+   * that summary verifies. Required by `runGate3`; absent, a summary is verified as what it is (historical).
+   */
+  readonly invocation?: Gate2InvocationBinding;
 }
 
 export interface Gate3Evaluation {
@@ -56,10 +69,14 @@ function runnerWithFamilies(trusted: Pick<Gate3TrustedInputs, "runner" | "modelF
   return { ...trusted.runner, modelFamilies: trusted.modelFamilies };
 }
 
-/** The verified GATE-2 context of the summary (the contract's verification). */
+/** The verified GATE-2 context of the summary (the contract's verification; with `invocation`, only this invocation's summary). */
 export function verifiedGate3Context(summary: Gate2Summary, trusted: Omit<Gate3TrustedInputs, "artifact">): Gate3EvidenceContext {
-  return gate3EvidenceContextFromSummary(summary, trusted.issuanceOf, runnerWithFamilies(trusted), trusted.inventory, trusted.provisioning);
+  return gate3EvidenceContextFromSummary(summary, trusted.issuanceOf, runnerWithFamilies(trusted), trusted.inventory, trusted.provisioning,
+    trusted.invocation);
 }
+
+/** A binding no GATE-2 run minted: a production call that brings none is verified against it and supplies nothing. */
+const NO_INVOCATION = Object.freeze({}) as Gate2InvocationBinding;
 
 /** The standalone GATE-3 decision through the contract's verification and aggregation. */
 export function evaluateGate3(legs: readonly Phase1Leg[], summary: Gate2Summary, trusted: Gate3TrustedInputs): Gate3Evaluation {
@@ -111,10 +128,14 @@ export async function collectGate3Legs(ctx: Phase1Context, providers: readonly L
   return collectLegs("GATE-3", providers, providerCtx);
 }
 
-/** Run the GATE-3 providers and decide (the `GateRunners.runGate3` shape Round C wires). */
+/**
+ * Run the GATE-3 providers and decide (the `GateRunners.runGate3` shape Round C wires): the production entry, bound to
+ * the GATE-2 summary minted in this invocation (`invocation` is required; a call without one fails closed).
+ */
 export async function runGate3(ctx: Phase1Context, providers: readonly LegProvider[], summary: Gate2Summary,
-  trusted: RunInputs): Promise<Phase1GateResult> {
-  const legs = await collectGate3Legs(ctx, providers, summary, trusted);
-  const inputs = withFamilies(ctx, trusted);
+  trusted: RunInputs & { readonly invocation: Gate2InvocationBinding }): Promise<Phase1GateResult> {
+  const bound: RunInputs = { ...trusted, invocation: trusted.invocation ?? NO_INVOCATION };
+  const legs = await collectGate3Legs(ctx, providers, summary, bound);
+  const inputs = withFamilies(ctx, bound);
   return evaluateGate3(legs, summary, { ...inputs, artifact: trusted.artifact ?? gate3ArtifactReader(ctx.workRoot) }).result;
 }
