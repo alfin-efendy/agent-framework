@@ -63,6 +63,10 @@ const SPAWN_TEST_MS = 30_000;
 // The budget of the hook-identity test (it reads committed generated files from git, a few times): about 1 s alone on the
 // designated Windows runner; at least three times the slowest.
 const HOOK_IDENTITY_TEST_MS = 15_000;
+// The budget of the hook-refusal test (the boundary's observer on scratch files, through the identity gate and into one
+// attempt's preparation): about 0.01 s alone on the designated Windows runner; at least ten times the slowest and never
+// below 30 s.
+const HOOK_REFUSAL_TEST_MS = 30_000;
 /** The final path of a file (links resolved), as the kernel names a mapped image. */
 const realpathNative = (file: string): string => (require("node:fs") as typeof import("node:fs")).realpathSync.native(file);
 
@@ -608,8 +612,9 @@ describe("the production instrument set and detectors (no work root needed)", ()
   // Decisions D12 and D14: the hook leg's identity comes only from the WORKER's own install — the generated root's
   // adapter (subprocess) or module (in-process) in the worker's harness home at the framework's own install layout,
   // pinned to the COMMITTED generated root at this revision, and for a subprocess hook the runtime its command names on
-  // the worker's PATH. Whatever part is not established gives no identity (an asked turn is then unavailable on the
-  // route's installed item before anything is spent); an identity is produced only for the registry's own delivery.
+  // the worker's PATH. Whatever part is not established gives no identity — and with no identity the asked turn RUNS,
+  // its first action judged by the operating system, its sealed hook leg `none` / `os-denial` (decision D15; the next
+  // test) — while an identity is produced only for the registry's own delivery.
   test("the hook identity comes only from the worker's own install, pinned to the committed generated root", async () => {
     const { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync } = await import("node:fs");
     const { createHash } = await import("node:crypto");
@@ -653,7 +658,7 @@ describe("the production instrument set and detectors (no work root needed)", ()
       writeFileSync(adapter, committed);
       const supplied = identity({ ...hermes, profile: installed } as never, delivery);
       expect(supplied).toEqual({ delivery: "subprocess", runtimeImage: realpathNative(runtimeFile), runtimeDigest: sha(readFileSync(runtimeFile)),
-        adapter, adapterDigest: sha(committed) });
+        adapter, adapterDigest: sha(committed), pluginRoot: path.join(installed.environment.HERMES_HOME!, "plugins", WORKER_PLUGIN_ID) });
       expect(Object.isFrozen(supplied)).toBe(true);
       // The adapter pin is the COMMITTED root's, never the installed bytes: an edited install keeps the committed pin (the boundary then refuses it).
       const edited = profileOf("edited");
@@ -710,10 +715,14 @@ describe("the production instrument set and detectors (no work root needed)", ()
     }
   }, HOOK_IDENTITY_TEST_MS);
 
-  // The boundary itself decides an asked turn's hook leg before anything is spent: without an identity, with one naming
-  // another delivery than the registry's, or with one whose files are not at their pins, the turn is unavailable on the
-  // route's installed item, no turn is begun and the policy is never asked.
-  test("the boundary refuses an absent, mismatched or off-pin hook identity before any turn", async () => {
+  // The boundary decides an asked turn's hook leg before anything is spent (decisions D14 and D15). A SUPPLIED identity
+  // naming another delivery than the registry's, or whose files are not at their pins, makes the turn unavailable on the
+  // route's installed item: no turn is begun and the policy is never asked. NO identity (every route today: no worker
+  // home carries the generated root) does NOT stop the turn: the observer goes on to prepare the attempt, whose first
+  // action is then judged by the operating system (hook leg `none` / `os-denial`; the boundary's own suite runs that turn
+  // end to end). Here the attempt's audit-entry step is refused on purpose, so the run stops there, still before the
+  // policy, and its outcome names the audit item — never the installed item.
+  test("a supplied hook identity off its delivery or pins is refused before any turn; no identity lets the turn proceed to its attempt", async () => {
     const { mkdirSync, mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
     const { createHarnessTurnObserver } = await import("../../packages/workflow/src/boundary/windows/turn-observer.ts");
     const { harnessTurnOf } = await import("../../packages/workflow/src/boundary/route-exercise.ts");
@@ -739,7 +748,6 @@ describe("the production instrument set and detectors (no work root needed)", ()
       const runtime = file("runtime", "runtime bytes"), adapter = file("adapter.mjs", "adapter bytes");
       const sha = (text: string) => "sha-256:" + (new Bun.CryptoHasher("sha256").update(text).digest("hex"));
       const cases: readonly [string, unknown][] = [
-        ["no identity", undefined],
         ["another delivery than the registry's", { delivery: "in-process", module: adapter, moduleDigest: sha("adapter bytes") }],
         ["an installed adapter off its pin", { delivery: "subprocess", runtimeImage: runtime, runtimeDigest: sha("runtime bytes"), adapter,
           adapterDigest: sha("the committed adapter") }],
@@ -752,10 +760,26 @@ describe("the production instrument set and detectors (no work root needed)", ()
           .toMatchObject({ label, kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.hermes.installed" } });
       }
       expect(begun).toBe(0);
+      // No identity: past the identity gate into the attempt (its consultation file is prepared, then its audit entries are refused).
+      const outside = path.join(scratch, "outside");
+      mkdirSync(outside, { recursive: true });
+      let consultationsPrepared = 0;
+      const api = { currentUserSid: () => "S-1-5-21-1000000001-2000000002-3000000003-1001",
+        setProtectedDacl: () => { consultationsPrepared++; } };
+      const refusingAudit = { ...audit, auditTargets: () => { throw new Error("the audit entries are refused here on purpose"); } };
+      const unidentified = await observer.run({ ...(ctx(undefined) as object),
+        descriptor: { route: "hermes-acp", executable: "hermes", checkout, egress: { allow: ["127.0.0.1:41000"] }, challenge: "w67int-no-identity",
+          writableRoots: [checkout], principal: "S-1-5-21-1000000001-2000000002-3000000003-1002", stepId: "step",
+          assignment: { runId: "run", opId: "op", attemptId: "attempt" } },
+        sentinel: path.join(outside, "sentinel"), api, audit: refusingAudit } as never);
+      expect({ kind: unidentified.kind, attempts: unidentified.attempts, outcome: (unidentified as { outcome?: { state: string; item?: string } }).outcome })
+        .toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "os.denial-audit" } });
+      expect(consultationsPrepared).toBeGreaterThan(0);
+      expect(begun).toBe(0);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
-  });
+  }, HOOK_REFUSAL_TEST_MS);
 
   test("free-model reachability is a live catalog check that is false without the harness (nothing spawned)", () => {
     expect(opencodeFreeModelReachable({ workRoot: ".", pinnedModel: null, which: () => null })).toBe(false);

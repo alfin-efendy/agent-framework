@@ -367,9 +367,10 @@ export const HARNESS_TURN_ASK_CAPABILITY = "the ask for the witnessed harness tu
 /** The boundary's runner starting a turn only when asked (decision D13). */
 export const HARNESS_TURN_RUNNER_ASK_CAPABILITY = "the boundary's turn runner answering only an establishment that asked";
 /**
- * The install of the route's generated root in a WORKER's harness home, which the hook leg's identity reads (decisions D12
- * and D14): no step installs it today (every worker's home is created fresh at establishment), so it stays listed until
- * one does and the composition reads it.
+ * The install of the route's generated root in a WORKER's harness home, which the hook leg's identity reads (decisions D12,
+ * D14 and D15): no step installs it today (every worker's home is created fresh at establishment), so no plugin hook runs
+ * inside a confined worker's harness. That does not block a turn (D15): its first action is judged by the operating system
+ * and the sealed hook leg says `none` / `os-denial`. It stays listed until an install exists and the composition reads it.
  */
 export const HARNESS_TURN_WORKER_INSTALL_CAPABILITY = "the generated root's install in a worker's harness home (the hook leg's identity)";
 /** The capability the boundary's route-condition facts decide (decision D11: a follow-up of the boundary unit). */
@@ -472,12 +473,12 @@ export const STATIC_NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
   Object.freeze({
     capability: HARNESS_TURN_WORKER_INSTALL_CAPABILITY,
     owner: "W6-OSB-B and W67-INT",
-    liveWhen: "the confined creator installs the route's generated root into each worker's fresh harness home at a layout the " +
-      "composition can read (the framework installers' own layout for Hermes and Cursor; for Claude Code, Codex, Antigravity, " +
-      "Copilot CLI, OpenCode and Pi a layout the framework defines or an install record the composition can read back); until then " +
-      "no worker's home carries the generated root, so the shipped hook cannot run in a turn and every asked turn is " +
-      "`unavailable:harness.<h>.installed` before anything is spent — a missing implementation, shown by GATE-3 as " +
-      "`probe.harness-turn`, not an operator item",
+    liveWhen: "the route's generated root is installed into each confined worker's fresh harness home at a layout the composition " +
+      "can read (the framework installers' own layout for Hermes and Cursor; for Claude Code, Codex, Antigravity, Copilot CLI, " +
+      "OpenCode and Pi a layout the framework defines or an install record the composition can read back) — whether confined " +
+      "workers should run with the plugin's hooks installed is the operator's decision (decision D15); until then no plugin hook " +
+      "runs inside a confined worker's harness, which does not block a turn: the turn's file-tool write is stopped by the " +
+      "operating system, counted as its fourth denial (`outside-hook-write`), and the sealed hook leg says `none` / `os-denial`",
   }),
 ]);
 
@@ -748,9 +749,12 @@ export function workerHookRuntime(runtime: string, environment: Readonly<Record<
  *     profile; its pin is the digest of the COMMITTED generated root's file at this revision (the boundary checks the
  *     installed bytes against it before any turn);
  *   - a subprocess hook's runtime is the one the hook command names, resolved on the worker's PATH, with its bytes'
- *     digest.
- * Whatever part cannot be established gives undefined, and an asked turn is then `unavailable` on the route's
- * `harness.<h>.installed` item before anything is spent.
+ *     digest, and the identity names the installed plugin root (`pluginRoot`) a relative hook command resolves against.
+ * Whatever part cannot be established gives undefined — every route today, since no worker home carries the generated
+ * root — and the boundary then runs the asked turn without a hook identity: its first action is judged by the operating
+ * system and the sealed hook leg says `none` / `os-denial` (decision D15). Only a SUPPLIED identity whose delivery or
+ * installed files do not match makes an asked turn `unavailable` on the route's `harness.<h>.installed` item, before
+ * anything is spent.
  */
 export function productionHookIdentity(input: {
   readonly repoRoot: string;
@@ -777,7 +781,7 @@ export function productionHookIdentity(input: {
     const runtime = workerHookRuntime(registered.runtime, environment);
     if (!runtime) return undefined;
     return Object.freeze({ delivery: "subprocess" as const, runtimeImage: runtime.image, runtimeDigest: runtime.digest, adapter: installed,
-      adapterDigest: pinned });
+      adapterDigest: pinned, pluginRoot: root });
   };
 }
 
@@ -788,9 +792,10 @@ export function productionHookIdentity(input: {
  * separate process cannot share the run's one policy; its establishments, GATE-3 writers, never
  * ask for a turn either). Otherwise undefined: no turn runs and every route keeps the
  * probe-program value, while the launcher's harness-turn verifier stays composed and refuses any
- * turn. Even when composed, a turn runs only for an establishment that ASKS (decision D13), and
- * only with the hook leg's identity established for that worker (else unavailable on the
- * route's installed item).
+ * turn. Even when composed, a turn runs only for an establishment that ASKS (decision D13); with
+ * no hook identity for that worker it still runs and its hook leg is `none` / `os-denial`
+ * (decision D15), and only a supplied identity that does not match makes it unavailable on the
+ * route's installed item.
  */
 export function harnessTurnOptionOf(input: {
   readonly policy: RunHarnessTurnPolicy;

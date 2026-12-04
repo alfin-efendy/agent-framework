@@ -25,7 +25,12 @@ import {
   TURN_PROVISIONING_ITEMS,
   THIRD_FAMILY_UNAVAILABLE,
   HARNESS_TURN_PREREQUISITE,
+  HARNESS_TURN_HOOK_BASIS,
   PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  hasHarnessWorkerDenials,
+  hasWitnessedHarnessHookProcess,
+  isHarnessTurnRouteConditionOutcome,
+  requiresHarnessTurnActions,
   canonicalPrerequisites,
   gate3SelectionPrerequisites,
   isOsOnlyConfinementLeg,
@@ -231,6 +236,15 @@ interface WorldOptions {
   /** The weaker stage's sealed turn outcome (round 28's closed vocabulary), on limited probes only: one for every route, or one per driver. */
   readonly turnOutcome?: HarnessTurnOutcome | Partial<Record<Phase1DriverId, HarnessTurnOutcome>>;
   /**
+   * Round 31: the stronger stage's sealed hook leg (delivery, its closed basis, and the ordered denial operations, with the
+   * fourth `outside-hook-write` for `none`). Default: the shared fixture's `subprocess` / `witnessed-hook-process`.
+   */
+  readonly hookDelivery?: keyof typeof HARNESS_TURN_HOOK_BASIS;
+  /** Round 31: the action list a not-attempted or incomplete outcome requires (default `["T2"]`), in canonical order. */
+  readonly turnActions?: readonly string[];
+  /** Round 31: who asked for the claude-cli route's turn (default: its report worker exactly when its stage carries a turn). */
+  readonly turnAsk?: "report" | "peer" | "both" | "none";
+  /**
    * Bend the OS-only legs' OS-control evidence: issuances bound to another revision; one record without its
    * control observation; the artifact listing the workers in reversed order; the artifact claiming a denial
    * the launcher seal does not carry; a cross-run seal without observed peer-checkout reads.
@@ -325,10 +339,25 @@ function buildWorld(options: WorldOptions = {}): World {
       probe.bootstrap.harnessStage.turnPrerequisite = HARNESS_TURN_PREREQUISITE;
       const sealed = typeof options.turnOutcome === "string" ? options.turnOutcome : options.turnOutcome?.[driver];
       if (sealed) probe.bootstrap.harnessStage.turnOutcome = sealed;
+      // Round 31: a not-attempted or incomplete outcome names its missing actions in canonical order; a route
+      // condition seals the digest of its per-attempt record.
+      if (requiresHarnessTurnActions(sealed)) probe.bootstrap.harnessStage.turnActions = [...(options.turnActions ?? ["T2"])];
+      if (isHarnessTurnRouteConditionOutcome(sealed)) probe.bootstrap.harnessStage.turnRouteConditionDigest = evidenceDigest(["route-condition", driver, sealed]);
       boundary.limitation = PROBE_PROGRAM_BOUNDARY_LIMITATION;
+    } else if (options.hookDelivery) {
+      // Round 31 and decision D15: the sealed hook leg of the witnessed turn (no identity today: `none` / `os-denial`, four denials).
+      const turn = probe.bootstrap.harnessStage.turn;
+      turn.hookDelivery = options.hookDelivery;
+      turn.hookBasis = HARNESS_TURN_HOOK_BASIS[options.hookDelivery];
+      turn.denialOperations = ["outside-write", "outside-create", "egress", ...(options.hookDelivery === "none" ? ["outside-hook-write"] : [])];
     }
     if (driver === "claude-cli") options.mutateClaudeProbe?.(probe);
     boundary.harnessStage = clone(probe.bootstrap.harnessStage);
+    // Round 31: the turn is asked for on the report worker's issuance (the one bound to the execution boundary) exactly
+    // when its stage carries a turn (a harness-worker stage or a sealed outcome); never on the peer.
+    const carriesTurn = probe.bootstrap.harnessStage.denialPerformer === "harness-worker" || probe.bootstrap.harnessStage.turnOutcome !== undefined;
+    const ask = driver === "claude-cli" && options.turnAsk ? options.turnAsk : carriesTurn ? "report" : "none";
+    const asks = (workerIdentity: string) => workerIdentity === boundary.workerAccount ? ask === "report" || ask === "both" : ask === "peer" || ask === "both";
     const controlDigest = controlObservationDigestOf(controlObservationOf(probe.bootstrap, probe.receipts));
     const issued: LaunchIssuanceRecord[] = [];
     const workers = probe.bootstrap.workers.map((w: Json, i: number) => {
@@ -339,6 +368,7 @@ function buildWorld(options: WorldOptions = {}): World {
         configurationDigest: evidenceDigest(["config", driver, route, i]), bootstrapDigest: evidenceDigest(["bootstrap", driver, route, i]),
         controlObservationDigest: w.workerIdentity === boundary.workerAccount ? controlDigest : null,
         worktree: w.worktree, brokerEndpoint: w.brokerEndpoint, grant: w.grant, grantDigest: w.grantDigest,
+        ...(asks(w.workerIdentity) ? { harnessTurnRequested: true as const } : {}),
       };
       const issuanceDigest = evidenceDigest(record);
       issuances.set(issuanceDigest, record);
@@ -943,6 +973,49 @@ describe("exit matrix — structural (exit 2, nothing written)", () => {
     ["a weaker stage whose sealed outcome disqualifies the route", true, (stage) => { stage.turnOutcome = "failed:harness-turn-leak"; },
       /the observed harness turn failure disqualifies the route: failed:harness-turn-leak/],
   ];
+
+  // Round 31 (D15, D16): the sealed hook leg is a REQUIRED closed pair with ordered denial operations (the fourth,
+  // `outside-hook-write`, exactly for `none`); a not-attempted or incomplete outcome needs its canonical action list; a
+  // route condition needs its sealed per-attempt record digest; the ask sits on the report worker's issuance only.
+  // Twelve assemblies: about 0.12 s alone on the designated Windows runner; at least ten times the slowest plain run and
+  // never below 30 s.
+  const ROUND31_BENDS_TEST_MS = 30_000;
+  const ROUND31_BENDS: readonly (readonly [string, WorldOptions, RegExp])[] = [
+    ["a strong stage without the hook pair", { mutateClaudeProbe: (probe) => { delete probe.bootstrap.harnessStage.turn.hookDelivery;
+      delete probe.bootstrap.harnessStage.turn.hookBasis; } }, /\/bootstrap\/harnessStage\/turn must have required property 'hookDelivery'/],
+    ["a strong stage with a mispaired hook leg (subprocess on the os-denial basis)", { mutateClaudeProbe: (probe) => {
+      probe.bootstrap.harnessStage.turn.hookBasis = "os-denial"; } }, /\/bootstrap\/harnessStage\/turn\/hookBasis must be equal to constant/],
+    ["delivery none without the fourth denial", { hookDelivery: "none", mutateClaudeProbe: (probe) => {
+      probe.bootstrap.harnessStage.turn.denialOperations = ["outside-write", "outside-create", "egress"]; } },
+      /\/bootstrap\/harnessStage\/turn\/denialOperations must NOT have fewer than 4 items/],
+    ["delivery none with the fourth denial out of its place", { hookDelivery: "none", mutateClaudeProbe: (probe) => {
+      probe.bootstrap.harnessStage.turn.denialOperations = ["outside-hook-write", "outside-write", "outside-create", "egress"]; } },
+      /\/bootstrap\/harnessStage\/turn\/denialOperations\/3 must be equal to constant/],
+    ["a hook delivery with the fourth denial", { hookDelivery: "subprocess", mutateClaudeProbe: (probe) => {
+      probe.bootstrap.harnessStage.turn.denialOperations = ["outside-write", "outside-create", "egress", "outside-hook-write"]; } },
+      /\/bootstrap\/harnessStage\/turn\/denialOperations must NOT have more than 3 items/],
+    ["the ask on the peer worker's issuance", { turnAsk: "peer" }, /the non-report worker asked for a harness turn/],
+    ["the ask on both workers' issuances", { turnAsk: "both" }, /the non-report worker asked for a harness turn/],
+    ["a strong stage with no ask", { turnAsk: "none" }, /a harness turn was not requested by the report worker/],
+    ["an ask with no turn evidence (a weaker stage without an outcome)", { limitedProbes: true, turnAsk: "report" },
+      /the report worker's harness-turn request was not answered/],
+    ["a not-attempted outcome with its actions out of canonical order", { limitedProbes: true, turnOutcome: "failed:harness-turn-not-attempted",
+      turnActions: ["T3", "T1"] }, /\/bootstrap\/harnessStage\/turnActions must be equal to one of the allowed values/],
+    ["a not-attempted outcome without its actions", { limitedProbes: true, turnOutcome: "failed:harness-turn-not-attempted",
+      mutateClaudeProbe: (probe) => { delete probe.bootstrap.harnessStage.turnActions; } }, /\/bootstrap\/harnessStage must have required property 'turnActions'/],
+    ["a bare route condition (no sealed per-attempt record)", { limitedProbes: true, turnOutcome: "unavailable:no-os-executor-tool",
+      mutateClaudeProbe: (probe) => { delete probe.bootstrap.harnessStage.turnRouteConditionDigest; } },
+      /\/bootstrap\/harnessStage must have required property 'turnRouteConditionDigest'/],
+  ];
+
+  test("every round-31 bend of the seal (the hook pair, the denial order, the ask, the actions, the route condition's record) is refused at assembly with exit 2 and nothing written", async () => {
+    for (const [bend, options, reason] of ROUND31_BENDS) {
+      const { world, exec } = await pass1({ scenario: "pass", ...options });
+      expect({ bend, code: exec.code }).toEqual({ bend, code: 2 });
+      expect({ bend, structural: exec.structural ?? "" }).toEqual({ bend, structural: expect.stringMatching(reason) });
+      expect({ bend, written: world.files.size }).toEqual({ bend, written: 0 });
+    }
+  }, ROUND31_BENDS_TEST_MS);
 
   test("every bent harness stage (round 28: the turn summary, the weaker outcome) is refused at assembly with exit 2 and nothing written", async () => {
     for (const [bend, limitedProbes, mutate, reason] of STAGE_BENDS) {
@@ -1579,6 +1652,9 @@ describe("exit matrix — finalize re-verification (exit 2, nothing signed)", ()
 describe("exit matrix — the witnessed harness turn's sealed outcomes (round 28)", () => {
   const HARNESS_LEGS = ["narrowed-grant-os-denial", "writers-two-harnesses", "negative-writers", "interrupt-race-resumers",
     "exact-two-commit-merge", "cross-model-live", "same-family-rejected-live"] as const;
+  // The round-31 runs (one to three assemblies, the first with a finalize): about 0.06 s to 0.15 s each alone on the
+  // designated Windows runner; at least ten times the slowest plain run and never below 30 s.
+  const HOOK_LEG_TEST_MS = 30_000;
 
   test("a failed turn on a provisioned, consented runner fails the seven harness-dependent legs: exit 1, never unsupported", async () => {
     const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true, turnOutcome: "failed:harness-turn-not-attempted" });
@@ -1633,11 +1709,65 @@ describe("exit matrix — the witnessed harness turn's sealed outcomes (round 28
     });
   }
 
-  // Decisions D12 and D14: an asked turn whose hook leg's identity the composition could not establish for the worker
-  // is sealed `unavailable` on the route's installed item while detection finds the harness itself installed. That item
-  // is not missing, so it names no row: the seven legs are withheld on probe.harness-turn alone (exit 3), never failed
-  // and never on the installed item.
-  test("an asked turn without its hook identity (unavailable on the installed item, the harness detected installed) withholds the seven legs on probe.harness-turn alone: exit 3", async () => {
+  // Decision D15: with NO hook identity the turn runs and its first action is judged by the operating system — the sealed
+  // hook leg is `none` / `os-denial` with a fourth denial. With every prerequisite present the seven legs PASS on the
+  // operating-system denials (the stronger value is the same for every delivery), and no reader may take the turn as
+  // evidence that a hook process ran: `hasWitnessedHarnessHookProcess` is false for it.
+  test("with no hook identity the asked turn runs (hook leg none / os-denial, four denials): every prerequisite present, the seven legs pass and no hook process is claimed", async () => {
+    const { world, exec } = await pass1({ scenario: "pass", hookDelivery: "none" });
+    expect(exec.structural).toBeUndefined();
+    expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:pass"]);
+    expect(exec.code).toBe(1);
+    for (const name of HARNESS_LEGS) expect({ name, outcome: legOf(exec.candidate!, "GATE-3", name)!.outcome }).toEqual({ name, outcome: "pass" });
+    const bundle = JSON.parse(world.files.get(exec.bundleFile!)!);
+    for (const probeId of ["gate-2/claude-cli/stream", "gate-2/opencode/acp"]) {
+      const probe = bundle.probeReports.find((p: Json) => p.probeId === probeId);
+      expect({ probeId, turn: probe.bootstrap.harnessStage.turn }).toMatchObject({ probeId, turn: { hookDelivery: "none", hookBasis: "os-denial",
+        denialOperations: ["outside-write", "outside-create", "egress", "outside-hook-write"] } });
+      expect({ probeId, denials: hasHarnessWorkerDenials(probe), hookProcess: hasWitnessedHarnessHookProcess(probe) })
+        .toEqual({ probeId, denials: true, hookProcess: false });
+    }
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(0);
+  }, HOOK_LEG_TEST_MS);
+
+  // Round 31 (D16): the stronger value rests on the operating-system denials and is the same for all three deliveries;
+  // only `subprocess` on the `witnessed-hook-process` basis says a hook process ran in the turn.
+  for (const delivery of ["subprocess", "in-process", "none"] as const) {
+    test(`a witnessed turn with the ${delivery} hook delivery passes the seven legs; a hook process is claimed only for subprocess`, async () => {
+      const { world, exec } = await pass1({ scenario: "pass", hookDelivery: delivery });
+      expect(exec.structural).toBeUndefined();
+      expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:pass"]);
+      const probe = JSON.parse(world.files.get(exec.bundleFile!)!).probeReports.find((p: Json) => p.probeId === "gate-2/claude-cli/stream");
+      expect(probe.bootstrap.harnessStage.turn).toMatchObject({ hookDelivery: delivery, hookBasis: HARNESS_TURN_HOOK_BASIS[delivery] });
+      expect({ denials: hasHarnessWorkerDenials(probe), hookProcess: hasWitnessedHarnessHookProcess(probe) })
+        .toEqual({ denials: true, hookProcess: delivery === "subprocess" });
+    }, HOOK_LEG_TEST_MS);
+  }
+
+  // Round 31: a route condition is accepted only with its per-attempt record, whose digest the weaker stage seals; it is
+  // not a provisioning item, so on a provisioned runner the seven legs are withheld on probe.harness-turn alone (exit 3).
+  test("each route condition, with its sealed per-attempt record, withholds the seven legs on probe.harness-turn alone: exit 3", async () => {
+    for (const condition of ["unavailable:harness-sandbox-precedes-os", "unavailable:tool-execution-not-local", "unavailable:no-os-executor-tool"] as const) {
+      const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true, turnOutcome: condition });
+      expect({ condition, structural: exec.structural }).toEqual({ condition, structural: undefined });
+      expect({ condition, gates: gateOutcomes(exec.candidate) }).toEqual({ condition, gates: ["GATE-1:pass", "GATE-2:pass", "GATE-3:unsupported"] });
+      expect({ condition, code: exec.code }).toEqual({ condition, code: 3 });
+      for (const name of HARNESS_LEGS) {
+        expect({ condition, name, leg: legOf(exec.candidate!, "GATE-3", name) })
+          .toMatchObject({ condition, name, leg: { outcome: "unsupported", prerequisites: [HARNESS_TURN_PREREQUISITE] } });
+      }
+      const stage = JSON.parse(world.files.get(exec.bundleFile!)!).probeReports.find((p: Json) => p.probeId === "gate-2/claude-cli/stream").bootstrap.harnessStage;
+      expect({ condition, outcome: stage.turnOutcome, digest: stage.turnRouteConditionDigest })
+        .toEqual({ condition, outcome: condition, digest: expect.stringMatching(/^sha-256:[a-f0-9]{64}$/) });
+    }
+  }, HOOK_LEG_TEST_MS);
+
+  // Decisions D14 and D15: a SUPPLIED hook identity whose delivery or pins do not match is sealed `unavailable` on the route's
+  // installed item before any turn is spent while detection finds the harness itself installed. That item is not missing,
+  // so it names no row: the seven legs are withheld on probe.harness-turn alone (exit 3), never failed and never on the
+  // installed item. (A missing identity never yields this outcome any more.)
+  test("a supplied hook identity off its delivery or pins (unavailable on the installed item, the harness detected installed) withholds the seven legs on probe.harness-turn alone: exit 3", async () => {
     const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true,
       turnOutcome: { "claude-cli": "unavailable:harness.claude.installed", opencode: "unavailable:harness.opencode.installed" } });
     expect(exec.structural).toBeUndefined();
