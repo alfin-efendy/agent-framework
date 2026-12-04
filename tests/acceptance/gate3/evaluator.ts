@@ -99,6 +99,9 @@ function withFamilies(ctx: Phase1Context, trusted: RunInputs): RunInputs {
 /**
  * Verify the summary FIRST, bind the verified context to the providers' context, then
  * collect every provider's normalized legs (no route-dependent provider sees an unverified row).
+ * The binding only selects routes for W6-X's providers: the contract's collection reads the
+ * verification bound to the same summary object itself (round 31), so nothing bound here can
+ * change how a collected leg is judged.
  */
 export async function collectGate3Legs(ctx: Phase1Context, providers: readonly LegProvider[], summary: Gate2Summary,
   trusted: RunInputs): Promise<Phase1Leg[]> {

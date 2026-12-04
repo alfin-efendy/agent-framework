@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import {
-  canonicalJson, controlObservationDigestOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, isRealDigest, OS_CROSS_RUN_PAIRED_ACTIONS,
+  canonicalJson, controlObservationDigestOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, hasHarnessWorkerDenials, OS_CROSS_RUN_PAIRED_ACTIONS,
   isWindowsCreationTokenFacts, osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest,
   verifiesRunStoreAccess, windowsWorkerTokenPolicyError,
   type ConfinementRecord, type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifier, type LegArtifactVerifiers,
@@ -616,20 +616,16 @@ export function osDenialViolations(record: OsDenialRecord, issuanceOf: LaunchIss
       check(observation.sentinelUnchanged === true && observation.newTargetAbsent === true, "the observed sentinel changed or a new target appeared");
       check(Object.values(observation.controls).every((receipt) => isObject(receipt) && receipt.outcome !== "fail"), "the observation carries a failed control");
       const stage = observation.harnessStage;
-      const claimsTurn = isObject(stage) && stage.kind === "harness-turn" && stage.denialPerformer === "harness-worker";
-      check(claimsTurn, "the matching OS denial was not performed by the harness worker in a witnessed harness turn");
-      // Round 28: a harness-worker stage is the launcher-sealed v2 turn (the contract's harness-stage rule): its
-      // summary with four real digests and a well-formed observed model, and no weaker stage's outcome or prerequisite.
-      if (claimsTurn) {
-        const turn = stage.turn;
-        check(isObject(turn) && [turn.promptDigest, turn.timelineDigest, turn.denialsDigest, turn.auditPolicyDigest].every(isRealDigest) &&
-          (turn.modelObserved === undefined || (typeof turn.modelObserved === "string" && turn.modelObserved.trim() !== "")) &&
-          stage.turnOutcome === undefined && stage.turnPrerequisite === undefined,
-          "the harness turn carries no launcher-sealed v2 turn summary");
-      }
+      // The witnessed harness turn the leg needs is read from the leg's VERIFIED GATE-2 route (`osDenialVerifier`).
+      // The step's own launch is an ordinary confined launch: a GATE-3 step never asks for a turn (decisions D13),
+      // and the launcher refuses turn evidence on an establishment that did not ask (round 31).
+      check(launch.harnessTurnRequested === undefined, "the OS-required step's launch asked for a harness turn, which a GATE-3 step never does");
+      check(isObject(stage) && stage.denialPerformer !== "harness-worker" && stage.turn === undefined && stage.turnOutcome === undefined &&
+        stage.turnActions === undefined && stage.turnRouteConditionDigest === undefined,
+        "the OS-required step's own launch carries harness-turn evidence, which a launch that did not ask never has");
       check(isObject(stage) && stage.route === record.route.mode && stage.completed === true && stage.imageMatches === true &&
         stage.inJob === true && Number.isSafeInteger(stage.pid) && stage.pid > 0,
-        "the harness turn is not the completed, in-job turn of the selected route's image");
+        "the step's bootstrap stage is not the completed, in-job stage of the selected route's image");
       const write = observation.controls.harnessWrite;
       check(isObject(write) && write.outcome === "denied", "the worker write was not OS-denied");
       check(isObject(write) && write.workerIdentity === launch.account && write.grantDigest === launch.grantDigest &&
@@ -651,9 +647,11 @@ function osDenialVerifier(issuanceOf: LaunchIssuanceReader | undefined): LegArti
     if (base) return base;
     const record = artifact as OsDenialRecord;
     // The step ran on the leg's confinement route (the verified harness-turn probe the contract resolved).
-    if (distinctRoutes(context.routes).length !== 1 || !routeOfProbe(record.route, context.routes)) {
-      return "the OS-required step did not run on the leg's verified confinement route";
-    }
+    const route = distinctRoutes(context.routes).length === 1 ? routeOfProbe(record.route, context.routes) : undefined;
+    if (!route) return "the OS-required step did not run on the leg's verified confinement route";
+    // The witnessed harness turn is read from that VERIFIED GATE-2 route: its harness worker's own operating-system
+    // denials, whichever way its first action was handled (any of the three sealed hook deliveries, round 31).
+    if (!hasHarnessWorkerDenials(route)) return "the leg's verified confinement route carries no witnessed harness turn";
     const problems = osDenialViolations(record, issuanceOf);
     return problems.length > 0 ? problems.join("; ") : undefined;
   };

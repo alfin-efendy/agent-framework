@@ -9,11 +9,13 @@
 //              whose observed OS denials it binds into the worker's durable issuance
 //              (`controlObservationDigest`). The record carries that ONE issuance and the
 //              launcher's control observation itself, digest-bound to it;
-//   denied     the observation's `harnessWrite` control: the harness worker's own write,
-//              performed in the witnessed harness turn (`harness-turn`, `harness-worker`,
-//              the turn's process id, the launcher-sealed v2 turn summary since round 28),
-//              denied by the OS with the sentinel unchanged and the
-//              new target absent, recorded under THIS worker's account, grant and attempt;
+//   denied     the observation's `harnessWrite` control: the worker's write in the step's own
+//              confined launch, denied by the OS with the sentinel unchanged and the new target
+//              absent, recorded under THIS worker's account, grant and attempt. The step never
+//              asks for a harness turn (decisions D13), so its launch carries no turn evidence;
+//              the witnessed harness turn is read from the leg's VERIFIED GATE-2 route, whose
+//              harness worker's own OS denials stand for any of the three sealed hook
+//              deliveries (round 31);
 //   refused    the identical OS-required step where the driver id resolves to a route that
 //              attests only a tool-policy observation (an operator-registered in-process
 //              recording route): `enforcement-unmet` and zero dispatch. Only the matching

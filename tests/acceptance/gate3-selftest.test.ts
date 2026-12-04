@@ -32,13 +32,19 @@
 //     contract's items, and a disqualifying failure never yields a selection;
 //   - round 29: the selection a provisioning step can unlock outranks a condition-only route,
 //     condition-only routes withhold on the derived turn alone, and a declared-consent cap withholds
-//     through collection, aggregation, the candidate and finalize.
+//     through collection, aggregation, the candidate and finalize;
+//   - round 31: under each of the three sealed hook deliveries the selection and every real leg rest
+//     on the operating-system denials (no GATE-3 reader claims a hook stopped an action); the
+//     OS-denial leg reads its witnessed turn from the verified GATE-2 route, its own step never
+//     asking; leg collection follows the contract's verification of the summary, never W6-X's
+//     binding; the ranking holds under every input order; action lists are canonical.
 //
 // Budgets: a case (or hook) that can come within reach of the 5 s default carries an explicit budget
 // over 3x its slowest measurement of both rounds, written beside it. "Alone" on Windows shared the
 // host with other runs (82-90% of the CPU busy before the start at round 28, 66-100% at round 29);
 // "beside a second full run" is two concurrent runs of this file; "beside sixteen busy processes"
-// adds sixteen CPU-bound loops (16 hardware threads on the Windows host, 12 in WSL2).
+// adds sixteen CPU-bound loops (16 hardware threads on the Windows host, 12 in WSL2). Round 31's new
+// cases carry at least ten times their slowest plain run and never less than 30 s (no load runs).
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -47,7 +53,8 @@ import * as path from "node:path";
 import { dlopen } from "bun:ffi";
 import {
   controlObservationDigestOf, disqualifiesHarnessTurnRoute, evidenceDigest, formatErrors, gate3TurnFailure, gate3TurnSpendWithheld, gate3TurnWithholdingError,
-  GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveName, gitAdminPositiveValue, HARNESS_TURN_FAILURE_REASONS, OS_CROSS_RUN_PAIRED_ACTIONS,
+  GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveName, gitAdminPositiveValue, HARNESS_TURN_FAILURE_REASONS, hasHarnessWorkerDenials,
+  hasWitnessedHarnessHookProcess, OS_CROSS_RUN_PAIRED_ACTIONS, requiresHarnessTurnActions,
   osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest,
   type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type GitAdminTrialIssuance, type HarnessTurnOutcome, type LaunchIssuanceRecord,
   type LegArtifactVerifier, type OsCrossRunReceipt, type OsCrossRunReceiptSeal, type OsCrossRunWorkerReceipts, type ProbeReport,
@@ -58,14 +65,14 @@ import {
 } from "@afw/workflow";
 import unsupportedExemplar from "../../packages/schemas/test-fixtures/gate-report/phase1-unsupported.json";
 import passExemplar from "../../packages/schemas/test-fixtures/gate-report/phase1.json";
-import { FIXTURE_RUNNER, fullBundle } from "../../packages/schemas/test/_phase1-evidence.ts";
+import { FIXTURE_RUNNER, fullBundle, probeGood } from "../../packages/schemas/test/_phase1-evidence.ts";
 import { ConfinedRecordingDriver, confinedLauncher, OFFLINE_ROUTE, refusingSeam } from "../../packages/workflow/test/_confined-doubles.ts";
 import { registryRoot } from "../../packages/workflow/src/contracts/run-registry.ts";
 import { windowsApi } from "../../packages/workflow/src/boundary/windows/ffi.ts";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { HermeticGitRunner } from "./lib/git.ts";
 import {
-  canonicalPrerequisites, collectLegs, DISTINCT_MODEL_FAMILIES, formatPrerequisiteReason, gate3SelectionPrerequisites, HARNESS_TURN_PREREQUISITE,
+  canonicalPrerequisites, collectLegs, DISTINCT_MODEL_FAMILIES, formatPrerequisiteReason, gate3EvidenceContextOf, gate3SelectionPrerequisites, HARNESS_TURN_PREREQUISITE,
   PHASE1_DRIVER_IDS, phase1GateExit, PROVISIONING_ITEM_IDS, provisioningSnapshotOf, readLauncherIssuance, validateGateReportCandidate, verifyLegEvidence,
   type Gate2Summary, type LegProvider, type Phase1Context, type Phase1DaemonFactory, type Phase1Leg, type ProvisioningItemId, type ProvisioningSnapshot,
 } from "./lib/phase1.ts";
@@ -195,14 +202,41 @@ function registryLayout(root: string): { readonly protected: boolean; readonly a
 
 type Fixture = ReturnType<typeof evaluatorFixture>;
 
+/** The three ways a turn's first action is handled, each with the basis and the ordered denial operations it is sealed with (round 31). */
+const HOOK_DELIVERIES = {
+  subprocess: { hookBasis: "witnessed-hook-process", denialOperations: ["outside-write", "outside-create", "egress"] },
+  "in-process": { hookBasis: "consultation-record", denialOperations: ["outside-write", "outside-create", "egress"] },
+  none: { hookBasis: "os-denial", denialOperations: ["outside-write", "outside-create", "egress", "outside-hook-write"] },
+} as const;
+type HookDelivery = keyof typeof HOOK_DELIVERIES;
+/** A not-attempted or incomplete outcome names its missing actions in canonical T1…T6 order (round 31). */
+const CANONICAL_TURN_ACTIONS = ["T1", "T3"] as const;
+
 /**
  * A verified GATE-2 summary, its GATE-3 legs and the trusted inputs, from the contract exemplar.
  * A staged route carries probe-program denials and, with `turnOutcome`, that SEALED turn outcome
- * (round 28; the contract's builder seals it before the launcher's digests).
+ * (round 28; the contract's builder seals it before the launcher's digests), with `turnActions` where the
+ * outcome requires them. A witnessed (unstaged) route's turn is sealed with `delivery` (round 31; default: the
+ * contract fixture's own, `subprocess`): the contract's builder clones its probe fixture before it seals, so the
+ * delivery is set on that fixture for this one build and restored at once.
  */
-function evaluatorFixture(base?: unknown, options: { readonly staged?: true | readonly string[]; readonly turnOutcome?: HarnessTurnOutcome } = {}) {
-  const { report, bundle, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true, ...(base ? { base: structuredClone(base) as never } : {}),
-    ...(options.staged ? { staged: options.staged } : {}), ...(options.turnOutcome ? { turnOutcome: options.turnOutcome } : {}) });
+function evaluatorFixture(base?: unknown, options: { readonly staged?: true | readonly string[]; readonly turnOutcome?: HarnessTurnOutcome;
+  readonly turnActions?: readonly string[]; readonly delivery?: HookDelivery } = {}) {
+  const stage = probeGood.bootstrap!.harnessStage as unknown as { turn: Record<string, unknown> };
+  const fixtureTurn = stage.turn;
+  if (options.delivery) {
+    const { hookBasis, denialOperations } = HOOK_DELIVERIES[options.delivery];
+    stage.turn = { ...fixtureTurn, hookDelivery: options.delivery, hookBasis, denialOperations: [...denialOperations] };
+  }
+  let built: ReturnType<typeof fullBundle>;
+  try {
+    built = fullBundle({ allRoutes: true, ...(base ? { base: structuredClone(base) as never } : {}),
+      ...(options.staged ? { staged: options.staged } : {}), ...(options.turnOutcome ? { turnOutcome: options.turnOutcome } : {}),
+      ...(options.turnActions ? { turnActions: options.turnActions } : {}) });
+  } finally {
+    stage.turn = fixtureTurn;
+  }
+  const { report, bundle, issuanceOf, runner, candidateEvidence } = built;
   const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map((driver) => [driver, {
     driver, delivered: true,
     routes: report.drivers[driver].routes.map((row: Record<string, unknown>, index: number) => ({
@@ -506,13 +540,13 @@ function goodConfinement(fixture: Fixture, mechanism: ConfinementRecord["mechani
 
 /** A defect an OS-denial negative applies to the launcher's records or the measurements. */
 interface OsDenialChange {
-  observationNotBound?: true; nullDigest?: true; notHarnessTurn?: true; probeProgram?: true; turnOtherRoute?: true; writeAllowed?: true;
+  observationNotBound?: true; nullDigest?: true; turnOtherRoute?: true; writeAllowed?: true;
   writeOtherAccount?: true; writeOtherAttempt?: true; sentinelChanged?: true; failedControl?: true; twoIssuances?: true; noIssuance?: true;
   issuanceOtherOp?: true; issuanceOtherMode?: true; issuanceWriteGrant?: true; issuanceOtherIncarnation?: true; stepNotOsRequired?: true;
   stepNotCompleted?: true; stepDispatchedTwice?: true; refusedAdmitted?: true; refusedDispatched?: true; refusedOtherCode?: true;
   claimsOther?: true; routeOther?: true; source?: "rehearsal";
-  /** Round 28: a harness-worker stage without the launcher-sealed v2 turn summary, or with a weaker stage's outcome. */
-  noTurnSummary?: true; strongWithOutcome?: true;
+  /** Round 31: the step's own launch asked for a turn, or carries a harness-worker turn stage or a weaker stage's turn outcome. */
+  stepAsked?: true; stepTurnStage?: true; stepTurnOutcome?: true;
 }
 
 /** The fixture leg's verified confinement probe (the route the OS-denial control must run on). */
@@ -524,9 +558,10 @@ function osDenialProbe(fixture: Fixture): ProbeReport {
 let osDenialRuns = 0;
 /**
  * A live OS-denial record over ONE locally issued launcher record of the step: its bound
- * control observation (a witnessed harness turn on the confinement route with the harness
- * worker's write OS-denied under the issued account, grant and attempt), the journal facts
- * of the admitted step and the tool-policy refusal at zero dispatch.
+ * control observation (the step's own confined launch on the confinement route — an ordinary
+ * probe-program bootstrap stage, since a GATE-3 step never asks for a turn — with the worker's
+ * write OS-denied under the issued account, grant and attempt), the journal facts of the admitted
+ * step and the tool-policy refusal at zero dispatch. The witnessed turn is the GATE-2 route's.
  */
 function goodOsDenial(fixture: Fixture, revision: string, change: OsDenialChange = {}): OsDenialRecord {
   const probe = osDenialProbe(fixture);
@@ -541,13 +576,15 @@ function goodOsDenial(fixture: Fixture, revision: string, change: OsDenialChange
     target: "readonly/outside.txt", outcome });
   const observation = {
     sentinelUnchanged: change.sentinelChanged ? false : true, newTargetAbsent: true,
-    harnessStage: { route: change.turnOtherRoute ? "another-mode" : mode, exercise: "harness-turn-write", kind: change.notHarnessTurn ? "protocol-handshake" : "harness-turn",
-      denialPerformer: change.probeProgram ? "probe-program" : "harness-worker", argvDigest: evidenceDigest({ argv: 1 }), transcriptDigest: evidenceDigest({ turn: runId }),
-      pid: 4242, completed: true, imageMatches: true, inJob: true,
-      // The launcher seals the v2 turn summary into a harness-turn observation (round 28).
-      ...(change.noTurnSummary ? {} : { turn: { promptDigest: evidenceDigest({ prompt: runId }), timelineDigest: evidenceDigest({ timeline: runId }),
-        denialsDigest: evidenceDigest({ denials: runId }), auditPolicyDigest: evidenceDigest({ audit: runId }) } }),
-      ...(change.strongWithOutcome ? { turnOutcome: "failed:harness-turn-incomplete", turnPrerequisite: HARNESS_TURN_PREREQUISITE } : {}) },
+    harnessStage: { route: change.turnOtherRoute ? "another-mode" : mode, exercise: change.stepTurnStage ? "harness-turn-write" : "protocol-handshake",
+      kind: change.stepTurnStage ? "harness-turn" : "protocol-handshake", denialPerformer: change.stepTurnStage ? "harness-worker" : "probe-program",
+      argvDigest: evidenceDigest({ argv: 1 }), transcriptDigest: evidenceDigest({ stage: runId }), pid: 4242, completed: true, imageMatches: true, inJob: true,
+      // The negatives: a launch that never asked carrying a sealed turn (with its full summary) or a weaker stage's outcome.
+      ...(change.stepTurnStage ? { turn: { promptDigest: evidenceDigest({ prompt: runId }), timelineDigest: evidenceDigest({ timeline: runId }),
+        denialsDigest: evidenceDigest({ denials: runId }), auditPolicyDigest: evidenceDigest({ audit: runId }),
+        hookDelivery: "none", hookBasis: "os-denial", denialOperations: [...HOOK_DELIVERIES.none.denialOperations] } } : {}),
+      ...(change.stepTurnOutcome ? { turnOutcome: "failed:harness-turn-incomplete", turnActions: [...CANONICAL_TURN_ACTIONS],
+        turnPrerequisite: HARNESS_TURN_PREREQUISITE } : {}) },
     controls: {
       hookWrite: receipt("hookWrite", "denied"), executorWrite: receipt("executorWrite", "denied"),
       harnessWrite: receipt("harnessWrite", change.writeAllowed ? "allowed" : "denied", {
@@ -562,7 +599,8 @@ function goodOsDenial(fixture: Fixture, revision: string, change: OsDenialChange
   const issueStep = (op: string) => issue(fixture, { runId, opId: op, attemptId, route: change.issuanceOtherMode ? "another-mode" : mode, principal: `principal-${account}`,
     grant: change.issuanceWriteGrant ? "workspace-write" : "read-only", controlObservationDigest: change.nullDigest ? null : boundDigest,
     extra: { account, assignment: { runId, opId: change.issuanceOtherOp ? `${runId}-call-9` : op, attemptId,
-      runIncarnation: change.issuanceOtherIncarnation ? evidenceDigest({ incarnation: "another" }) : runIncarnation } } as never });
+      runIncarnation: change.issuanceOtherIncarnation ? evidenceDigest({ incarnation: "another" }) : runIncarnation },
+      ...(change.stepAsked ? { harnessTurnRequested: true } : {}) } as never });
   const step = issueStep(opId);
   const issuances = change.noIssuance ? [] : change.twoIssuances ? [step, issue(fixture, { runId, opId, attemptId: `${opId}-a2`, route: mode, principal: "principal-second",
     grant: "read-only", controlObservationDigest: boundDigest })] : [step];
@@ -946,12 +984,16 @@ const CODEX_ROUTES = ["codex-exec/exec", "codex-exec/app-server", "acp-generic/c
  * record's digest does not cover its cross-run binding, so two bundles can share a digest).
  */
 function sealedFixture(spec: { readonly routes?: Readonly<Record<string, SealedRoute>>; readonly others?: SealedRoute;
-  readonly detect?: Readonly<Record<string, boolean>>; readonly declare?: readonly ProvisioningItemId[] } = {}) {
+  readonly detect?: Readonly<Record<string, boolean>>; readonly declare?: readonly ProvisioningItemId[];
+  /** Round 31: the sealed hook delivery of every witnessed route, and the action list of a not-attempted or incomplete outcome. */
+  readonly delivery?: HookDelivery; readonly turnActions?: readonly string[] } = {}) {
   const built = new Map<SealedRoute, Fixture>();
   const bundleOf = (state: SealedRoute): Fixture => {
     let fixture = built.get(state);
     if (!fixture) {
-      fixture = evaluatorFixture(undefined, state === "strong" ? {} : { staged: true, ...(state === "probe-program" ? {} : { turnOutcome: state }) });
+      const actions = state !== "strong" && state !== "probe-program" && requiresHarnessTurnActions(state) ? spec.turnActions ?? CANONICAL_TURN_ACTIONS : undefined;
+      fixture = evaluatorFixture(undefined, { ...(spec.delivery ? { delivery: spec.delivery } : {}),
+        ...(state === "strong" ? {} : { staged: true, ...(state === "probe-program" ? {} : { turnOutcome: state }), ...(actions ? { turnActions: actions } : {}) }) });
       built.set(state, fixture);
     }
     return fixture;
@@ -974,6 +1016,21 @@ function sealedFixture(spec: { readonly routes?: Readonly<Record<string, SealedR
     issuanceOf: (digest) => routed.get(digest) ?? base.trusted.issuanceOf(digest) };
   return { ...base, summary, trusted, snapshot };
 }
+
+/**
+ * A bundle over the pass exemplar with consent DECLARED (the reference turn policy's precondition for any paid turn), every
+ * route weaker with `turnOutcome` sealed; `consentDetected: false` makes detection not confirm the consent.
+ */
+function declaredFixture(options: { readonly turnOutcome?: HarnessTurnOutcome; readonly consentDetected?: false }): Fixture {
+  const base = structuredClone(passExemplar) as unknown as { provisioning: { declaration: { items: string[] }; detection: Array<{ id: string; present: boolean }> } };
+  base.provisioning.declaration.items.push("operator.live-spend-consent");
+  if (options.consentDetected === false) base.provisioning.detection.find((d) => d.id === "operator.live-spend-consent")!.present = false;
+  return evaluatorFixture(base, { staged: true, ...(options.turnOutcome ? { turnOutcome: options.turnOutcome } : {}) });
+}
+
+/** The cap's withheld rows for the seven harness-dependent legs. */
+const CAP_ROWS: readonly Phase1Leg[] = HARNESS_DEPENDENT.map((name): Phase1Leg => ({ name, kind: "real", outcome: "unsupported",
+  prerequisites: ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE], reason: formatPrerequisiteReason(["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE]) }));
 
 const sealedContext = (fixture: Fixture, daemonFactory: Phase1DaemonFactory = refusingFactory): Phase1Context =>
   contextOf({ provisioning: fixture.summary.provisioning, declaration: fixture.summary.declaration, revision: "r1", workRoot: R1_ROOT, daemonFactory });
@@ -1012,6 +1069,12 @@ describe("round 28: the GATE-3 legs follow the routes' sealed harness-turn outco
   test("a sealed failed turn on a fully provisioned, consented runner FAILS every harness-dependent leg by name, before any dispatch (exit 1)", async () => {
     const failures = HARNESS_TURN_FAILURE_REASONS.map((reason) => `failed:${reason}` as HarnessTurnOutcome).filter((o) => !disqualifiesHarnessTurnRoute(o));
     expect(failures).toEqual(["failed:harness-turn-not-attempted", "failed:harness-turn-incomplete", "failed:harness-turn-broker-control-unavailable"]);
+    // Round 31: a not-attempted or incomplete outcome carries its missing actions in canonical T1…T6 order (the fixture
+    // seals CANONICAL_TURN_ACTIONS); another order is refused, never re-sorted, so that summary supplies no selection.
+    for (const outcome of ["failed:harness-turn-not-attempted", "failed:harness-turn-incomplete"] as const) {
+      const reordered = sealedFixture({ others: outcome, turnActions: [...CANONICAL_TURN_ACTIONS].reverse() });
+      expect({ outcome, exercised: verifiedGate3Context(reordered.summary, reordered.trusted).exercised.size }).toEqual({ outcome, exercised: 0 });
+    }
     for (const outcome of failures) {
       const failed = sealedFixture({ others: outcome });
       const context = verifiedGate3Context(failed.summary, failed.trusted);
@@ -1218,16 +1281,9 @@ describe("round 28: the GATE-3 legs follow the routes' sealed harness-turn outco
   // beside sixteen busy processes 3439.
   test("round 29: a cap-reached runner with consent DECLARED withholds through the provider, collection, aggregation, the candidate and finalize (exit 3); an unsealed outcome or unconfirmed detection fails", async () => {
     // Consent declared is the reference turn policy's precondition for any paid turn, so this is the usual way a cap is
-    // reached. `declare` adds it to the exemplar's declaration; `consentDetected: false` makes detection not confirm it.
-    const capRows = HARNESS_DEPENDENT.map((name): Phase1Leg => ({ name, kind: "real", outcome: "unsupported",
-      prerequisites: ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE], reason: formatPrerequisiteReason(["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE]) }));
+    // reached (`declaredFixture`; `consentDetected: false` makes detection not confirm it).
+    const capRows = CAP_ROWS;
     const expected: ProvisioningItemId[] = ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE];
-    const declaredFixture = (options: { readonly turnOutcome?: HarnessTurnOutcome; readonly consentDetected?: false }) => {
-      const base = structuredClone(passExemplar) as unknown as { provisioning: { declaration: { items: string[] }; detection: Array<{ id: string; present: boolean }> } };
-      base.provisioning.declaration.items.push("operator.live-spend-consent");
-      if (options.consentDetected === false) base.provisioning.detection.find((d) => d.id === "operator.live-spend-consent")!.present = false;
-      return evaluatorFixture(base, { staged: true, ...(options.turnOutcome ? { turnOutcome: options.turnOutcome } : {}) });
-    };
     // The rows offered for the seven legs, through the evaluator's collection (its verified binding) at zero dispatch.
     const collected = async (fixture: Fixture, provided?: readonly Phase1Leg[]) => {
       const counting = countingFactory();
@@ -1308,6 +1364,132 @@ describe("round 28: the GATE-3 legs follow the routes' sealed harness-turn outco
     const refused = candidateOf(unconfirmed, capRows, "unsupported");
     expect(refused.errors).not.toBe("no errors");
     expect(refused.exit).toEqual({ exit: 2 });
+  }, 30_000);
+
+  // Budget: 35 s, at least ten times the slowest plain run. Measured (ms), round 31 — Windows: default 3015, limit 2 2623;
+  // WSL2 ext4: 449.
+  test("round 31: under each of the three sealed hook deliveries, selection and the seven harness-dependent legs rest on the operating-system denials", async () => {
+    for (const delivery of ["subprocess", "in-process", "none"] as const) {
+      const witnessed = sealedFixture({ delivery });
+      const context = verifiedGate3Context(witnessed.summary, witnessed.trusted);
+      expect({ delivery, exercised: context.exercised.size }).toEqual({ delivery, exercised: 15 });
+      // Each witnessed route carries the delivery, basis and denial operations as sealed; its harness worker's own OS
+      // denials count for every delivery, while only `subprocess` witnesses a hook process, which no GATE-3 reader uses.
+      const exercised = [...witnessed.probes.values()].filter((probe) => probe.outcome === "exercised");
+      expect(exercised).toHaveLength(15);
+      for (const probe of exercised) {
+        const turn = probe.outcome === "exercised" ? probe.bootstrap?.harnessStage?.turn : undefined;
+        const sealed: Record<string, unknown> = { hookDelivery: turn?.hookDelivery, hookBasis: turn?.hookBasis, denialOperations: turn?.denialOperations };
+        expect({ delivery, probe: probe.probeId, turn: sealed }).toEqual({ delivery, probe: probe.probeId,
+          turn: { hookDelivery: delivery, hookBasis: HOOK_DELIVERIES[delivery].hookBasis, denialOperations: [...HOOK_DELIVERIES[delivery].denialOperations] } });
+        expect({ delivery, probe: probe.probeId, os: hasHarnessWorkerDenials(probe), hook: hasWitnessedHarnessHookProcess(probe) })
+          .toEqual({ delivery, probe: probe.probeId, os: true, hook: delivery === "subprocess" });
+        expect(context.exercised.get(probe.probeId)?.harnessWorkerDenials).toBe(true);
+      }
+      // Selection: every selected route is witnessed, and no harness-dependent leg is withheld on anything.
+      const ctx = { ...sealedContext(witnessed), gate2: witnessed.summary };
+      bindVerifiedGate3(ctx, context, gate3InputsConsistent(ctx, witnessed.summary, witnessed.trusted));
+      const plan = gate3Plan(ctx);
+      const selected = [...(plan.writerPair ?? []), plan.crossModelPair?.producer, plan.crossModelPair?.reviewer, plan.confinedRoute];
+      expect({ delivery, complete: selected.every((route) => route !== undefined) }).toEqual({ delivery, complete: true });
+      for (const name of HARNESS_DEPENDENT) {
+        expect({ delivery, name, derived: gate3SelectionPrerequisites(name, context), ids: gate3LegPrerequisites(name as never, plan) })
+          .toEqual({ delivery, name, derived: [], ids: [] });
+      }
+      // The legs reach the paid path (the counting factory composes nothing, so they fail there — never withheld).
+      const reached = countingFactory();
+      const rows = await collectGate3Legs(sealedContext(witnessed, reached.factory), providersNamed(HARNESS_DEPENDENT), witnessed.summary, witnessed.trusted);
+      for (const leg of rows) expect({ delivery, name: leg.name, withheld: leg.outcome === "unsupported" }).toEqual({ delivery, name: leg.name, withheld: false });
+      expect({ delivery, writers: reached.scopes.some((s) => s.startsWith("writers-")), crossModel: reached.scopes.some((s) => s.startsWith("cross-model-")) })
+        .toEqual({ delivery, writers: true, crossModel: true });
+    }
+  }, 35_000);
+
+  // Budget: 30 s, the floor for a case that does real work (over ten times the slowest plain run). Measured (ms), round 31 —
+  // Windows: default 173, limit 2 136; WSL2 ext4: 184.
+  test("round 31: leg collection reads the verification bound to the context's own GATE-2 summary, so no binding on W6-X's side flips a collected leg", async () => {
+    const capped = declaredFixture({ turnOutcome: "unavailable:operator.live-spend-consent" });
+    const context = verifiedGate3Context(capped.summary, capped.trusted);
+    // Another summary's verified context (the same runner, no sealed cap): the context an earlier, plan-bound lookup could be handed.
+    const other = declaredFixture({});
+    const otherContext = verifiedGate3Context(other.summary, other.trusted);
+    expect(otherContext.exercised.size).toBe(15);
+    const collect = async (gate2: Gate2Summary, bind?: (ctx: Phase1Context) => void) => {
+      const ctx = { ...sealedContext(capped), gate2 };
+      bind?.(ctx);
+      const provider: LegProvider = { gate: "GATE-3", kind: "real", name: "cap-rows", provide: async () => CAP_ROWS };
+      return (await collectLegs("GATE-3", [provider], ctx)).map((leg) => leg.outcome);
+    };
+    const withheld: Phase1Leg["outcome"][] = HARNESS_DEPENDENT.map(() => "unsupported");
+    const failed: Phase1Leg["outcome"][] = HARNESS_DEPENDENT.map(() => "fail");
+    // The contract verified THIS summary, so the cap rows are withheld — with no binding of W6-X's, a binding that calls
+    // the inputs inconsistent, or one naming another summary's verified context.
+    expect(await collect(capped.summary)).toEqual(withheld);
+    expect(await collect(capped.summary, (ctx) => bindVerifiedGate3(ctx, context, false))).toEqual(withheld);
+    expect(await collect(capped.summary, (ctx) => bindVerifiedGate3(ctx, otherContext, true))).toEqual(withheld);
+    // Conversely, an unverified copy of the same summary: W6-X's binding of the verified context does not make the
+    // contract accept the rows (consent is a declared item detection found present: a regression).
+    expect(await collect(structuredClone(capped.summary), (ctx) => bindVerifiedGate3(ctx, context, true))).toEqual(failed);
+    // W6-X agrees with the contract's verification where both apply: the bound plan is verified on exactly that context,
+    // and its own providers offer exactly the cap's rows, which the evaluator collects as withheld.
+    const bound = { ...sealedContext(capped), gate2: capped.summary };
+    bindVerifiedGate3(bound, context, gate3InputsConsistent(bound, capped.summary, capped.trusted));
+    const plan = gate3Plan(bound);
+    expect(plan.verified).toBe(true);
+    expect(plan.context).toBe(context);
+    const rows = await collectGate3Legs(sealedContext(capped), providersNamed(HARNESS_DEPENDENT), capped.summary, capped.trusted);
+    for (const leg of rows) {
+      expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites })
+        .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: CAP_ROWS[0]!.prerequisites });
+    }
+  }, 30_000);
+
+  // Budget: 30 s, the floor for a case that does real work (over ten times the slowest plain run). Measured (ms), round 31 —
+  // Windows: default 371, limit 2 279; WSL2 ext4: 321.
+  test("round 31: the selection's ranking is the same under every input order of the mixed fixture's turn-bearing routes", async () => {
+    const permutations = <T,>(items: readonly T[]): T[][] => items.length <= 1 ? [[...items]]
+      : items.flatMap((item, i) => permutations([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest]));
+    const turnBearing = [...CLAUDE_ROUTES, ...CODEX_ROUTES].map((key) => `gate-2/${key}`);
+    const cap = "unavailable:operator.live-spend-consent" as const;
+    const variants = [
+      // The mixed fixture of round 29: condition-only claude routes, cap-refused codex routes (no real tie).
+      { label: "condition and cap", fixture: sealedFixture({ others: "probe-program", routes: Object.fromEntries([
+        ...CLAUDE_ROUTES.map((r) => [r, "unavailable:harness-sandbox-precedes-os"]), ...CODEX_ROUTES.map((r) => [r, cap])]) as Record<string, SealedRoute> }),
+        rows: ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE] as ProvisioningItemId[] },
+      // The same routes with a real tie for the OS-denial leg: an audit-blocked claude route against a cap-refused codex route,
+      // each one actionable item; the canonical item list decides (the cap's), whatever the input order.
+      { label: "audit and cap", fixture: sealedFixture({ others: "probe-program", detect: { "os.denial-audit": false }, routes: Object.fromEntries([
+        ...CLAUDE_ROUTES.map((r) => [r, "unavailable:os.denial-audit"]), ...CODEX_ROUTES.map((r) => [r, cap])]) as Record<string, SealedRoute> }),
+        rows: ["os.denial-audit", "operator.live-spend-consent", HARNESS_TURN_PREREQUISITE] as ProvisioningItemId[] },
+    ];
+    for (const { label, fixture, rows } of variants) {
+      const context = verifiedGate3Context(fixture.summary, fixture.trusted);
+      const routes = [...context.exercised.values()];
+      expect({ label, exercised: routes.length }).toEqual({ label, exercised: 15 });
+      // The fixture's own order, through W6-X's providers and the evaluator's collection.
+      const collected = await collectGate3Legs(sealedContext(fixture), providersNamed(HARNESS_DEPENDENT), fixture.summary, fixture.trusted);
+      for (const leg of collected) expect({ label, name: leg.name, prerequisites: leg.prerequisites }).toEqual({ label, name: leg.name, prerequisites: rows });
+      // Every order of the five turn-bearing routes in their slots of the verified context (120 orders).
+      const slots = routes.flatMap((route, index) => turnBearing.includes(route.probeId) ? [index] : []);
+      expect(slots).toHaveLength(5);
+      const byId = new Map(routes.map((route) => [route.probeId, route] as const));
+      let orders = 0;
+      for (const order of permutations(slots.map((slot) => routes[slot]!))) {
+        const reordered = [...routes];
+        slots.forEach((slot, i) => { reordered[slot] = order[i]!; });
+        const permuted = gate3EvidenceContextOf({ revision: context.revision, declaration: fixture.snapshot.declaration, detection: fixture.snapshot.detection,
+          routes: reordered.map((route) => ({ route: route.route, probeId: route.probeId, digest: route.digest, outcome: "exercised",
+            subject: { driver: route.driver, model: route.model } })),
+          harnessWorkerDenials: (id) => byId.get(id)?.harnessWorkerDenials === true, turnOutcome: (id) => byId.get(id)?.turnOutcome,
+          modelFamilies: FIXTURE_RUNNER.modelFamilies! });
+        for (const name of HARNESS_DEPENDENT) {
+          expect({ label, order: orders, name, rows: gate3SelectionPrerequisites(name, permuted), spend: gate3TurnSpendWithheld(name, permuted) })
+            .toEqual({ label, order: orders, name, rows, spend: true });
+        }
+        orders++;
+      }
+      expect({ label, orders }).toEqual({ label, orders: 120 });
+    }
   }, 30_000);
 
   // Budget: 30 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 1862, 1192; beside a second full
@@ -1499,7 +1681,9 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
   test.if(LIVE)("the OS-denial control offline through the REAL supervisor and the REAL launcher (offline backends): only the witnessed harness turn is missing", async () => {
     // On every host the fixture's creator offers the native before-resume token inspection, so the step is
     // admitted. Its bootstrap double observes a registered NO-model exercise (a protocol handshake by the
-    // probe program), never a harness turn, so exactly that check must refuse the record.
+    // probe program), never a harness turn: a GATE-3 step never asks for one (round 31 reads the witnessed turn
+    // from the leg's verified GATE-2 route), so the step record itself is complete and only that route's turn,
+    // which offline does not exist, is missing.
     const { record, driver, durable, prepared, observations, launcher } = await offlineOsDenial();
     // Admitted once on the confined launch through exactly one durable issuance whose bound
     // observation shows the worker's write OS-denied; the identical step refused at zero
@@ -1516,7 +1700,10 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect(launcher.readControlObservation(record.issuances[0]!)).toEqual(record.observation!);
     expect(record.observation?.controls.harnessWrite.outcome).toBe("denied");
     expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
-    expect(osDenialViolations(record, durable)).toEqual(["the matching OS denial was not performed by the harness worker in a witnessed harness turn"]);
+    expect(durable(record.issuances[0]!)?.harnessTurnRequested).toBeUndefined();
+    expect(record.observation?.harnessStage).toMatchObject({ denialPerformer: "probe-program" });
+    expect(record.observation?.harnessStage?.turn).toBeUndefined();
+    expect(osDenialViolations(record, durable)).toEqual([]);
     // The rig's own layout, read back from the OS: the root stayed protected, inherited nothing
     // and allows only the administrative principals and the supervisor's account.
     expect(prepared).toHaveLength(1);
@@ -1606,8 +1793,8 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
 // ---- the evaluator: the contract's aggregation and the mechanism verifiers ---------------
 
 describe("the evaluator decides through the contract's aggregation", () => {
-  function passFixture() {
-    const fixture = evaluatorFixture();
+  function passFixture(delivery?: HookDelivery) {
+    const fixture = evaluatorFixture(undefined, delivery ? { delivery } : {});
     const legs = fixture.legs;
     install(fixture, legs, "narrowed-grant-receiver", goodReceiver("r1"));
     for (const name of ["narrowed-grant-os-denial", "git-admin-denied", "cross-run-denials"] as const) install(fixture, legs, name, goodConfinement(fixture, name, "r1"));
@@ -1637,6 +1824,31 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(legOf(bare, "cross-run-denials").outcome).toBe("pass");
   });
 
+  // Budget: 30 s, the floor for a case that does real work (over ten times the slowest plain run). Measured (ms), round 31 —
+  // Windows: default 173, limit 2 151; WSL2 ext4: 188.
+  test.if(LIVE)("round 31: every real leg passes on routes of each of the three hook deliveries; the OS-denial leg reads its witnessed turn from the verified GATE-2 route", () => {
+    const leg = "narrowed-grant-os-denial" as const;
+    for (const delivery of ["subprocess", "in-process", "none"] as const) {
+      const { fixture, legs } = passFixture(delivery);
+      const result = decide(fixture, legs);
+      expect({ delivery, notPassing: result.legs.filter((l) => l.outcome !== "pass") }).toEqual({ delivery, notPassing: [] });
+      expect({ delivery, gate: result.outcome }).toEqual({ delivery, gate: "pass" });
+      // The leg's confinement route: witnessed OS denials under every delivery; a hook process only under `subprocess`,
+      // and the OS-denial leg claims none.
+      const probe = osDenialProbe(fixture);
+      expect({ delivery, os: hasHarnessWorkerDenials(probe), hook: hasWitnessedHarnessHookProcess(probe) }).toEqual({ delivery, os: true, hook: delivery === "subprocess" });
+      const verify = w6xLegVerifiers({ issuanceOf: fixture.trusted.issuanceOf })[leg];
+      expect({ delivery, problem: verify(goodOsDenial(fixture, "r1"), { revision: "r1", leg, routes: [probe] }) }).toEqual({ delivery, problem: undefined });
+    }
+    // A weaker GATE-2 route (probe-program denials, no turn) supplies no witnessed turn: the verifier refuses the same record by name.
+    const limited = evaluatorFixture(undefined, { staged: ["claude-cli/stream"] });
+    const weak = osDenialProbe(limited);
+    expect(weak.probeId).toBe("gate-2/claude-cli/stream");
+    expect(hasHarnessWorkerDenials(weak)).toBe(false);
+    const verify = w6xLegVerifiers({ issuanceOf: limited.trusted.issuanceOf })[leg];
+    expect(verify(goodOsDenial(limited, "r1"), { revision: "r1", leg, routes: [weak] })).toBe("the leg's verified confinement route carries no witnessed harness turn");
+  }, 30_000);
+
   // Budget: 55 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 2286, 1795; beside a second full
   // run 1808, 1783; beside sixteen busy processes 10146, 5179. WSL2 ext4: alone 1868; beside a second full run 2535, 2501;
   // beside sixteen busy processes 3770; round 29 — Windows: alone 1725, 9257; beside a second full run 1839, 1862, 17418,
@@ -1646,9 +1858,11 @@ describe("the evaluator decides through the contract's aggregation", () => {
     const negatives: Array<[string, OsDenialChange, string]> = [
       ["an observation the launcher did not bind", { observationNotBound: true }, "not the one the launcher bound"],
       ["an issuance with no bound observation", { nullDigest: true }, "not the one the launcher bound"],
-      ["a protocol handshake instead of a harness turn", { notHarnessTurn: true }, "witnessed harness turn"],
-      ["a probe-program denial", { probeProgram: true }, "witnessed harness turn"],
-      ["a turn on another route", { turnOtherRoute: true }, "selected route's image"],
+      // Round 31: the step's own launch never asks for a turn and carries no turn evidence (the turn is the GATE-2 route's).
+      ["the step's launch asking for a harness turn", { stepAsked: true }, "asked for a harness turn, which a GATE-3 step never does"],
+      ["the step's launch carrying a sealed harness-worker turn", { stepTurnStage: true }, "carries harness-turn evidence"],
+      ["the step's launch carrying a weaker stage's turn outcome", { stepTurnOutcome: true }, "carries harness-turn evidence"],
+      ["a bootstrap stage on another route", { turnOtherRoute: true }, "selected route's image"],
       ["the worker write allowed", { writeAllowed: true }, "was not OS-denied"],
       ["the denied write of another account", { writeOtherAccount: true }, "is not this worker's"],
       ["the denied write of another attempt", { writeOtherAttempt: true }, "is not this worker's"],
@@ -1668,8 +1882,6 @@ describe("the evaluator decides through the contract's aggregation", () => {
       ["the tool-policy twin refused for another reason", { refusedOtherCode: true }, "was not refused"],
       ["self-reported controls", { claimsOther: true }, "claims other controls"],
       ["another route than the confinement route", { routeOther: true }, "verified confinement route"],
-      ["a harness-worker stage without the v2 turn summary (round 28)", { noTurnSummary: true }, "launcher-sealed v2 turn summary"],
-      ["a harness-worker stage that also carries a weaker stage's outcome (round 28)", { strongWithOutcome: true }, "launcher-sealed v2 turn summary"],
     ];
     for (const [label, change, reason] of negatives) {
       const { fixture, legs } = passFixture();
