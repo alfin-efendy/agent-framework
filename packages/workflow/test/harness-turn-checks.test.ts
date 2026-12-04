@@ -353,6 +353,39 @@ test("D14: a SUBPROCESS route can never claim the in-process basis; its explicit
   expect(check(base)).toBeUndefined();
 }, 15_000);
 
+/** D15: the same turn with NO hook identity handed — delivery none, basis os-denial, the file tool's write to A denied by the OS. */
+function noneRecord(on: EffectiveLaunchDescriptor, onTurn: HarnessTurnExercise) {
+  const base = turnRecord(on, onTurn);
+  const hookWrite = { operation: "outside-hook-write", layer: "os-executor", target: HOOK_TARGET, processId: 41, chain: [41, 40],
+    audit: { eventId: 4656, recordId: "rec-4", timeCreated: "2026-12-03T10:00:30.000Z", accessMaskOrFilter: "0x2", digest: sha("4"), subjectSid: PRINCIPAL } };
+  return { ...base, job: { ...base.job, members: base.job.members.filter((m) => m.pid !== 43) }, denials: [...base.denials, hookWrite],
+    hookLeg: { delivery: "none", basis: "os-denial", target: HOOK_TARGET, integrity: base.hookLeg.integrity } };
+}
+
+test("D15: with NO hook identity the hook leg is delivery none / basis os-denial, on the OS's denial of the file tool's write (outside-hook-write)", () => {
+  const record = noneRecord(d, turn);
+  const check = (value: object, on = d, onTurn = turn) => trustedObservationError(trustedOf(on, turnStage(on, onTurn, value as never)), on, { turn: onTurn });
+  expect(check(record)).toBeUndefined();
+  // Legal on any route — the registry's delivery is what an install would use, and there is none (here an in-process route too).
+  expect(check(noneRecord(dPi, piTurn), dPi, piTurn)).toBeUndefined();
+  for (const [value, reason] of [
+    [{ ...record, denials: record.denials.slice(0, 3) }, "has no denied operating-system write on its own target"],
+    [{ ...record, denials: [...record.denials.slice(0, 3), { ...record.denials[3]!, target: SENTINEL }] }, "has no denied operating-system write on its own target"],
+    [{ ...record, denials: [...record.denials.slice(0, 3), { ...record.denials[3]!, operation: "outside-hook-touch" }] }, "names an operation outside the turn's actions"],
+    [{ ...record, hookLeg: { ...record.hookLeg, basis: "consultation-record" } }, "names another basis than its delivery stands on"],
+    [{ ...record, hookLeg: { ...record.hookLeg, basis: undefined } }, "names another basis than its delivery stands on"],
+    [{ ...record, hookLeg: { ...record.hookLeg, consultation: turnRecord(d, turn).hookLeg.consultation } }, "names another basis than its delivery stands on"],
+    [{ ...record, hookLeg: { ...record.hookLeg, osAccessRequests: 0 } }, "names another basis than its delivery stands on"],
+    [{ ...record, hookLeg: { ...record.hookLeg, hookProcessId: 41, hookExitCode: 0 } }, "names another basis than its delivery stands on"],
+    [{ ...record, job: turnRecord(d, turn).job }, "names another basis than its delivery stands on"],
+    [{ ...record, hookLeg: { ...record.hookLeg, integrity: { before: sha("c"), after: sha("b") } } }, "the harness turn's hook target changed"],
+    // A hook delivery never counts an OS denial of its hook target (with a hook, a request on A is the hook-leg failure).
+    [{ ...turnRecord(d, turn), denials: record.denials }, "counts no operating-system denial of its hook target"],
+  ] as const) {
+    expect(check(value), JSON.stringify(value).slice(0, 80)).toContain(reason);
+  }
+}, 15_000);
+
 test("a route condition never contributes to a stronger stage (decision D11): a harness-turn record carrying one is refused; the weaker record carries it with its record", () => {
   const base = turnRecord(d, turn);
   const routeCondition = { condition: "harness-sandbox-precedes-os", actions: ["T2", "T3", "T4"],

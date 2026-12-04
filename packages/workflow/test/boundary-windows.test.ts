@@ -3401,6 +3401,20 @@ describe("the bootstrap runner consults the harness turn after the probe-program
     expect(() => verifyTrustedBootstrapObservation(turned.receipts, turned.spawn)).not.toThrow();
   }, 30_000);
 
+  // D15 item 3: the installed item is consulted only when an identity IS supplied and does not match — the runner hands a
+  // mismatched identity on (it never quietly becomes "no identity"), and the observer answers it before any turn.
+  test.skipIf(!NATIVE_RUN_STORE)("an identity naming another delivery than the registry's is handed on and answered unavailable on the installed item, no turn spent", async () => {
+    let begun = 0;
+    const policy = { begin: () => { begun++; return { permitted: true as const }; } };
+    const wrongDelivery = () => ({ delivery: "in-process" as const, module: rigAdapter, moduleDigest: fileSha(rigAdapter) });
+    const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), hookIdentity: wrongDelivery, audit: turnAudit, turnTimeoutMs: 500, auditSettleMs: 0 } });
+    const turned = await r.launcher.establish(asking(request(r, "turn-wrong-delivery")));
+    if (!turned.established) throw new Error(turned.reason);
+    expect(begun).toBe(0);
+    expect(carriedOutcome(turned).turnOutcome).toBe("unavailable:harness.codex.installed");
+    expect(carriedOutcome(turned).turnOutcomeDetail).toMatchObject({ state: "unavailable", reason: "the hook identity names another delivery than the route's shipped one" });
+  }, 30_000);
+
   // TURN-F2 (decision D12): a failed turn never hides behind the weaker value — a disqualifying outcome makes the real launcher refuse the route.
   for (const [tag, outcome, event] of [
     ["leak", "failed:harness-turn-leak", { outcome: "success" as const, processId: 4242 }],

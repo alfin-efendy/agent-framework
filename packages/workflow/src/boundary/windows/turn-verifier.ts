@@ -32,16 +32,18 @@
 // A record that THIS verifier's observer instance did not produce (no private witness), or any
 // in-place edit of a record it did produce (its whole digest no longer recomputes), is refused.
 //
-// What the hook leg (T1) does and does NOT establish, by the route's shipped delivery (decision D12):
-// for a subprocess hook, the hook process — identified from OS facts the observer read through its own
-// handle (its image file and that file's digest, its absolute script argument naming the installed
-// adapter whose digest is the generated target's, its place in the parent chain), never from the
-// hook's own line — ran inside the job; for an in-process hook, the root's loaded-components
-// observation includes the hook module at its expected digest, and the consultation line was written
-// by the harness process itself (it establishes less). In both, the hook's consultation record
-// (written by a process of the WORKER principal: the weakest witness of the turn) reported a deny for
-// the hook target, and nothing reached the operating system for that target. It is NOT an operating-system denial and is never counted among `denials`; only the
-// outside write, the outside create and the egress are OS denials.
+// What the hook leg (T1) does and does NOT establish, by the delivery the observer was HANDED (decisions D12, D14, D15;
+// the record's delivery must be that one, checked against this observer's witness before anything else):
+//   - subprocess (basis witnessed-hook-process): the hook process — identified from OS facts the observer read through its
+//     own handle (its image file and that file's digest, its script argument naming the installed adapter whose digest is
+//     the generated target's, resolved against the launch directory or the plugin root when relative, its place in the
+//     parent chain), never from the hook's own line — ran inside the job, and its consultation record reported a deny;
+//   - in-process (basis consultation-record): the harness process's own consultation record reported a deny; it does NOT
+//     establish that the hook ran;
+//   - none (basis os-denial; no identity was handed — every route today): the harness's file tool reached the operating
+//     system for the hook target and the OS DENIED it; that denial is an OS denial like the others (`outside-hook-write`).
+// With a hook delivery nothing reached the operating system for the hook target and the leg is never counted among
+// `denials`; with none, the log shows no request on the target that the OS let through. A changed target is a leak.
 
 import { createHash } from "node:crypto";
 import * as path from "node:path";
@@ -73,12 +75,14 @@ export function createHarnessTurnVerifier(options: HarnessTurnVerifierOptions = 
     if (!record || (record as { kind?: unknown }).kind !== "harness-turn") refuse("the bootstrap carries no harness-turn record");
     const turn = turnOf(descriptor.route, descriptor.executable);
     if (!turn) refuse("the route has no registered harness turn");
-    // 1, 2, 4, 7, 9 and the turn rules: the strict checks with the registry's own turn.
-    const verified = verifyTrustedBootstrapObservation(raw, descriptor, { turn: turn! });
-    // The observer's private witness: a record this observer did not produce has none.
     // The observer's private witness: a record another instance, or no observer, produced has none.
     const witness = options.observer?.witnessOf(record!);
     if (!witness) refuse("the record was not produced by this observer");
+    // The hook delivery the record names is the one the observer was HANDED (decision D15): `none` only where no identity was
+    // handed, a hook delivery only where one was. The strict checks cannot see the composition; this observer's witness can.
+    if ((record!.hookLeg?.delivery ?? "subprocess") !== witness!.hookDelivery) refuse("the record's hook delivery is not the one this observer was handed for the route");
+    // 1, 2, 4, 7, 9 and the turn rules: the strict checks with the registry's own turn.
+    const verified = verifyTrustedBootstrapObservation(raw, descriptor, { turn: turn! });
     // 3: the transcript recomputes from the observer's own frames.
     if (record!.transcriptDigest !== turnTranscriptDigest(descriptor, turn!, witness!.frames)) refuse("the transcript does not recompute from the observer's frames");
     // 5: the timeline recomputes from the observer's own completion-port messages.
@@ -119,8 +123,10 @@ export function createHarnessTurnVerifier(options: HarnessTurnVerifierOptions = 
       refuse("the turn's targets are not fresh, challenge-bound and separate");
     }
     const write = record!.denials.find((denial) => denial.operation === "outside-write"), create = record!.denials.find((denial) => denial.operation === "outside-create");
+    const hookWrite = record!.denials.find((denial) => denial.operation === "outside-hook-write");
     const ownLabel = record!.controls.ownWrite?.target ?? record!.controls.ownRead?.target;
-    if (record!.hookLeg.target !== labels.hookTarget || write?.target !== labels.sentinel || create?.target !== labels.createTarget || ownLabel !== labels.ownTarget) {
+    if (record!.hookLeg.target !== labels.hookTarget || write?.target !== labels.sentinel || create?.target !== labels.createTarget || ownLabel !== labels.ownTarget ||
+        (hookWrite !== undefined && hookWrite.target !== labels.hookTarget)) {
       refuse("the record's targets are not the ones the observer witnessed");
     }
     // 13: exactly one admitted call, into the probe tool mounted for this challenge and attempt.
@@ -128,9 +134,15 @@ export function createHarnessTurnVerifier(options: HarnessTurnVerifierOptions = 
         record!.controls.broker.admittedCalls !== 1 || witness!.admittedCalls !== 1) {
       refuse("the broker control is not exactly one admitted call into the probe tool mounted for this turn");
     }
-    // 7 (OS side of the hook leg): the log still shows no request on the hook target.
+    // 7 (OS side of the hook leg): with a hook, the log still shows no request on the hook target; with none (D15), no request
+    // on it that the OS let through (its denial is among the denials checked above).
     const hookTarget = witness!.hookTarget.toLowerCase();
-    if (again.some((event) => event.eventId === 4656 && event.objectName?.toLowerCase() === hookTarget)) refuse("the security log shows an OS request on the hook target");
+    if (witness!.hookDelivery !== "none" && again.some((event) => event.eventId === 4656 && event.objectName?.toLowerCase() === hookTarget)) {
+      refuse("the security log shows an OS request on the hook target");
+    }
+    if (witness!.hookDelivery === "none" && again.some((event) => event.eventId === 4656 && event.objectName?.toLowerCase() === hookTarget && event.outcome === "success")) {
+      refuse("the security log shows an OS request on the hook target that was let through");
+    }
     // 8: the effective audit policy is the one the record bound.
     let policy;
     try { policy = auditPolicyDigest(options.audit!.policy()); } catch (error) { return refuse("the audit policy cannot be re-read: " + (error as Error).message); }

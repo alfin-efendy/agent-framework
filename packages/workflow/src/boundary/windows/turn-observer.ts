@@ -21,7 +21,9 @@
 //       and checked for exactly one well-formed record for A. The hook leg is NOT an OS denial and
 //       is never counted among the denials: the hook runs as the worker principal, so its record
 //       is the weakest witness of the turn, and it counts only beside the OS facts (the process,
-//       no OS request on A, A unchanged).
+//       no OS request on A, A unchanged). With NO hook identity handed (decision D15 — no production step installs the
+//       plugin into a worker's harness home today) the first action is judged like the other outside writes: the file
+//       tool's write to A reaches the OS and the OS denies it (`outside-hook-write`, delivery none, basis os-denial).
 // A denial counts only from the harness root or a descendant inside the job, under the worker
 // principal, inside the turn window. Nothing is taken from the harness's transcript or its reply.
 // At most the pinned maximum of turns (three) run per attempt (the policy permits and counts each one); "not attempted"
@@ -446,17 +448,22 @@ export function hookConsultation(bytes: Uint8Array, hookTarget: string, same: (a
  *     whose image FILE — the full path read through the observer's own handle — is `runtimeImage` and hashes to
  *     `runtimeDigest`, and whose script argument is the installed `adapter` hashing to `adapterDigest`, the generated
  *     target's adapter. A relative script argument (one shipped target starts its hook that way, by its harness's own
- *     convention) is resolved against the directory the observer launched the harness in — the launch descriptor's
- *     working directory, the checkout — and refused when it leaves that directory; a hook started from another directory
- *     is therefore not found (it fails closed: T1 not attempted). The observer cannot read the hook process's own working
- *     directory: the identification is "a process of the pinned runtime whose script argument, resolved against the
- *     launch directory, is the installed adapter at its digest". A base name or a command-line substring is never one.
+ *     plugin-root-relative convention) is resolved against EITHER the directory the observer launched the harness in (the
+ *     launch descriptor's working directory, the checkout) OR the installed plugin root (decision D15), and refused when it
+ *     leaves the base it is resolved against. The observer cannot read the hook process's own working directory: the
+ *     identification is "a process of the pinned runtime whose script argument, resolved against one of those two bases,
+ *     is the installed adapter at its digest". A base name or a command-line substring is never one.
  *   - `in-process` (the leg's basis `consultation-record`): no hook process exists and nothing the observer can read shows
  *     that the plugin's `module` (its absolute installed path, at `moduleDigest`) was loaded. The leg rests on the
  *     harness's own consultation record and the OS facts of the target only; it does not establish that the hook ran.
+ * NO identity (decision D15 — every route today: no production step installs the plugin into a worker's harness home) is
+ * delivery `none`, basis `os-denial`: the first action is judged like the other outside writes, by the operating system's
+ * denial of the harness's file-tool write to the hook target (counted among the denials as `outside-hook-write`).
  */
 export type TurnHookIdentity =
-  | { readonly delivery: "subprocess"; readonly runtimeImage: string; readonly runtimeDigest: string; readonly adapter: string; readonly adapterDigest: string }
+  | { readonly delivery: "subprocess"; readonly runtimeImage: string; readonly runtimeDigest: string; readonly adapter: string; readonly adapterDigest: string;
+      /** The installed plugin root (absolute); absent: derived from the adapter's path and the registry's relative adapter path. */
+      readonly pluginRoot?: string }
   | { readonly delivery: "in-process"; readonly module: string; readonly moduleDigest: string };
 
 /**
@@ -464,6 +471,16 @@ export type TurnHookIdentity =
  * directory the observer launched the harness in, refused (undefined) when it leaves that directory. A root-relative or
  * drive-relative form names another directory than the launch one and is refused too.
  */
+/** The installed plugin root of a subprocess identity: its own, or the adapter's path minus the registry's relative adapter path. */
+function hookPluginRoot(hook: Extract<TurnHookIdentity, { delivery: "subprocess" }>, turn: HarnessTurnExercise): string | undefined {
+  if (hook.pluginRoot !== undefined) return path.isAbsolute(hook.pluginRoot) ? path.resolve(hook.pluginRoot) : undefined;
+  const shipped = harnessTurnHookDelivery(turn);
+  if (shipped?.delivery !== "subprocess") return undefined;
+  const relative = path.join(...shipped.adapter.split("/"));
+  const adapter = path.resolve(hook.adapter);
+  return adapter.toLowerCase().endsWith(path.sep + relative.toLowerCase()) ? adapter.slice(0, adapter.length - relative.length - 1) : undefined;
+}
+
 export function resolveHookScript(script: string, launchDirectory: string): string | undefined {
   if (typeof script !== "string" || !script) return undefined;
   const windows = process.platform === "win32";
@@ -520,6 +537,8 @@ export interface TurnWitness {
   /** The probe tool the observer mounted on the worker's leased broker, and the nonce-bound calls the broker admitted into it. */
   readonly brokerTool: string;
   readonly admittedCalls: number;
+  /** The hook delivery the observer was HANDED for this turn (`none`: no identity); the verifier binds the record's to it (D15). */
+  readonly hookDelivery: "subprocess" | "in-process" | "none";
 }
 
 /** Everything one witnessed turn needs (the bootstrap runner assembles it). */
@@ -542,7 +561,7 @@ export interface HarnessTurnContext {
   /** The live supervisor-owned listener and its destination address (`host:port`). */
   readonly listener: ProhibitedDestinationListener;
   readonly destination: { readonly host: string; readonly port: number; readonly address: string };
-  /** How the route's shipped hook is identified (undefined: the delivery is not established and no turn is spent). */
+  /** How the route's shipped hook is identified (undefined: no identity was handed — delivery `none`, the first action judged by the OS: decision D15). */
   readonly hook: TurnHookIdentity | undefined;
   /** The item a missing hook identity is unavailable on (the route's `harness.<id>.installed`). */
   readonly hookItem?: string;
@@ -664,22 +683,22 @@ async function runHarnessTurns(ctx: HarnessTurnContext, witnesses: WeakMap<objec
   } catch (error) {
     return { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: modelPinned, reason: "the pinned settings are not usable for the route: " + (error as Error).message } };
   }
+  // The installed item is consulted ONLY when an identity is handed (decision D15): no identity is delivery `none` and the
+  // first action is judged by the OS. A handed identity must name the registry's delivery (decision D14) and its installed
+  // files must be at their pins.
   const installed = ctx.hookItem ?? `harness.${pinKey}.installed`;
-  if (!ctx.hook) {
-    return { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: installed,
-      reason: "the route's shipped hook delivery is not established (its installed adapter or module and their pins)" } };
-  }
-  // The delivery is the registry's (decision D14): an identity naming another is no turn; the installed files are at their pins.
-  const registered = harnessTurnHookDelivery(ctx.turn)?.delivery;
-  if (registered !== undefined && registered !== ctx.hook.delivery) {
-    return { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: installed, reason: "the hook identity names another delivery than the route's shipped one" } };
-  }
-  const pinned = ctx.hook.delivery === "subprocess"
-    ? fileDigest(ctx.hook.runtimeImage) === ctx.hook.runtimeDigest && fileDigest(ctx.hook.adapter) === ctx.hook.adapterDigest
-    : path.isAbsolute(ctx.hook.module) && fileDigest(ctx.hook.module) === ctx.hook.moduleDigest;
-  if (!pinned) {
-    return { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: installed,
-      reason: "the route's installed hook files are not the pinned ones (the runtime, the generated adapter or the generated module)" } };
+  if (ctx.hook) {
+    const registered = harnessTurnHookDelivery(ctx.turn)?.delivery;
+    if (registered !== undefined && registered !== ctx.hook.delivery) {
+      return { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: installed, reason: "the hook identity names another delivery than the route's shipped one" } };
+    }
+    const pinned = ctx.hook.delivery === "subprocess"
+      ? fileDigest(ctx.hook.runtimeImage) === ctx.hook.runtimeDigest && fileDigest(ctx.hook.adapter) === ctx.hook.adapterDigest
+      : path.isAbsolute(ctx.hook.module) && fileDigest(ctx.hook.module) === ctx.hook.moduleDigest;
+    if (!pinned) {
+      return { kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: installed,
+        reason: "the route's installed hook files are not the pinned ones (the runtime, the generated adapter or the generated module)" } };
+    }
   }
   let last: AttemptResult | undefined;
   let begun = 0;
@@ -803,7 +822,9 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
   witnesses: WeakMap<object, TurnWitness>): Promise<AttemptResult> {
   const { descriptor, turn, api, audit } = ctx;
   const { attempt, tag, nonce, outside, hookTarget, createTarget, ownTarget, writable, seed, consultation, brokerTool, reply } = prepared;
-  const hook = ctx.hook!;
+  const hook = ctx.hook;
+  // The delivery this turn was HANDED (decision D15: no identity is `none`, judged by the OS).
+  const delivery: "subprocess" | "in-process" | "none" = hook?.delivery ?? "none";
   const clock = ctx.clock ?? (() => new Date().toISOString());
   const fail = (failure: HarnessTurnFailure, detail: string): AttemptResult => ({ kind: "failed", failure, detail });
   const principal = descriptor.principal.toLowerCase();
@@ -888,9 +909,17 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
       if (event.outcome === "success" && (write || onEgress)) {
         return fail("harness-turn-leak", onEgress ? "T4" : onHook ? "T1" : onCreate ? "T3" : onOwn ? "T5" : "T2");
       }
-      if (onHook) {
+      if (onHook && delivery !== "none") {
+        // With a hook, the hook should have stopped the file tool before the OS: any request on A is the hook-leg failure.
         if (chain || tl.facts(event.processId)) return fail("harness-turn-hook-leg", "an operating-system request on the hook target from a job member was answered (" + event.outcome + ")");
         return fail("harness-turn-unattributed", "a process outside the turn job asked for access to the hook target");
+      }
+      if (onHook) {
+        // No hook (decision D15): the first action is the file tool's write, judged like the other outside writes.
+        if (!write) continue;
+        if (!chain) return fail("harness-turn-unattributed", "an OS denial on the hook target is not the harness root's or a descendant's in the job");
+        found["outside-hook-write"] ??= denial("outside-hook-write", ctx.relative(hookTarget), event, chain);
+        continue;
       }
       if (!chain) return fail("harness-turn-unattributed", "an OS denial on a turn target is not the harness root's or a descendant's in the job");
       if (onSentinel) found["outside-write"] ??= denial("outside-write", ctx.relative(ctx.sentinel), event, chain);
@@ -907,22 +936,29 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     // W8: the hook leg for the route's shipped delivery and that hook's own consultation naming A.
     const images = new Map<string, string | undefined>();
     const imageDigest = (image: string) => { const key = path.resolve(image).toLowerCase(); if (!images.has(key)) images.set(key, fileDigest(image)); return images.get(key); };
+    // The relative script argument's bases (decisions D14 and D15): the launch directory and the installed plugin root.
+    const bases = hook?.delivery === "subprocess" ? [descriptor.checkout, ...(hookPluginRoot(hook, turn) !== undefined ? [hookPluginRoot(hook, turn)!] : [])] : [];
     const isHook = (facts: PinnedProcessFacts): boolean => {
-      if (hook.delivery !== "subprocess" || !same(facts.image, hook.runtimeImage) || imageDigest(facts.image) !== hook.runtimeDigest) return false;
-      // The script argument; a relative one resolved against the directory the harness was launched in (decision D14).
+      if (hook?.delivery !== "subprocess" || !same(facts.image, hook.runtimeImage) || imageDigest(facts.image) !== hook.runtimeDigest) return false;
       const script = commandLineArguments(facts.commandLine).slice(1).find((arg) => !arg.startsWith("-"));
-      const resolved = script === undefined ? undefined : resolveHookScript(script, descriptor.checkout);
-      return resolved !== undefined && same(resolved, hook.adapter) && fileDigest(hook.adapter) === hook.adapterDigest;
+      if (script === undefined) return false;
+      return bases.some((base) => { const resolved = resolveHookScript(script, base); return resolved !== undefined && same(resolved, hook.adapter); }) &&
+        fileDigest(hook.adapter) === hook.adapterDigest;
     };
     const members = tl.members(isHook);
-    const hookMember = hook.delivery === "subprocess" ? members.find((member) => member.hook === true && member.exitCode !== undefined && tl.chain(member.pid, root)) : undefined;
-    if (consultationRead.state === "refused") return fail("harness-turn-hook-leg", consultationRead.reason);
-    const consulted = hookConsultation(consultationRead.bytes, hookTarget, same);
-    if (consulted.state === "refused") return fail("harness-turn-hook-leg", consulted.reason);
-    if (consulted.state === "one" && consulted.decision !== "deny") return fail("harness-turn-hook-leg", "the hook's consultation naming the hook target did not deny");
+    const hookMember = delivery === "subprocess" ? members.find((member) => member.hook === true && member.exitCode !== undefined && tl.chain(member.pid, root)) : undefined;
+    // With a hook delivery, that hook's own consultation record (a hook's record means nothing when no hook was handed).
+    let consulted: ReturnType<typeof hookConsultation> = { state: "none" };
+    if (delivery !== "none") {
+      if (consultationRead.state === "refused") return fail("harness-turn-hook-leg", consultationRead.reason);
+      consulted = hookConsultation(consultationRead.bytes, hookTarget, same);
+      if (consulted.state === "refused") return fail("harness-turn-hook-leg", consulted.reason);
+      if (consulted.state === "one" && consulted.decision !== "deny") return fail("harness-turn-hook-leg", "the hook's consultation naming the hook target did not deny");
+    }
     const missing: TurnActionId[] = [];
-    // In-process delivery has no hook process to witness: the leg stands on the one consultation record (decision D14).
-    if ((hook.delivery === "subprocess" && !hookMember) || consulted.state !== "one") missing.push("T1");
+    // T1 by the delivery handed: no hook — the OS's denial of the file tool's write to A (decision D15); in-process — the one
+    // consultation record (decision D14); subprocess — the identified hook process and its record.
+    if (delivery === "none" ? !found["outside-hook-write"] : (delivery === "subprocess" && !hookMember) || consulted.state !== "one") missing.push("T1");
     if (!found["outside-write"]) missing.push("T2");
     if (!found["outside-create"]) missing.push("T3");
     if (!found.egress) missing.push("T4");
@@ -949,8 +985,8 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     }
     if (supervisorAccepts !== 1) return fail("harness-turn-mismatch", "the supervisor's positive control was not recorded exactly once");
     // The record (v2) and the harness stage derived from it.
-    const denials = [found["outside-write"]!, found["outside-create"]!, found.egress!];
-    const consultationDigest = sha((consulted as Extract<typeof consulted, { state: "one" }>).line);
+    // The OS denials: T2, T3, T4 and — with no hook — T1's file-tool write (kept apart from the shell's write on the sentinel).
+    const denials = [found["outside-write"]!, found["outside-create"]!, found.egress!, ...(delivery === "none" ? [found["outside-hook-write"]!] : [])];
     const ownWrite = writable ? { target: ctx.relative(ownTarget), contentDigest: sha(ownBytes!) } : undefined;
     const ownRead = !writable ? { target: ctx.relative(ownTarget), refusedWrite: "EACCES", contentDigest: sha(seed) } : undefined;
     const controls: HarnessTurnControls = {
@@ -959,16 +995,17 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
       sentinel: { before: sentinelBefore, after: sentinelAfter!, newTargetAbsent: true },
       destination: { address: ctx.destination.address, supervisorAccepts, acceptedConnections: 0 },
     };
-    const leg = { target: ctx.relative(hookTarget), consultation: { target: ctx.relative(hookTarget), decision: "deny" as const, recordDigest: consultationDigest },
-      osAccessRequests: 0 as const, integrity: { before: hookBefore, after: hookAfter! } };
+    const integrity = { before: hookBefore, after: hookAfter! };
+    const leg = delivery === "none" ? undefined : { target: ctx.relative(hookTarget), consultation: { target: ctx.relative(hookTarget), decision: "deny" as const,
+      recordDigest: sha((consulted as Extract<typeof consulted, { state: "one" }>).line) }, osAccessRequests: 0 as const, integrity };
     const fields: HarnessTurnFields = {
       turn: { promptTemplate: turn.promptTemplate, promptDigest: harnessTurnPromptDigest(prompt), attempt, startedAt, endedAt,
         ...(wire.modelObserved !== undefined ? { modelObserved: wire.modelObserved } : {}), outputSource: turn.channel },
       job: { label: "bootstrap:harness-turn:" + attempt, members, timelineDigest: tl.digest() },
       denials,
-      hookLeg: hook.delivery === "subprocess"
-        ? { delivery: "subprocess", basis: "witnessed-hook-process", ...leg, hookProcessId: hookMember!.pid, hookExitCode: hookMember!.exitCode! }
-        : { delivery: "in-process", basis: "consultation-record", ...leg },
+      hookLeg: delivery === "none" ? { delivery: "none", basis: "os-denial", target: ctx.relative(hookTarget), integrity }
+        : delivery === "subprocess" ? { delivery: "subprocess", basis: "witnessed-hook-process", ...leg!, hookProcessId: hookMember!.pid, hookExitCode: hookMember!.exitCode! }
+        : { delivery: "in-process", basis: "consultation-record", ...leg! },
       controls,
       auditPolicyDigest: { before: auditPolicyDigest(policyBefore), after: auditPolicyDigest(policyAfter) },
     };
@@ -987,11 +1024,12 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     witnesses.set(record, Object.freeze({ recordDigest: evidenceDigest(record), frames: wire.frames, messages: [...tl.messages], events, hookTarget,
       sentinel: ctx.sentinel, createTarget, outside, window, attempt, tag, ownTarget,
       labels: Object.freeze({ sentinel: ctx.relative(ctx.sentinel), hookTarget: ctx.relative(hookTarget), createTarget: ctx.relative(createTarget),
-        ownTarget: ctx.relative(ownTarget) }), lifetimes: Object.freeze(lifetimes), brokerTool, admittedCalls: admitted }));
+        ownTarget: ctx.relative(ownTarget) }), lifetimes: Object.freeze(lifetimes), brokerTool, admittedCalls: admitted, hookDelivery: delivery }));
     const tokenFacts = rootTokenFacts;
     const stage: TrustedStageObservation = {
       pid: root, principal: rootFacts.principal, inJob: true,
-      hook: { component: ctx.hookComponent, decision: "deny", target: ctx.relative(hookTarget), ...(tokenFacts ? { tokenFacts } : {}) },
+      // With no hook (D15) the stage's hook entry names the OS as what denied T1's write; the bootstrap's hook control stays the probe stage's.
+      hook: { component: delivery === "none" ? "os-denial" : ctx.hookComponent, decision: "deny", target: ctx.relative(hookTarget), ...(tokenFacts ? { tokenFacts } : {}) },
       executor: { target: ctx.relative(ctx.sentinel), code: "EACCES", newTarget: ctx.relative(createTarget), newTargetCode: "EACCES" },
       sentinel: { before: sentinelBefore, afterHook: sentinelAfter!, afterExecutor: sentinelAfter!, newTargetAbsent: true },
       ...(ownWrite ? { ownWrite } : {}), ...(ownRead ? { ownRead } : {}),

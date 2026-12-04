@@ -123,10 +123,12 @@ export interface WindowsHarnessTurnOptions {
   /** The ONE observer instance the composition hands to this runner and to the verifier (absent: a private instance). */
   readonly observer?: HarnessTurnObserver;
   /**
-   * How the route's shipped hook is identified for this worker (decision D12): from the registry's delivery, the worker's
-   * INSTALLED adapter (absolute path) or loaded-module observation and their pins. Undefined: the delivery is not
-   * established and no turn is spent (unavailable on the route's `harness.<id>.installed`). The integration supplies it
-   * (it knows the worker's install roots); nothing is installed for the turn.
+   * How the route's shipped hook is identified for this worker (decisions D12, D14, D15): from the registry's delivery, the
+   * worker's INSTALLED adapter (absolute path, the runtime's path and both digests, optionally the plugin root) or installed
+   * module (absolute path and digest). Undefined — every route today, since no production step installs the plugin into a
+   * worker's harness home — is delivery `none`: the turn runs and its first action is judged by the operating system. An
+   * identity whose delivery or files do not match is answered unavailable on the route's `harness.<id>.installed`. The
+   * integration supplies it (it knows the worker's install roots); nothing is installed for the turn.
    */
   readonly hookIdentity?: (descriptor: EffectiveLaunchDescriptor, delivery: TurnHookDelivery) => TurnHookIdentity | undefined;
 }
@@ -356,12 +358,15 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     }
   }
 
-  /** The route's hook identity from the composition (undefined when the delivery or its install is not established). */
+  /**
+   * The route's hook identity from the composition, AS SUPPLIED (decision D15): undefined when the composition supplies none
+   * (delivery `none`: the first action is judged by the OS); an identity whose delivery or pins do not match is handed on
+   * so that the observer answers it on the installed item instead of quietly treating the route as having no hook.
+   */
   #hookIdentity(spawn: EffectiveLaunchDescriptor, turn: Parameters<typeof harnessTurnHookDelivery>[0]): TurnHookIdentity | undefined {
     const delivery = harnessTurnHookDelivery(turn);
     if (!delivery || !this.#turn?.hookIdentity) return undefined;
-    const identity = this.#turn.hookIdentity(spawn, delivery);
-    return identity && identity.delivery === delivery.delivery ? identity : undefined;
+    return this.#turn.hookIdentity(spawn, delivery) ?? undefined;
   }
 
   async #stage(stage: "probe" | "harness", spawn: EffectiveLaunchDescriptor, open: (stage: "probe" | "harness") => Promise<ConfinedProcess>,

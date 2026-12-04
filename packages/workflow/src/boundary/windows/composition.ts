@@ -51,7 +51,7 @@ export interface WindowsBoundaryOptions {
     readonly settings: (descriptor: EffectiveLaunchDescriptor) => { readonly model: string; readonly effort: string } | undefined;
     readonly audit: DenialAuditSource;
     readonly turnTimeoutMs?: number;
-    /** How the route's shipped hook is identified for a worker (its installed adapter or loaded module and their pins; decision D12). */
+    /** How the route's shipped hook is identified for a worker (its installed adapter or module and their pins; decisions D12, D14). Absent or undefined for a route: delivery `none` (decision D15). */
     readonly hookIdentity?: WindowsHarnessTurnOptions["hookIdentity"];
   };
 }

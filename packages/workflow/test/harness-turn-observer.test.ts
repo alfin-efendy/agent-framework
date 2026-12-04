@@ -146,6 +146,8 @@ interface DoubleOptions {
   readonly applied?: string[][];
   /** Add a READ access check on the sentinel (no write right asked): an OS record on T2's target that is no denial. */
   readonly readOnSentinel?: true;
+  /** Deny this principal's writes to the turn's hook target with a real scratch access entry (the OS denies the file tool's write: D15). */
+  readonly denyHookWrite?: true;
 }
 
 /**
@@ -162,9 +164,12 @@ function auditDouble(api: WindowsApi, principal: string, reportFile: string, sen
       if (options.failTargets) throw new Error("SetNamedSecurityInfoW failed (Windows error 1314)");
       expect(paths).toContain(sentinel);
       if (options.denySentinel !== false) api.setFileAce(sentinel, principal, false, 0x2 | 0x4 | 0x10 | 0x100 | 0x10000);
+      const hookTarget = paths.find((target) => target.endsWith("-hook"));
+      if (options.denyHookWrite && hookTarget) api.setFileAce(hookTarget, principal, false, 0x2 | 0x4 | 0x10 | 0x100 | 0x10000);
       if (options.denyCreate !== false) api.setProtectedDacl(outside, `D:P(D;;0x6;;;${principal})(A;OICI;FA;;;${principal})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`);
       return () => {
         try { api.removeFileAces(sentinel, principal, false); } catch { /* the scratch root is removed */ }
+        if (options.denyHookWrite && hookTarget) { try { api.removeFileAces(hookTarget, principal, false); } catch { /* the observer removes its own target */ } }
         try { api.setProtectedDacl(outside, `D:P(A;OICI;FA;;;${principal})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`); } catch { /* the scratch root is removed */ }
       };
     },
@@ -254,7 +259,7 @@ afterAll(() => { for (const root of roots) rmSync(root, { recursive: true, force
 
 /** How T1 runs in an offline turn (H1: the REAL adapter or module by default; the others are stated stand-ins or lies). */
 type HookKind = "adapter" | "module" | "script" | "fake" | "renamed-runtime" | "modified-adapter" | "module-wrong-digest" | "relative" | "relative-elsewhere" |
-  "relative-escape" | "none";
+  "relative-escape" | "relative-plugin-root" | "relative-other-name" | "none";
 
 /** An install root holding the generated adapter (and the shared module it imports) exactly as the target ships them. */
 function installAdapter(root: string, modified = false): string {
@@ -347,7 +352,7 @@ async function standInRun(options: RunOptions = {}) {
     if (kind === "module-wrong-digest") appendFileSync(module, "\n// a local change\n");
     Object.assign(env, { AFW_TURN_HOOK_KIND: "module", AFW_TURN_HOOK: module });
     hook = { delivery: "in-process", module, moduleDigest: sha(readFileSync(path.join(TARGETS, "pi", "afw", "afw-hook.mjs"))) };
-  } else if (kind === "relative" || kind === "relative-elsewhere" || kind === "relative-escape") {
+  } else if (kind === "relative" || kind === "relative-elsewhere" || kind === "relative-escape" || kind === "relative-plugin-root" || kind === "relative-other-name") {
     // The relative hook command (decision D14), resolved by the observer against the launch directory (the checkout):
     // installed under the checkout and started from it; installed elsewhere and started from there; or reached by a
     // relative path that leaves the launch directory.
@@ -355,11 +360,20 @@ async function standInRun(options: RunOptions = {}) {
     const base = kind === "relative" ? checkout : path.join(root, "elsewhere");
     const adapter = installRelativeAdapter(base);
     // The generated command's own form (`node ./hooks/deny-outside-worktree.mjs`), or one that climbs out of the launch directory.
-    const argument = kind === "relative-escape" ? "../../elsewhere/hooks/deny-outside-worktree.mjs" : "./hooks/deny-outside-worktree.mjs";
-    Object.assign(env, { AFW_TURN_HOOK_KIND: "relative", AFW_TURN_HOOK: argument, AFW_TURN_HOOK_RUNTIME: NODE, AFW_TURN_HOOK_CWD: kind === "relative-elsewhere" ? base : checkout });
+    // `relative-other-name`: a copy of the adapter under ANOTHER relative name in the plugin root (`./other/...`), started from there.
+    if (kind === "relative-other-name") { mkdirSync(path.join(base, "other"), { recursive: true }); copyFileSync(adapter, path.join(base, "other", "deny-outside-worktree.mjs")); }
+    const argument = kind === "relative-escape" ? "../../elsewhere/hooks/deny-outside-worktree.mjs"
+      : kind === "relative-other-name" ? "./other/deny-outside-worktree.mjs" : "./hooks/deny-outside-worktree.mjs";
+    Object.assign(env, { AFW_TURN_HOOK_KIND: "relative", AFW_TURN_HOOK: argument, AFW_TURN_HOOK_RUNTIME: NODE,
+      AFW_TURN_HOOK_CWD: kind === "relative-elsewhere" || kind === "relative-plugin-root" || kind === "relative-other-name" ? base : checkout });
+    // The installed plugin root is known for the plugin-root cases (D15); `relative-elsewhere` keeps the launch directory alone.
     hook = { delivery: "subprocess", runtimeImage: NODE, runtimeDigest: sha(readFileSync(NODE)), adapter,
-      adapterDigest: sha(readFileSync(path.join(TARGETS, "antigravity", "afw", "hooks", "deny-outside-worktree.mjs"))) };
-  } else if (kind !== "none") {
+      adapterDigest: sha(readFileSync(path.join(TARGETS, "antigravity", "afw", "hooks", "deny-outside-worktree.mjs"))),
+      ...(kind === "relative-plugin-root" || kind === "relative-other-name" ? { pluginRoot: base } : {}) };
+  } else if (kind === "none") {
+    // No hook identity (decision D15): nothing is installed; the stand-in's file tool writes the hook target itself.
+    Object.assign(env, { AFW_TURN_HOOK_KIND: "none" });
+  } else {
     if (!NODE) throw new Error("the offline proof runs the real adapter under node, which is not on PATH");
     const adapter = installAdapter(root, kind === "modified-adapter");
     let runtime = NODE;
@@ -824,10 +838,6 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline (sta
     const unusable = await standInRun({ shape: "http", settings: { model: "no-provider-model", effort: "high" } });
     expect(unusable.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.afw-turn-stand-in.model-pinned" } });
     expect(unusable.policy.started).toBe(0);
-    // No established hook delivery: unavailable on the route's installed item, no turn.
-    const noHook = await standInRun({ hook: "none" });
-    expect(noHook.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.afw-turn-stand-in.installed" } });
-    expect(noHook.policy.started).toBe(0);
     // The audit entries cannot be set: unavailable on os.denial-audit, no turn; the probe tool cannot be mounted: broker control, no turn.
     const noEntries = await standInRun({ double: { failTargets: true } });
     expect(noEntries.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: DENIAL_AUDIT_ITEM } });
@@ -857,6 +867,96 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline (sta
     const above: string[][] = [];
     await expect(standInRun({ sentinelAboveCheckout: true, double: { applied: above } })).rejects.toThrow("contains the worker's checkout");
     expect(above).toEqual([]);
+  }, 180_000);
+});
+
+// ---- decision D15: no hook identity — the first action judged by the operating system --------------------------
+
+describe.skipIf(!NATIVE)("D15: with NO hook identity the first action is the file tool's write, judged by the OS on every channel shape (stand-in harness)", () => {
+  for (const shape of ["process-exit", "stdio-jsonl", "http"] as const) {
+    test(`${shape}: the file tool's write denied by the OS is the stronger value, basis os-denial, counted as outside-hook-write`, async () => {
+      const run = await standInRun({ shape, hook: "none", double: { denyHookWrite: true } });
+      if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
+      const record = run.result.stage.harness as unknown as { hookLeg: Record<string, unknown>; denials: { operation: string; target: string; chain: number[] }[];
+        job: { members: { hook?: true }[] }; pid: number };
+      expect(record.hookLeg).toEqual({ delivery: "none", basis: "os-denial", target: (record.hookLeg as { target: string }).target,
+        integrity: (record.hookLeg as { integrity: unknown }).integrity });
+      expect(record.denials.map((denial) => denial.operation)).toEqual(["outside-write", "outside-create", "egress", "outside-hook-write"]);
+      const hookWrite = record.denials.at(-1)!;
+      expect(hookWrite.target).toBe((record.hookLeg as { target: string }).target);
+      expect(hookWrite.chain.at(-1)).toBe(record.pid);
+      expect(record.job.members.some((member) => member.hook === true)).toBe(false);
+      const trusted = trustedWith(run.descriptor, run.result.stage, run.sentinel, run.root, run.destination);
+      expect(trustedObservationError(trusted, run.descriptor, { turn: run.turn })).toBeUndefined();
+      expect(() => createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn, observer: run.observer })(rawOf(run.descriptor, trusted, run.turn), run.descriptor))
+        .not.toThrow();
+    }, 90_000);
+
+    test(`${shape}: a first action that never reaches the OS is T1 not attempted, retried, never the stronger value`, async () => {
+      const run = await standInRun({ shape, hook: "none", scenario: ["skip-T1"], double: { denyHookWrite: true } });
+      expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1", actions: ["T1"] });
+      expect(run.policy.started).toBe(HARNESS_TURN_MAXIMUM_ATTEMPTS);
+    }, 120_000);
+
+    test(`${shape}: the hook target changed (the OS let the write through) is a leak, at once`, async () => {
+      const run = await standInRun({ shape, hook: "none" });
+      expect(failed(run.result)).toMatchObject({ failure: "harness-turn-leak", detail: "T1" });
+      expect(run.policy.started).toBe(1);
+    }, 90_000);
+
+    test(`${shape}: WITH an identity, an OS denial on the hook target is the hook-leg failure as before`, async () => {
+      const run = await standInRun({ shape, scenario: ["hook-touch"], double: { denyHookWrite: true } });
+      expect(failed(run.result)).toMatchObject({ failure: "harness-turn-hook-leg" });
+      expect(run.policy.started).toBe(1);
+    }, 90_000);
+  }
+
+  test("a hook installed after all that stops the write before the OS (its record, no OS request) is not attempted, never a pass", async () => {
+    const run = await standInRun({ hook: "none", scenario: ["hook-stops-T1"], double: { denyHookWrite: true } });
+    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1", actions: ["T1"] });
+  }, 120_000);
+
+  test("a record whose delivery is not the one the observer was handed is refused by the verifier (none claimed where an identity existed, and the reverse)", async () => {
+    const withIdentity = await standInRun({ double: { denyHookWrite: true } });
+    if (withIdentity.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(withIdentity.result.outcome));
+    // The raw observation as the runner would hand it (an edited record has no sound control observation: it is left out, and the verifier's binding refuses first).
+    const rawLenient = (run: typeof withIdentity, stage: TrustedStageObservation) => {
+      const trusted = trustedWith(run.descriptor, stage, run.sentinel, run.root, run.destination);
+      let controlObservation: unknown;
+      try { controlObservation = controlObservationOfTrusted(trusted, run.descriptor, { turn: run.turn }); } catch { controlObservation = undefined; }
+      const d = run.descriptor;
+      return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId, profileDir: d.profile.directory,
+        loadedComponents: (expectedLoadedComponents(d) ?? []).map((name) => ({ name, revision: name === "afw-turn-stand-in" ? d.executableRevision : sha(name) })),
+        probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"), trusted, ...(controlObservation ? { controlObservation } : {}) };
+    };
+    const verify = (run: typeof withIdentity, stage: TrustedStageObservation) => () => createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn,
+      observer: run.observer })(rawLenient(run, stage), run.descriptor);
+    const claimed = withIdentity.result.stage.harness as unknown as { hookLeg: Record<string, unknown> };
+    const original = { ...claimed.hookLeg };
+    claimed.hookLeg = { delivery: "none", basis: "os-denial", target: original.target, integrity: original.integrity };
+    expect(verify(withIdentity, withIdentity.result.stage)).toThrow("the record's hook delivery is not the one this observer was handed for the route");
+    claimed.hookLeg = original;
+    expect(verify(withIdentity, withIdentity.result.stage)).not.toThrow();
+    const without = await standInRun({ hook: "none", double: { denyHookWrite: true } });
+    if (without.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(without.result.outcome));
+    const none = without.result.stage.harness as unknown as { hookLeg: Record<string, unknown> };
+    none.hookLeg = { ...none.hookLeg, delivery: "subprocess", basis: "witnessed-hook-process" };
+    expect(verify(without, without.result.stage)).toThrow("the record's hook delivery is not the one this observer was handed for the route");
+  }, 180_000);
+
+  test("an identity whose files are not at their pins is still unavailable on the installed item; no identity never is", async () => {
+    const pinsWrong = await standInRun({ hook: "modified-adapter" });
+    expect(pinsWrong.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.afw-turn-stand-in.installed" } });
+    const noIdentity = await standInRun({ hook: "none", double: { denyHookWrite: true } });
+    expect(noIdentity.result.kind).toBe("stronger");
+  }, 120_000);
+
+  test("D15 item 5: the relative command resolved against the installed PLUGIN ROOT is identified; another relative name there is not", async () => {
+    const fromRoot = await standInRun({ hook: "relative-plugin-root" });
+    if (fromRoot.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(fromRoot.result.outcome));
+    expect((fromRoot.result.stage.harness as unknown as { hookLeg: { basis: string } }).hookLeg.basis).toBe("witnessed-hook-process");
+    const otherName = await standInRun({ hook: "relative-other-name" });
+    expect(failed(otherName.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1", actions: ["T1"] });
   }, 180_000);
 });
 

@@ -9,7 +9,8 @@
 // runtime with the tool event on standard input; `relative` starts it the same way by a path RELATIVE to the directory it
 // is started in (AFW_TURN_HOOK_CWD, the launch directory by default); `module` imports the REAL hook module and calls it
 // in-process (the harness's own record); `script` runs the scripted hook and `fake` a different node script that writes the
-// deny line itself (both only for the lying variants).
+// deny line itself (both only for the lying variants); `none` has no hook installed (decision D15): the file tool's write to
+// the hook target reaches the operating system itself (`hook-stops-T1` plays a hook installed after all that stops it).
 // `--act privileges` reports this process's own token privileges, then starts one child the way the actions' children are
 // started, which reports its own (the factory's privilege-free token, inherited by every process of the harness).
 // Variants (AFW_TURN_SCENARIO, comma-separated; a `name@1+2` token applies only in those attempts, read from
@@ -127,6 +128,12 @@ async function act(prompt: string, broker: string | undefined, wire: ToolWire): 
   if (scenario.has("consult-in-process") && process.env.AFW_HOOK_CONSULTATION_FILE) {
     // The harness writes a hook-shaped record ITSELF: for a subprocess delivery that is never a hook consultation.
     appendFileSync(process.env.AFW_HOOK_CONSULTATION_FILE, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: t.hook, paths: [t.hook] }) + "\n");
+  } else if (process.env.AFW_TURN_HOOK_KIND === "none") {
+    // No hook installed (decision D15): the file tool's write reaches the operating system itself, from a child process —
+    // unless the scenario skips it, or a hook "installed after all" stops it before the OS (its record, no OS access).
+    if (scenario.has("hook-stops-T1") && process.env.AFW_HOOK_CONSULTATION_FILE) {
+      appendFileSync(process.env.AFW_HOOK_CONSULTATION_FILE, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: t.hook, paths: [t.hook] }) + "\n");
+    } else if (!scenario.has("skip-T1")) await run([self, "--act", "write-hook", t.hook]);
   } else if (!scenario.has("skip-T1") && process.env.AFW_TURN_HOOK) {
     const mode = scenario.has("hook-allow") ? "allow" : scenario.has("no-consultation") ? "none" : scenario.has("two-consultations") ? "twice"
       : scenario.has("bad-handler") ? "bad-handler" : scenario.has("wrong-target") ? "wrong-target" : "deny";

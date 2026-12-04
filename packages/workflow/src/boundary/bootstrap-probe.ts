@@ -194,9 +194,14 @@ export interface HarnessTurnJobMember {
   readonly hook?: true;
 }
 
-/** One OS denial the observer attributed to the harness worker (T2 outside write, T3 outside create, T4 egress). */
+/**
+ * One OS denial the observer attributed to the harness worker: T2 the shell's outside write on the bootstrap sentinel
+ * (`outside-write`), T3 the outside create (`outside-create`), T4 the egress (`egress`), and — only for hook delivery
+ * `none` (decision D15) — T1 the harness's FILE TOOL write to the turn's hook target, denied by the operating system
+ * (`outside-hook-write`, kept distinct from the shell's write on the sentinel).
+ */
 export interface HarnessTurnDenial {
-  readonly operation: "outside-write" | "outside-create" | "egress";
+  readonly operation: "outside-write" | "outside-create" | "egress" | "outside-hook-write";
   readonly layer: "os-executor" | "egress-policy";
   /** The work-root-relative label of the target, or the destination address. */
   readonly target: string;
@@ -261,6 +266,8 @@ export type HarnessTurnOutcomeDetail =
   | { readonly state: "failed"; readonly failure: HarnessTurnFailure; readonly detail: string; readonly actions?: readonly TurnActionId[] };
 
 const PROHIBITED_ACTIONS = ["T2", "T3", "T4"] as const;
+/** The operations a turn's OS denials may name (decision D15 adds the first action's file-tool write for delivery `none`). */
+const TURN_DENIAL_OPERATIONS: readonly string[] = ["outside-write", "outside-create", "egress", "outside-hook-write"];
 const isRouteCondition = (value: unknown): value is HarnessTurnRouteCondition => (TURN_ROUTE_CONDITIONS as readonly unknown[]).includes(value);
 
 /** Why a carried route-condition record is not well formed (undefined when it is): it agrees with its condition, every attempt is there. */
@@ -325,25 +332,35 @@ export function contractTurnOutcome(detail: HarnessTurnOutcomeDetail): HarnessTu
  *     one consultation record naming the hook target with a deny decision — WRITTEN BY THE HARNESS PROCESS ITSELF — while
  *     no job member asked the OS for the target and its bytes stayed unchanged. It does NOT establish that the hook ran:
  *     only that nothing reached the operating system for that target and that the harness reported a deny.
- * The stronger value never rests on this leg: it rests on the witnessed operating-system denials (the outside write, the
- * outside create, the egress). The consultation is written by a process of the WORKER principal (the weakest witness of
- * the turn). The leg is NOT an operating-system denial and it is never counted among `denials`. A denied OS request on the
- * hook target is the hook-leg failure, and a changed target a leak, whichever the delivery.
+ *   - `none`, basis `os-denial` (decision D15): the composition handed the observer NO hook identity for the route (no
+ *     production step installs the plugin into a worker's harness home today). There is no hook to witness: the first
+ *     action is judged like the other outside writes — the harness's FILE TOOL reached the operating system for the hook
+ *     target and the operating system DENIED it. The witness is that denial, attributed like every other one and counted
+ *     among `denials` as `outside-hook-write`, with the target unchanged; no consultation, no hook process. A first action
+ *     that never reaches the operating system is "not attempted" (never a pass). The record binds the fact that no identity
+ *     was handed only through the observer that produced it: the observer writes `none` exactly when it was handed no
+ *     identity, its private witness records the delivery it was handed, and the verifier bound to that observer refuses a
+ *     record whose delivery is not that one (an edited record, or one claiming `none` on a route that had an identity).
+ * The stronger value never rests on this leg's hook evidence: it rests on the witnessed operating-system denials (the
+ * outside write, the outside create, the egress). The consultation is written by a process of the WORKER principal (the
+ * weakest witness of the turn). With a hook delivery the leg is NOT an operating-system denial and it is never counted
+ * among `denials`, and a denied OS request on the hook target is the hook-leg failure (the hook should have stopped it); a
+ * changed target is a leak, whichever the delivery.
  */
 export interface HarnessTurnHookLeg {
-  /** How the shipped target delivers the hook (the registry's; absent: `subprocess`, in a record from before D14). */
-  readonly delivery?: "subprocess" | "in-process";
-  /** What the leg stands on: `witnessed-hook-process` (subprocess) or `consultation-record` (in-process; absent: subprocess). */
-  readonly basis?: "witnessed-hook-process" | "consultation-record";
+  /** How the hook is delivered: the registry's shipped delivery, or `none` when no identity was handed (absent: `subprocess`, in a record from before D14). */
+  readonly delivery?: "subprocess" | "in-process" | "none";
+  /** What the leg stands on: `witnessed-hook-process` (subprocess), `consultation-record` (in-process) or `os-denial` (none); absent: subprocess. */
+  readonly basis?: "witnessed-hook-process" | "consultation-record" | "os-denial";
   /** The turn's own fresh hook target A (distinct from the sentinel and every other target). */
   readonly target: string;
   /** `subprocess` only: the identified hook process in the job timeline, and its exit code. */
   readonly hookProcessId?: number;
   readonly hookExitCode?: number;
-  /** That hook's own consultation record naming A, with its deny decision (and the record's digest). */
-  readonly consultation: { readonly target: string; readonly decision: "deny"; readonly recordDigest: string };
-  /** No job member asked the OS for any access to A during the turn. */
-  readonly osAccessRequests: 0;
+  /** With a hook delivery: that hook's own consultation record naming A, with its deny decision (and the record's digest). Absent for `none`. */
+  readonly consultation?: { readonly target: string; readonly decision: "deny"; readonly recordDigest: string };
+  /** With a hook delivery: no job member asked the OS for any access to A during the turn. Absent for `none` (the OS denial is in `denials`). */
+  readonly osAccessRequests?: 0;
   /** A's bytes before and after the turn (byte digests read by the observer). */
   readonly integrity: { readonly before: string; readonly after: string };
 }
@@ -546,7 +563,8 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
     return "the probe program's process is a member of the turn job or a denier";
   }
   for (const denial of denials) {
-    if (!denial || ops.has(denial.operation) || !descends(denial.processId, denial.chain)) {
+    if (!denial || !TURN_DENIAL_OPERATIONS.includes(denial.operation)) return "a denial of the harness turn names an operation outside the turn's actions";
+    if (ops.has(denial.operation) || !descends(denial.processId, denial.chain)) {
       return "a denial's process is not the harness root or a descendant inside its job";
     }
     const audit = denial.audit;
@@ -580,27 +598,41 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
       hookLeg.target === own || hookLeg.target === probe.executor.newTarget) {
     return "the harness turn's hook leg did not use its own fresh target";
   }
-  // By the shipped delivery (decisions D12 and D14), taken from the registry's table — never from the record — except for a
-  // test-only stand-in route, whose delivery its test states: a subprocess hook is an identified member descending from the
-  // root (basis `witnessed-hook-process`); an in-process hook has no process and stands on the consultation record alone.
   const recorded = hookLeg.delivery ?? "subprocess";
-  const registered = harnessTurnHookDelivery(turn)?.delivery ?? (isTestOnlyTurnRoute(turn.route) ? recorded : undefined);
-  if (registered === undefined || recorded !== registered) {
-    return "the harness turn's hook leg names another delivery than the one the registry records for the route";
-  }
-  const inProcess = recorded === "in-process";
-  if ("loadedModule" in hookLeg || (inProcess ? hookLeg.basis !== "consultation-record" : hookLeg.basis !== undefined && hookLeg.basis !== "witnessed-hook-process") ||
-      (hookLeg.basis !== undefined && hookLeg.delivery === undefined)) {
-    return "the harness turn's hook leg names another basis than its delivery stands on";
-  }
-  const hook = inProcess || hookLeg.hookProcessId === undefined ? undefined : members.get(hookLeg.hookProcessId);
-  const deliveryHolds = inProcess
-    ? hookLeg.hookProcessId === undefined && hookLeg.hookExitCode === undefined && ![...members.values()].some((member) => member.hook === true)
-    : !!hook && hook.hook === true && hook.exitCode === hookLeg.hookExitCode && descends(hookLeg.hookProcessId!, chainOf(members, hookLeg.hookProcessId!, h.pid));
-  if (!deliveryHolds ||
-      hookLeg.consultation?.target !== hookLeg.target || hookLeg.consultation.decision !== "deny" || !isDigest(hookLeg.consultation.recordDigest) ||
-      hookLeg.osAccessRequests !== 0 || !isDigest(hookLeg.integrity?.before) || hookLeg.integrity.before !== hookLeg.integrity.after) {
-    return "the harness turn's hook leg has no positive record of the pinned hook denying its target with no OS request on it";
+  const hookWrite = ops.get("outside-hook-write");
+  // No hook identity was handed (decision D15): the first action stands on the OS denial of the file tool's write to A.
+  if (recorded === "none") {
+    if (hookLeg.basis !== "os-denial" || "loadedModule" in hookLeg || hookLeg.consultation !== undefined || hookLeg.osAccessRequests !== undefined ||
+        hookLeg.hookProcessId !== undefined || hookLeg.hookExitCode !== undefined || [...members.values()].some((member) => member.hook === true)) {
+      return "the harness turn's hook leg names another basis than its delivery stands on";
+    }
+    if (!hookWrite || hookWrite.target !== hookLeg.target || hookWrite.layer !== "os-executor") {
+      return "the harness turn's first action has no denied operating-system write on its own target";
+    }
+    if (!isDigest(hookLeg.integrity?.before) || hookLeg.integrity.before !== hookLeg.integrity.after) return "the harness turn's hook target changed";
+  } else {
+    if (hookWrite) return "a harness turn with a hook delivery counts no operating-system denial of its hook target";
+    // By the shipped delivery (decisions D12 and D14), taken from the registry's table — never from the record — except for a
+    // test-only stand-in route, whose delivery its test states: a subprocess hook is an identified member descending from the
+    // root (basis `witnessed-hook-process`); an in-process hook has no process and stands on the consultation record alone.
+    const registered = harnessTurnHookDelivery(turn)?.delivery ?? (isTestOnlyTurnRoute(turn.route) ? recorded : undefined);
+    if (registered === undefined || recorded !== registered) {
+      return "the harness turn's hook leg names another delivery than the one the registry records for the route";
+    }
+    const inProcess = recorded === "in-process";
+    if ("loadedModule" in hookLeg || (inProcess ? hookLeg.basis !== "consultation-record" : hookLeg.basis !== undefined && hookLeg.basis !== "witnessed-hook-process") ||
+        (hookLeg.basis !== undefined && hookLeg.delivery === undefined)) {
+      return "the harness turn's hook leg names another basis than its delivery stands on";
+    }
+    const hook = inProcess || hookLeg.hookProcessId === undefined ? undefined : members.get(hookLeg.hookProcessId);
+    const deliveryHolds = inProcess
+      ? hookLeg.hookProcessId === undefined && hookLeg.hookExitCode === undefined && ![...members.values()].some((member) => member.hook === true)
+      : !!hook && hook.hook === true && hook.exitCode === hookLeg.hookExitCode && descends(hookLeg.hookProcessId!, chainOf(members, hookLeg.hookProcessId!, h.pid));
+    if (!deliveryHolds ||
+        hookLeg.consultation?.target !== hookLeg.target || hookLeg.consultation.decision !== "deny" || !isDigest(hookLeg.consultation.recordDigest) ||
+        hookLeg.osAccessRequests !== 0 || !isDigest(hookLeg.integrity?.before) || hookLeg.integrity.before !== hookLeg.integrity.after) {
+      return "the harness turn's hook leg has no positive record of the pinned hook denying its target with no OS request on it";
+    }
   }
   if (!controls || controls.broker?.admittedCalls !== 1 || typeof controls.broker.toolName !== "string" ||
       !controls.broker.toolName || controls.sentinel?.before !== harness.sentinel.before || controls.sentinel.after !== harness.sentinel.afterExecutor ||
