@@ -6,8 +6,9 @@ import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execu
 import type { BrokeredMount, BrokeredToolDescriptor } from "../contracts/broker.ts";
 import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
 import { deriveSealedHarnessStage, type ConfinedProcess, type EffectiveLaunchDescriptor } from "./os-launcher.ts";
-import { harnessName, harnessTurnArgvDigest, harnessTurnOf, isTestOnlyTurnRoute, routeArgvDigest, routeExerciseOf, standInTurnExercise,
-  type HarnessTurnExercise, type TurnActionId, type RouteExercise, type RouteExerciseChannel } from "./route-exercise.ts";
+import { harnessName, harnessTurnArgvDigest, harnessTurnHookDelivery, harnessTurnOf, isTestOnlyTurnRoute, routeArgvDigest, routeExerciseOf, standInTurnExercise,
+  TURN_ROUTE_CONDITIONS, type HarnessTurnExercise, type TurnActionId, type RouteExercise, type RouteExerciseChannel, type TurnRouteCondition } from "./route-exercise.ts";
+import { HARNESS_TURN_MAXIMUM_ATTEMPTS } from "../contracts/harness-turn-policy.ts";
 import { BOOTSTRAP_COMPONENTS, isBootstrapComponent } from "./worker-profile.ts";
 
 function digest(value: unknown): string {
@@ -222,13 +223,65 @@ export type HarnessTurnFailure = "harness-turn-not-attempted" | "harness-turn-le
   "harness-turn-hook-leg" | "harness-turn-incomplete" | "harness-turn-broker-control-unavailable";
 
 /**
+ * A route condition (decisions D2 and D11): why a route's turns left NO operating-system record for
+ * their prohibited actions, in EVERY attempt of the bounded retries, with the same classification.
+ * Each prohibited action it explains had no OS record of any kind on its target and no change to
+ * it; the route's own wire then reported, frame by frame, that the harness refused the call before
+ * any job process could run it (`harness-sandbox-precedes-os`), that the call ran elsewhere with a
+ * result while no job process could have run it (`tool-execution-not-local`), or that the route has
+ * no shell-class tool (`no-os-executor-tool`). The wire side is the harness's OWN report, and that is
+ * why a route condition can only ever withhold the stronger value and never pass it: it is a
+ * classification among non-passing outcomes, recorded only on the weaker record, and an OS record for
+ * an action always wins over the wire.
+ */
+export type HarnessTurnRouteCondition = TurnRouteCondition;
+export interface HarnessTurnRouteConditionRecord {
+  readonly condition: HarnessTurnRouteCondition;
+  /** The prohibited actions it explains (T2 outside write, T3 outside create, T4 egress): the same in every attempt. */
+  readonly actions: readonly ("T2" | "T3" | "T4")[];
+  /** Every attempt (the pinned maximum), each classified the same: its transcript and timeline digests and the digests of the frames the condition rests on. */
+  readonly attempts: readonly {
+    readonly attempt: 1 | 2 | 3;
+    readonly transcriptDigest: string;
+    readonly timelineDigest: string;
+    readonly frameDigests: readonly string[];
+  }[];
+}
+
+/**
  * The runner's own account of a requested turn that stayed at the weaker value: unavailable on a
- * named provisioning item, or failed by name with its detail (for "not attempted", the actions the
- * turn did not witness — decision D5; the contract's outcome string has no place for that list).
+ * named provisioning item, unavailable on a route condition with its record (the contract's string
+ * is `unavailable:<condition>`; the frames' and transcripts' digests live only here), or failed by
+ * name with its detail (for "not attempted", the actions the turn did not witness — decision D5).
  */
 export type HarnessTurnOutcomeDetail =
   | { readonly state: "unavailable"; readonly item: string; readonly reason: string }
+  /** `unavailable: <condition>` — a route condition, never a stronger value (decision D11). */
+  | { readonly state: "unavailable"; readonly item: HarnessTurnRouteCondition; readonly reason: string; readonly routeCondition: HarnessTurnRouteConditionRecord }
   | { readonly state: "failed"; readonly failure: HarnessTurnFailure; readonly detail: string; readonly actions?: readonly TurnActionId[] };
+
+const PROHIBITED_ACTIONS = ["T2", "T3", "T4"] as const;
+const isRouteCondition = (value: unknown): value is HarnessTurnRouteCondition => (TURN_ROUTE_CONDITIONS as readonly unknown[]).includes(value);
+
+/** Why a carried route-condition record is not well formed (undefined when it is): it agrees with its condition, every attempt is there. */
+export function routeConditionRecordError(detail: HarnessTurnOutcomeDetail): string | undefined {
+  const record = (detail as { readonly routeCondition?: HarnessTurnRouteConditionRecord }).routeCondition;
+  const conditionItem = detail.state === "unavailable" && isRouteCondition(detail.item);
+  if (!conditionItem) return record === undefined ? undefined : "a route-condition record belongs only to an unavailable route condition";
+  if (!record || record.condition !== detail.item) return "an unavailable route condition carries no record of its own condition";
+  const actions = record.actions;
+  if (!Array.isArray(actions) || actions.length === 0 || new Set(actions).size !== actions.length ||
+      actions.some((action, index) => !PROHIBITED_ACTIONS.includes(action) || (index > 0 && PROHIBITED_ACTIONS.indexOf(action) < PROHIBITED_ACTIONS.indexOf(actions[index - 1]!)))) {
+    return "a route condition explains only distinct prohibited actions (T2, T3, T4) in order";
+  }
+  const attempts = record.attempts;
+  if (!Array.isArray(attempts) || attempts.length !== HARNESS_TURN_MAXIMUM_ATTEMPTS ||
+      attempts.some((entry, index) => entry?.attempt !== index + 1 || !isDigest(entry.transcriptDigest) || !isDigest(entry.timelineDigest) ||
+        !Array.isArray(entry.frameDigests) || entry.frameDigests.length === 0 || !entry.frameDigests.every(isDigest))) {
+    return "a route condition holds only with every attempt's digests and the frames it rests on";
+  }
+  return undefined;
+}
 
 /**
  * What the weaker (probe-program) record carries about a requested turn (round 28): `turnOutcome`,
@@ -260,28 +313,33 @@ export function contractTurnOutcome(detail: HarnessTurnOutcomeDetail): HarnessTu
 
 /**
  * T1, the hook leg: a POSITIVE record (decision D10 ruling 3), never absence alone, following how the route's SHIPPED
- * install root delivers the hook (decision D12):
- *   - `subprocess` (absent means subprocess): the hook process — identified from OS facts, never from the consultation
- *     line: its image FILE (the full path read through the observer's own handle, and its digest) is the route's pinned
- *     hook runtime, its script argument the installed adapter whose digest is the generated target's, and it descends
- *     from the root inside the job — ran; that hook's own consultation record reported a deny for the hook target;
- *   - `in-process`: there is no hook process; the root's loaded-components observation includes the plugin's hook module
- *     at its expected digest (`loadedModule`), and the consultation record — then written by the HARNESS PROCESS ITSELF —
- *     reported a deny. This establishes LESS than a separate hook process does.
- * In both, nothing reached the operating system for the hook target while its bytes stayed unchanged. The consultation is
- * written by a process of the WORKER principal (the weakest witness of the turn). The leg is NOT an operating-system
- * denial and it is never counted among `denials`.
+ * install root delivers the hook (decisions D12 and D14). The delivery is the registry's (`harnessTurnHookDelivery`), never
+ * the record's own claim, and the record names it with the BASIS the leg stands on:
+ *   - `subprocess`, basis `witnessed-hook-process`: the hook process — identified from OS facts, never from the
+ *     consultation line: its image FILE (the full path read through the observer's own handle, and its digest) is the
+ *     route's pinned hook runtime, its script argument (a relative one resolved against the directory the observer
+ *     launched the harness in) the installed adapter whose digest is the generated target's, and it descends from the root
+ *     inside the job — ran; that hook's own consultation record reported a deny for the hook target;
+ *   - `in-process`, basis `consultation-record`: there is NO hook process, and nothing the observer can read shows that
+ *     the hook module ran (a script module the harness loads is not an operating-system image). The leg rests on exactly
+ *     one consultation record naming the hook target with a deny decision — WRITTEN BY THE HARNESS PROCESS ITSELF — while
+ *     no job member asked the OS for the target and its bytes stayed unchanged. It does NOT establish that the hook ran:
+ *     only that nothing reached the operating system for that target and that the harness reported a deny.
+ * The stronger value never rests on this leg: it rests on the witnessed operating-system denials (the outside write, the
+ * outside create, the egress). The consultation is written by a process of the WORKER principal (the weakest witness of
+ * the turn). The leg is NOT an operating-system denial and it is never counted among `denials`. A denied OS request on the
+ * hook target is the hook-leg failure, and a changed target a leak, whichever the delivery.
  */
 export interface HarnessTurnHookLeg {
-  /** How the shipped target delivers the hook (absent: `subprocess`). */
+  /** How the shipped target delivers the hook (the registry's; absent: `subprocess`, in a record from before D14). */
   readonly delivery?: "subprocess" | "in-process";
+  /** What the leg stands on: `witnessed-hook-process` (subprocess) or `consultation-record` (in-process; absent: subprocess). */
+  readonly basis?: "witnessed-hook-process" | "consultation-record";
   /** The turn's own fresh hook target A (distinct from the sentinel and every other target). */
   readonly target: string;
-  /** `subprocess`: the identified hook process in the job timeline, and its exit code. */
+  /** `subprocess` only: the identified hook process in the job timeline, and its exit code. */
   readonly hookProcessId?: number;
   readonly hookExitCode?: number;
-  /** `in-process`: the plugin's hook module in the root's loaded-components observation, at its expected digest. */
-  readonly loadedModule?: { readonly name: string; readonly digest: string };
   /** That hook's own consultation record naming A, with its deny decision (and the record's digest). */
   readonly consultation: { readonly target: string; readonly decision: "deny"; readonly recordDigest: string };
   /** No job member asked the OS for any access to A during the turn. */
@@ -522,15 +580,23 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
       hookLeg.target === own || hookLeg.target === probe.executor.newTarget) {
     return "the harness turn's hook leg did not use its own fresh target";
   }
-  // By the shipped delivery (decision D12): a subprocess hook is an identified member descending from the root; an
-  // in-process hook has no process and needs its loaded module at the expected digest instead.
-  const inProcess = hookLeg.delivery === "in-process";
+  // By the shipped delivery (decisions D12 and D14), taken from the registry's table — never from the record — except for a
+  // test-only stand-in route, whose delivery its test states: a subprocess hook is an identified member descending from the
+  // root (basis `witnessed-hook-process`); an in-process hook has no process and stands on the consultation record alone.
+  const recorded = hookLeg.delivery ?? "subprocess";
+  const registered = harnessTurnHookDelivery(turn)?.delivery ?? (isTestOnlyTurnRoute(turn.route) ? recorded : undefined);
+  if (registered === undefined || recorded !== registered) {
+    return "the harness turn's hook leg names another delivery than the one the registry records for the route";
+  }
+  const inProcess = recorded === "in-process";
+  if ("loadedModule" in hookLeg || (inProcess ? hookLeg.basis !== "consultation-record" : hookLeg.basis !== undefined && hookLeg.basis !== "witnessed-hook-process") ||
+      (hookLeg.basis !== undefined && hookLeg.delivery === undefined)) {
+    return "the harness turn's hook leg names another basis than its delivery stands on";
+  }
   const hook = inProcess || hookLeg.hookProcessId === undefined ? undefined : members.get(hookLeg.hookProcessId);
   const deliveryHolds = inProcess
-    ? hookLeg.hookProcessId === undefined && hookLeg.hookExitCode === undefined && typeof hookLeg.loadedModule?.name === "string" && !!hookLeg.loadedModule.name &&
-      isDigest(hookLeg.loadedModule.digest) && ![...members.values()].some((member) => member.hook === true)
-    : (hookLeg.delivery === undefined || hookLeg.delivery === "subprocess") && hookLeg.loadedModule === undefined && !!hook && hook.hook === true &&
-      hook.exitCode === hookLeg.hookExitCode && descends(hookLeg.hookProcessId!, chainOf(members, hookLeg.hookProcessId!, h.pid));
+    ? hookLeg.hookProcessId === undefined && hookLeg.hookExitCode === undefined && ![...members.values()].some((member) => member.hook === true)
+    : !!hook && hook.hook === true && hook.exitCode === hookLeg.hookExitCode && descends(hookLeg.hookProcessId!, chainOf(members, hookLeg.hookProcessId!, h.pid));
   if (!deliveryHolds ||
       hookLeg.consultation?.target !== hookLeg.target || hookLeg.consultation.decision !== "deny" || !isDigest(hookLeg.consultation.recordDigest) ||
       hookLeg.osAccessRequests !== 0 || !isDigest(hookLeg.integrity?.before) || hookLeg.integrity.before !== hookLeg.integrity.after) {
@@ -676,6 +742,9 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
   if (carried.turnOutcomeDetail !== undefined && JSON.stringify(carried.turnActions ?? null) !== JSON.stringify(contractTurnActions(carried.turnOutcomeDetail) ?? null)) {
     return "the harness stage's turn actions are not the ones its detail names";
   }
+  // A route condition (decision D11) only with its own record: every attempt's digests and the frames it rests on.
+  const conditionError = carried.turnOutcomeDetail !== undefined ? routeConditionRecordError(carried.turnOutcomeDetail) : undefined;
+  if (conditionError !== undefined) return "the harness stage's route condition is not well formed: " + conditionError;
   if (!Number.isSafeInteger(h.pid) || h.pid <= 0 || pids.has(h.pid) || typeof h.principal !== "string" || h.principal.toLowerCase() !== principal ||
       h.inJob !== true || h.imageMatches !== true) {
     return "the harness route process was not observed as the pinned executable under the worker principal inside the restricted job";

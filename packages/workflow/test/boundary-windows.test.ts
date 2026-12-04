@@ -3301,9 +3301,12 @@ describe("the production construction always supplies every backend", () => {
 // is failed by name BEFORE anything is spent; without the turn options nothing changes.
 describe("the bootstrap runner consults the harness turn after the probe-program stages (Round D)", () => {
   const carriedOutcome = (outcome: EstablishedConfinement) => outcome.receipts.trusted!.stages.harness.harness as unknown as HarnessTurnOutcomeFields;
-  // The shim runs no real hook: an identity (any) only lets the composition's turn be spent; the observer suite proves identification.
-  const rigHookIdentity = () => ({ delivery: "subprocess" as const, runtimeImage: "/fixtures/runtime/node.exe", runtimeDigest: evidenceDigest("node"),
-    adapter: "/fixtures/install/afw/hooks/deny-outside-worktree.mjs", adapterDigest: evidenceDigest("adapter") });
+  // The shim runs no real hook: an identity whose files are at their pins (checked before a turn) only lets the composition's turn be
+  // spent; the observer suite proves identification. Here the pinned files are this runtime and the generated portable adapter.
+  const fileSha = (file: string) => "sha-256:" + createHash("sha256").update(readFileSync(file)).digest("hex");
+  const rigAdapter = path.join(import.meta.dir, "..", "..", "..", "targets", "portable", "afw", "hooks", "deny-outside-worktree.mjs");
+  const rigHookIdentity = () => ({ delivery: "subprocess" as const, runtimeImage: process.execPath, runtimeDigest: fileSha(process.execPath),
+    adapter: rigAdapter, adapterDigest: fileSha(rigAdapter) });
 
   // D13: a turn runs ONLY for an establishment that asks — not asked, nothing happens and nothing is counted.
   test.skipIf(!NATIVE_RUN_STORE)("an establishment that does not ask runs no turn: no policy call, no turn process, no audit entry, no outcome", async () => {

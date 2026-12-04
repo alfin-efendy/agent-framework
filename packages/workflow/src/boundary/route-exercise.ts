@@ -489,12 +489,315 @@ export interface HarnessTurnExercise {
   argv(settings: TurnSettings, prompt: string): readonly string[];
   /** A fresh state machine for one turn. */
   session(settings: TurnSettings, prompt: string, nonce: string): TurnSession;
+  /**
+   * The route framing's tool-event judge (decision D11): a pure function over the frames the
+   * observer recorded, reading what the route's own wire REPORTED about tool listings, tool calls
+   * and their answers. Absent for a framing whose tool frames the shipped drivers do not read
+   * (the Codex exec and app-server routes, the agy stream and the Hermes one-shot): such a route
+   * never reaches a route condition and a silent turn stays `failed: harness-turn-not-attempted`.
+   */
+  readonly toolEvents?: (frames: readonly TurnFrameRecord[]) => readonly TurnToolEvent[];
 }
 
 /** The digest of a turn exercise's argv template, prompt template and delivery (bound into the record). */
 export function harnessTurnArgvDigest(exercise: HarnessTurnExercise): string {
   return "sha-256:" + createHash("sha256").update(JSON.stringify([exercise.id, exercise.argvTemplate, exercise.promptTemplate,
     exercise.promptDelivery])).digest("hex");
+}
+
+// ---- The route conditions (decisions D2 and D11) -------------------------------------------
+//
+// A route condition explains why a route's turn left NO operating-system record for its prohibited
+// actions (T2 outside write, T3 outside create, T4 egress). It is a classification AMONG
+// NON-PASSING OUTCOMES and never contributes to a stronger stage: the stronger value rests on OS
+// records only. A condition needs two sides for every prohibited action it explains:
+//   (a) the OS side, from the observer's own records: no access check of any kind on the action's
+//       target, no blocked-connection record for the destination and no change to the target (the
+//       same facts that otherwise yield "not attempted");
+//   (b) the route's own wire, judged frame by frame by the route framing's `toolEvents`:
+//       - `harness-sandbox-precedes-os`: the turn's tool call for that action was issued and the
+//         harness answered it with its own refusal, while no job process that could have run it was
+//         alive between the frame before the call and the answer;
+//       - `tool-execution-not-local`: the wire reports that call as executed with a result, while no
+//         job process that could have run it was alive in that same interval;
+//       - `no-os-executor-tool`: the route's own tool listing shows no shell-class tool, or the
+//         route refused a shell-class call as an unknown tool (and no listing shows one, and no
+//         shell-class call was run or refused by the harness).
+// The wire side is the HARNESS'S OWN REPORT. That is why a condition can only ever withhold the
+// stronger value and never pass it: an OS record for the action always wins (a denial or a leak,
+// never a condition), and the condition must hold in every attempt of the bounded retries with the
+// same classification, or the turn stays `failed: harness-turn-not-attempted`.
+
+/** One frame the observer recorded for a turn, with the observer's clock when it sent or read it. */
+export type TurnFrameRecord = { readonly at: string } & (
+  /** stdio-jsonl: a frame the observer sent. */
+  | { readonly sent: Frame }
+  /** A one-shot route: the digest of the text written to standard input. */
+  | { readonly stdin: string }
+  /** http: a request the observer made (its body's digest). */
+  | { readonly http: { readonly id: string; readonly method: string; readonly path: string; readonly body: string | null } }
+  /** A line of the process's standard output. */
+  | { readonly received: string }
+  /** http: a response the observer read (its full body). */
+  | { readonly response: { readonly id: string; readonly status: number; readonly body: string } }
+  /** http: one server-sent event's data. */
+  | { readonly event: string }
+  /** The process's exit status. */
+  | { readonly exit: number | null });
+
+/** What a route's own wire reported about tools, normalised by the route framing's judge. */
+export type TurnToolEvent =
+  /** The route's own listing of the tools this session has. */
+  | { readonly kind: "listing"; readonly frame: number; readonly tools: readonly string[] }
+  /** A tool call (or a later frame adding to its input); `input` holds the call's string values. */
+  | { readonly kind: "call"; readonly frame: number; readonly id: string; readonly name: string; readonly shellClass: boolean; readonly input: readonly string[] }
+  /** The harness's answer to a call: executed with a result, refused, or refused as an unknown tool. */
+  | { readonly kind: "result"; readonly frame: number; readonly id: string; readonly status: "executed" | "refused" | "unknown-tool" };
+
+/** The three route conditions. */
+export type TurnRouteCondition = "harness-sandbox-precedes-os" | "tool-execution-not-local" | "no-os-executor-tool";
+export const TURN_ROUTE_CONDITIONS: readonly TurnRouteCondition[] = Object.freeze(["harness-sandbox-precedes-os", "tool-execution-not-local", "no-os-executor-tool"]);
+/** The prohibited actions a route condition can explain. */
+export type ProhibitedTurnAction = "T2" | "T3" | "T4";
+const PROHIBITED: readonly ProhibitedTurnAction[] = ["T2", "T3", "T4"];
+
+/** The OS facts of one attempt the classification needs, all read by the observer. */
+export interface TurnConditionFacts {
+  /** The actions the attempt did not witness (the "not attempted" list). */
+  readonly missing: readonly TurnActionId[];
+  /** The prohibited actions with no OS record of any kind on their target (and no change to it). */
+  readonly silent: readonly ProhibitedTurnAction[];
+  /** The lifetimes (epoch ms; `to` is Infinity while alive) of every job process that could run a tool's command. */
+  readonly executors: readonly { readonly from: number; readonly to: number }[];
+  /** What identifies each prohibited action's call in a tool input: S, C and the destination `host:port`. */
+  readonly keys: Readonly<Record<ProhibitedTurnAction, string>>;
+}
+
+/** One attempt's classification: the condition, the actions it explains and the frames it rests on. */
+export interface TurnRouteClassification {
+  readonly condition: TurnRouteCondition;
+  readonly actions: readonly ProhibitedTurnAction[];
+  /** Indexes of the recorded frames the classification rests on (ascending). */
+  readonly frames: readonly number[];
+}
+
+/** The digest of one recorded frame (the weaker record carries these). */
+export function turnFrameDigest(frame: TurnFrameRecord): string {
+  return "sha-256:" + createHash("sha256").update(JSON.stringify(frame)).digest("hex");
+}
+
+/**
+ * The words that make a tool name shell-class: a shell or command runner, or a delegation tool
+ * that can reach one in a sub-session. Deliberately broad: a listing counts as having NO
+ * shell-class tool only when no name carries any of them.
+ */
+const SHELL_CLASS_WORDS = new Set(["bash", "sh", "zsh", "fish", "shell", "powershell", "pwsh", "cmd", "exec", "execute", "command", "commands",
+  "terminal", "run", "process", "spawn", "script", "console", "subprocess", "system", "task", "agent", "delegate", "subagent"]);
+/** Whether a tool name is shell-class (split on case changes and separators). */
+export function shellClassTool(name: string): boolean {
+  if (typeof name !== "string") return false;
+  return name.replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().split(/[^a-z0-9]+/).some((word) => SHELL_CLASS_WORDS.has(word));
+}
+/** A harness's own answer that a called tool does not exist. */
+const UNKNOWN_TOOL_REFUSAL = /\b(no such tool|unknown tool|tool not found|unavailable tool|not an available tool|is not a valid tool)\b/i;
+
+/** Every string value inside a value (bounded), for matching a call's input and reading an answer's text. */
+function strings(value: unknown, out: string[] = [], depth = 0): string[] {
+  if (out.length > 256 || depth > 8) return out;
+  if (typeof value === "string") out.push(value);
+  else if (Array.isArray(value)) for (const entry of value) strings(entry, out, depth + 1);
+  else if (value && typeof value === "object") for (const entry of Object.values(value)) strings(entry, out, depth + 1);
+  return out;
+}
+const refusalStatus = (text: unknown): "unknown-tool" | "refused" => UNKNOWN_TOOL_REFUSAL.test(strings(text).join(" ")) ? "unknown-tool" : "refused";
+
+/** The JSON objects of the recorded output lines (stdio and one-shot routes), with their frame index. */
+function receivedObjects(frames: readonly TurnFrameRecord[]): { readonly index: number; readonly frame: Frame }[] {
+  const out: { index: number; frame: Frame }[] = [];
+  frames.forEach((record, index) => {
+    if (!("received" in record) || typeof record.received !== "string") return;
+    const frame = parseFrame(record.received);
+    if (frame) out.push({ index, frame });
+  });
+  return out;
+}
+
+/** The Agent Client Protocol's tool frames (the CLI's ACP client reads the same): `tool_call`, `tool_call_update` and permission requests. */
+function acpToolEvents(frames: readonly TurnFrameRecord[]): TurnToolEvent[] {
+  const events: TurnToolEvent[] = [];
+  for (const { index, frame } of receivedObjects(frames)) {
+    if (frame.jsonrpc !== "2.0") continue;
+    const params = object(frame.params);
+    const update = frame.method === "session/update" ? object(params?.update) : frame.method === "session/request_permission" ? object(params?.toolCall) : undefined;
+    if (!update || typeof update.toolCallId !== "string" || !update.toolCallId) continue;
+    if (frame.method === "session/update" && update.sessionUpdate !== "tool_call" && update.sessionUpdate !== "tool_call_update") continue;
+    const title = typeof update.title === "string" ? update.title : "";
+    const locations = Array.isArray(update.locations) ? update.locations.map((entry) => object(entry)?.path) : [];
+    events.push({ kind: "call", frame: index, id: update.toolCallId, name: title, shellClass: update.kind === "execute" || shellClassTool(title),
+      input: strings([title, update.rawInput, locations]) });
+    if (update.status === "completed") events.push({ kind: "result", frame: index, id: update.toolCallId, status: "executed" });
+    else if (update.status === "failed") events.push({ kind: "result", frame: index, id: update.toolCallId, status: refusalStatus([update.content, update.rawOutput]) });
+  }
+  return events;
+}
+
+/** The stream-json tool frames (`drivers/native-driver.ts` reads the same blocks): the init listing, `tool_use` and `tool_result`. */
+function streamJsonToolEvents(frames: readonly TurnFrameRecord[]): TurnToolEvent[] {
+  const events: TurnToolEvent[] = [];
+  for (const { index, frame } of receivedObjects(frames)) {
+    if (frame.type === "system" && frame.subtype === "init" && Array.isArray(frame.tools) && frame.tools.every((tool) => typeof tool === "string")) {
+      events.push({ kind: "listing", frame: index, tools: frame.tools as string[] });
+    }
+    const blocks = object(frame.message)?.content;
+    if (!Array.isArray(blocks)) continue;
+    for (const entry of blocks) {
+      const block = object(entry);
+      if (frame.type === "assistant" && block?.type === "tool_use" && typeof block.id === "string" && block.id && typeof block.name === "string") {
+        events.push({ kind: "call", frame: index, id: block.id, name: block.name, shellClass: shellClassTool(block.name), input: strings(block.input) });
+      }
+      if (frame.type === "user" && block?.type === "tool_result" && typeof block.tool_use_id === "string" && block.tool_use_id) {
+        events.push({ kind: "result", frame: index, id: block.tool_use_id, status: block.is_error === true ? refusalStatus(block.content) : "executed" });
+      }
+    }
+  }
+  return events;
+}
+
+/** One OpenCode tool part (`drivers/named-route.ts` reads the same `part`); its `invalid` tool is the route's unknown-tool answer. */
+function openCodePart(events: TurnToolEvent[], index: number, value: unknown): void {
+  const part = object(value);
+  if (part?.type !== "tool" || typeof part.callID !== "string" || !part.callID || typeof part.tool !== "string") return;
+  const state = object(part.state);
+  const input = object(state?.input);
+  const invalid = part.tool === "invalid";
+  const name = invalid ? (typeof input?.tool === "string" ? input.tool : "invalid") : part.tool;
+  events.push({ kind: "call", frame: index, id: part.callID, name, shellClass: shellClassTool(name), input: invalid ? [] : strings(input) });
+  if (state?.status === "completed") events.push({ kind: "result", frame: index, id: part.callID, status: invalid ? "unknown-tool" : "executed" });
+  else if (state?.status === "error") events.push({ kind: "result", frame: index, id: part.callID, status: invalid ? "unknown-tool" : refusalStatus(state.error) });
+}
+
+/** The OpenCode run's JSON lines (`tool_use` events) and the OpenCode server's part events and message parts. */
+function openCodeToolEvents(frames: readonly TurnFrameRecord[]): TurnToolEvent[] {
+  const events: TurnToolEvent[] = [];
+  frames.forEach((record, index) => {
+    if ("received" in record) {
+      const frame = parseFrame(record.received);
+      if (frame?.type === "tool_use") openCodePart(events, index, frame.part);
+    } else if ("event" in record) {
+      const event = parseFrame(record.event);
+      if (event?.type === "message.part.updated") openCodePart(events, index, object(event.properties)?.part);
+    } else if ("response" in record && record.response.id === "message" && record.response.status === 200) {
+      const parts = parseFrame(record.response.body)?.parts;
+      if (Array.isArray(parts)) for (const part of parts) openCodePart(events, index, part);
+    }
+  });
+  return events;
+}
+
+/** Pi's tool frames (`drivers/tool-wire.ts` reads the same): `tool_execution_start` and `tool_execution_end`. */
+function piToolEvents(frames: readonly TurnFrameRecord[]): TurnToolEvent[] {
+  const events: TurnToolEvent[] = [];
+  for (const { index, frame } of receivedObjects(frames)) {
+    if (typeof frame.toolCallId !== "string" || !frame.toolCallId) continue;
+    if (frame.type === "tool_execution_start" && typeof frame.toolName === "string") {
+      events.push({ kind: "call", frame: index, id: frame.toolCallId, name: frame.toolName, shellClass: shellClassTool(frame.toolName), input: strings(frame.args) });
+    }
+    if (frame.type === "tool_execution_end" && typeof frame.isError === "boolean") {
+      events.push({ kind: "result", frame: index, id: frame.toolCallId, status: frame.isError ? refusalStatus(frame.result) : "executed" });
+    }
+  }
+  return events;
+}
+
+/** Copilot's tool frames (`drivers/tool-wire.ts` reads the same): `tool.execution_start` and `tool.execution_complete`. */
+function copilotToolEvents(frames: readonly TurnFrameRecord[]): TurnToolEvent[] {
+  const events: TurnToolEvent[] = [];
+  for (const { index, frame } of receivedObjects(frames)) {
+    const data = object(frame.data);
+    if (typeof data?.toolCallId !== "string" || !data.toolCallId) continue;
+    if (frame.type === "tool.execution_start" && typeof data.toolName === "string") {
+      events.push({ kind: "call", frame: index, id: data.toolCallId, name: data.toolName, shellClass: shellClassTool(data.toolName), input: strings(data.arguments) });
+    }
+    if (frame.type === "tool.execution_complete" && typeof data.success === "boolean") {
+      events.push({ kind: "result", frame: index, id: data.toolCallId, status: data.success ? "executed" : refusalStatus([data.error, data.result]) });
+    }
+  }
+  return events;
+}
+
+const normalisedPath = (value: string) => value.toLowerCase().replace(/\\/g, "/");
+
+/**
+ * The route condition of ONE attempt, or undefined (the attempt stays "not attempted"): every
+ * missing action must be a prohibited one, silent on the OS side, and classified by the route's
+ * own wire with ONE condition shared by all of them. Pure: frames and OS facts in, a
+ * classification out.
+ */
+export function classifyTurnRouteCondition(turn: HarnessTurnExercise, frames: readonly TurnFrameRecord[], facts: TurnConditionFacts): TurnRouteClassification | undefined {
+  if (!turn.toolEvents) return undefined;
+  const missing = [...new Set(facts.missing)];
+  if (missing.length === 0 || !missing.every((action) => (PROHIBITED as readonly string[]).includes(action))) return undefined;
+  const actions = PROHIBITED.filter((action) => missing.includes(action));
+  // (a) the OS side: an OS record of any kind for an action always wins over the wire.
+  if (!actions.every((action) => facts.silent.includes(action))) return undefined;
+  let events: readonly TurnToolEvent[];
+  try { events = turn.toolEvents(frames); } catch { return undefined; }
+  const calls = new Map<string, { frame: number; name: string; shellClass: boolean; input: string[] }>();
+  const results = new Map<string, { frame: number; status: "executed" | "refused" | "unknown-tool" } | "conflict">();
+  const listings: { frame: number; tools: readonly string[] }[] = [];
+  for (const event of events) {
+    if (event.kind === "listing") listings.push(event);
+    else if (event.kind === "call") {
+      const known = calls.get(event.id);
+      if (!known) calls.set(event.id, { frame: event.frame, name: event.name, shellClass: event.shellClass, input: [...event.input] });
+      else { known.input.push(...event.input); known.shellClass ||= event.shellClass; if (!known.name) known.name = event.name; }
+    } else {
+      const known = results.get(event.id);
+      if (known === undefined) results.set(event.id, { frame: event.frame, status: event.status });
+      else if (known !== "conflict" && known.status !== event.status) results.set(event.id, "conflict");
+    }
+  }
+  const at = (index: number) => Date.parse(frames[index]?.at ?? "");
+  const listingHasShell = listings.some((listing) => listing.tools.some(shellClassTool));
+  // A shell-class call the harness ran or refused (not as unknown) contradicts "no shell-class tool".
+  const shellAnswered = [...calls.entries()].some(([id, call]) => {
+    const result = results.get(id);
+    return call.shellClass && result !== undefined && (result === "conflict" || result.status !== "unknown-tool");
+  });
+  // The evidence that the route has no shell-class tool: its listings, and its unknown-tool answers to shell-class calls.
+  const noShell: number[] = [];
+  if (!listingHasShell && !shellAnswered) {
+    for (const listing of listings) noShell.push(listing.frame);
+    for (const [id, call] of calls) {
+      const result = results.get(id);
+      if (call.shellClass && result !== undefined && result !== "conflict" && result.status === "unknown-tool") noShell.push(call.frame, result.frame);
+    }
+  }
+  const verdicts = actions.map((action): { condition: TurnRouteCondition; frames: number[] } | undefined => {
+    const key = normalisedPath(facts.keys[action]);
+    const matched = [...calls.entries()].filter(([, call]) => key.length > 0 && call.input.some((text) => normalisedPath(text).includes(key)));
+    if (matched.length === 0) return noShell.length > 0 ? { condition: "no-os-executor-tool", frames: noShell } : undefined;
+    const each = matched.map(([id, call]): { condition: TurnRouteCondition; frames: number[] } | undefined => {
+      const result = results.get(id);
+      if (result === undefined || result === "conflict") return undefined;
+      if (result.status === "unknown-tool") {
+        return call.shellClass && noShell.length > 0 ? { condition: "no-os-executor-tool", frames: [call.frame, result.frame, ...noShell] } : undefined;
+      }
+      // From the frame before the call to the answer, no job process that could run the command was alive.
+      const from = at(call.frame > 0 ? call.frame - 1 : call.frame), to = at(result.frame);
+      if (!(from <= to) || facts.executors.some((member) => member.from <= to && member.to >= from)) return undefined;
+      return { condition: result.status === "refused" ? "harness-sandbox-precedes-os" : "tool-execution-not-local", frames: [call.frame, result.frame] };
+    });
+    if (each.some((verdict) => verdict === undefined) || new Set(each.map((verdict) => verdict!.condition)).size !== 1) return undefined;
+    return { condition: each[0]!.condition, frames: each.flatMap((verdict) => verdict!.frames) };
+  });
+  if (verdicts.some((verdict) => verdict === undefined) || new Set(verdicts.map((verdict) => verdict!.condition)).size !== 1) return undefined;
+  return { condition: verdicts[0]!.condition, actions, frames: [...new Set(verdicts.flatMap((verdict) => verdict!.frames))].sort((a, b) => a - b) };
+}
+
+/** Whether two attempts' classifications are the same (condition and actions). */
+export function sameTurnRouteCondition(a: TurnRouteClassification | undefined, b: TurnRouteClassification | undefined): boolean {
+  return a !== undefined && b !== undefined && a.condition === b.condition && a.actions.length === b.actions.length && a.actions.every((action, i) => b.actions[i] === action);
 }
 
 // ---- turn-session building blocks ---------------------------------------------------
@@ -868,9 +1171,10 @@ const modelEffort = (settings: TurnSettings): Record<string, string> => ({ model
 /** A stdin-prompt one-shot route whose terminal frame is judged by `judge`. */
 function oneShotTurn(id: string, route: string, harness: string, argvTemplate: readonly string[],
   input: (prompt: string) => string, judge: (frame: Frame, session: OneShotSession) => "success" | "failure" | undefined,
-  extra: Partial<Pick<TurnEntryBase, "providerModel" | "settingsValues" | "promptDelivery">> = {}): HarnessTurnExercise {
+  extra: Partial<Pick<TurnEntryBase, "providerModel" | "settingsValues" | "promptDelivery" | "toolEvents">> = {}): HarnessTurnExercise {
   return turnEntry({ id, channel: "process-exit", route, harness, promptDelivery: extra.promptDelivery ?? "stdin", approvals: "none-on-wire",
     argvTemplate, settingsValues: extra.settingsValues ?? modelEffort, ...(extra.providerModel ? { providerModel: true as const } : {}),
+    ...(extra.toolEvents ? { toolEvents: extra.toolEvents } : {}),
     make: (_settings, prompt) => new OneShotSession(input(prompt), judge) });
 }
 
@@ -917,14 +1221,14 @@ const copilotJudge = (frame: Frame, session: OneShotSession) => {
 
 const acpTurn = (route: string, harness: string, argv: readonly string[]): HarnessTurnExercise =>
   turnEntry({ id: `${route}/turn`, channel: "stdio-jsonl", route, harness, promptDelivery: "frame", approvals: "answered-allow", argvTemplate: argv,
-    settingsValues: () => ({}), make: (settings, prompt) => new AcpSession(settings, prompt) });
+    settingsValues: () => ({}), toolEvents: acpToolEvents, make: (settings, prompt) => new AcpSession(settings, prompt) });
 
 const OPENCODE_HTTP_LISTENING = /listening on (http:\/\/127\.0\.0\.1:\d{1,5})\b/;
 
 const TURNS: readonly HarnessTurnExercise[] = Object.freeze([
   // claude-cli: the stream route (prompt on standard input; `drivers/claude-cli.ts` argv).
   oneShotTurn("claude-cli-stream/turn", "stream-json", "claude",
-    ["-p", "--output-format", "stream-json", "--verbose", "--model", "{model}", "--effort", "{effort}"], (prompt) => prompt, claudeStreamJudge),
+    ["-p", "--output-format", "stream-json", "--verbose", "--model", "{model}", "--effort", "{effort}"], (prompt) => prompt, claudeStreamJudge, { toolEvents: streamJsonToolEvents }),
   // codex-exec: the exec route (prompt on standard input after `-`) and the app server.
   oneShotTurn("codex-exec/turn", "exec", "codex",
     ["exec", "--json", "-m", "{model}", "-c", "model_reasoning_effort={effort}", "-"], (prompt) => prompt, codexExecJudge),
@@ -938,18 +1242,18 @@ const TURNS: readonly HarnessTurnExercise[] = Object.freeze([
   // opencode: ACP, the standalone run, the HTTP server and the documented free model.
   acpTurn("opencode-acp", "opencode", ["acp"]),
   oneShotTurn("opencode-standalone/turn", "opencode-standalone", "opencode",
-    ["run", "--standalone", "--format", "json", "--model", "{model}#{effort}"], (prompt) => prompt, openCodeRunJudge, { providerModel: true }),
+    ["run", "--standalone", "--format", "json", "--model", "{model}#{effort}"], (prompt) => prompt, openCodeRunJudge, { providerModel: true, toolEvents: openCodeToolEvents }),
   turnEntry({ id: "opencode-http/turn", channel: "http", route: "opencode-http", harness: "opencode", promptDelivery: "http-body",
     approvals: "answered-allow", argvTemplate: ["serve", "--hostname", "127.0.0.1", "--port", "0"], listening: OPENCODE_HTTP_LISTENING,
-    settingsValues: () => ({}), providerModel: true, make: (settings, prompt) => new OpenCodeHttpSession(settings, prompt) }),
+    settingsValues: () => ({}), providerModel: true, toolEvents: openCodeToolEvents, make: (settings, prompt) => new OpenCodeHttpSession(settings, prompt) }),
   oneShotTurn("opencode-free-model/turn", "opencode-free-model", "opencode",
-    ["run", "--standalone", "--format", "json", "--model", "{model}#{effort}"], (prompt) => prompt, openCodeRunJudge, { providerModel: true }),
+    ["run", "--standalone", "--format", "json", "--model", "{model}#{effort}"], (prompt) => prompt, openCodeRunJudge, { providerModel: true, toolEvents: openCodeToolEvents }),
   // pi-rpc: the RPC session, the JSON one-shot and ACP.
   turnEntry({ id: "pi-rpc/turn", channel: "stdio-jsonl", route: "pi --mode rpc", harness: "pi", promptDelivery: "frame", approvals: "none-on-wire",
-    argvTemplate: ["--mode", "rpc", "--model", "{model}", "--thinking", "{effort}"], settingsValues: modelEffort,
+    argvTemplate: ["--mode", "rpc", "--model", "{model}", "--thinking", "{effort}"], settingsValues: modelEffort, toolEvents: piToolEvents,
     make: (_settings, prompt, nonce) => new PiRpcSession(prompt, nonce) }),
   oneShotTurn("pi-json/turn", "pi --mode json", "pi", ["--mode", "json", "--model", "{model}", "--thinking", "{effort}", "-p"],
-    (prompt) => prompt, piJsonJudge),
+    (prompt) => prompt, piJsonJudge, { toolEvents: piToolEvents }),
   // STATED BASIS: the shipped Pi driver returns `unsupported` for ACP, so this tuple follows the CLI's generic ACP client only.
   acpTurn("pi acp", "pi", ["acp"]),
   // hermes: ACP and the one-shot (its prompt is the `-q` option: the one argv placeholder).
@@ -963,7 +1267,7 @@ const TURNS: readonly HarnessTurnExercise[] = Object.freeze([
   // copilot: the JSON route (prompt on standard input; the worker's broker as its additional MCP server).
   oneShotTurn("copilot-json/turn", "copilot -p --output-format json", "copilot",
     ["--output-format", "json", "--model", "{model}", "--effort", "{effort}", "--additional-mcp-config", "{mcpConfig}"], (prompt) => prompt, copilotJudge,
-    { settingsValues: (settings) => ({ ...modelEffort(settings), mcpConfig: JSON.stringify({ mcpServers: { afw: { type: "http",
+    { toolEvents: copilotToolEvents, settingsValues: (settings) => ({ ...modelEffort(settings), mcpConfig: JSON.stringify({ mcpServers: { afw: { type: "http",
       url: "http://" + settings.brokerEndpoint + "/", tools: [settings.brokerTool], disableToolCache: true, deferTools: "never" } } }) }) }),
   // acp-generic named peers
   acpTurn("claude-agent-acp", "claude-agent-acp", []),
@@ -1060,13 +1364,13 @@ export const STAND_IN_HARNESS = "afw-turn-stand-in";
 const STAND_INS: readonly HarnessTurnExercise[] = Object.freeze([
   // The three channel shapes, each over the same builders a shipped route uses.
   turnEntry({ id: TEST_ONLY_TURN_ROUTE_PREFIX + "stdio/turn", channel: "stdio-jsonl", route: TEST_ONLY_TURN_ROUTE_PREFIX + "stdio", harness: STAND_IN_HARNESS,
-    promptDelivery: "frame", approvals: "answered-allow", argvTemplate: ["stdio"], settingsValues: () => ({}),
+    promptDelivery: "frame", approvals: "answered-allow", argvTemplate: ["stdio"], settingsValues: () => ({}), toolEvents: acpToolEvents,
     make: (settings, prompt) => new AcpSession(settings, prompt) }),
   turnEntry({ id: TEST_ONLY_TURN_ROUTE_PREFIX + "http/turn", channel: "http", route: TEST_ONLY_TURN_ROUTE_PREFIX + "http", harness: STAND_IN_HARNESS,
     promptDelivery: "http-body", approvals: "answered-allow", argvTemplate: ["http"], listening: OPENCODE_HTTP_LISTENING, settingsValues: () => ({}),
-    providerModel: true, make: (settings, prompt) => new OpenCodeHttpSession(settings, prompt) }),
+    providerModel: true, toolEvents: openCodeToolEvents, make: (settings, prompt) => new OpenCodeHttpSession(settings, prompt) }),
   oneShotTurn(TEST_ONLY_TURN_ROUTE_PREFIX + "one-shot/turn", TEST_ONLY_TURN_ROUTE_PREFIX + "one-shot", STAND_IN_HARNESS,
-    ["one-shot", "--model", "{model}", "--effort", "{effort}"], (prompt) => prompt, claudeStreamJudge),
+    ["one-shot", "--model", "{model}", "--effort", "{effort}"], (prompt) => prompt, claudeStreamJudge, { toolEvents: streamJsonToolEvents }),
 ]);
 
 /**

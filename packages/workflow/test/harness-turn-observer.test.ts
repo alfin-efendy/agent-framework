@@ -1,14 +1,15 @@
-// W6-OSB-B, Round D: the witnessed harness turn's observer, runner and verifier, proven OFFLINE (decisions D8 and D12).
+// W6-OSB-B, Round D: the witnessed harness turn's observer, runner and verifier, proven OFFLINE (decisions D8, D11, D12, D14).
 // REAL: the observer's job timeline (a real job whose completion port was associated before the root was assigned), its
 // reads of the sentinel, the hook target and the create target, the real supervisor-owned listener, the broker probe tool,
 // the consultation file's real access lists, the strict checks and the verifier, the production LAYOUT (the sentinel in the
 // per-attempt directory beside the checkout), and — for T1 — the REAL shipped adapter run by the real node runtime
-// (subprocess delivery) or the REAL shipped module imported in-process (in-process delivery).
+// (subprocess delivery, also by the relative command one shipped target uses) or the REAL shipped module imported in-process
+// (in-process delivery, whose leg stands on the consultation record: decision D14).
 // STATED STAND-INS: the harness (a scripted process on a test-only route the production registry refuses); one principal
 // for observer and worker (no second account offline; the consultation grant is proven natively with LocalSystem as the
 // observer role instead); the audit records (a branded double: the security log needs `os.denial-audit`); the egress
-// denial (the stand-in reports it); the in-process loaded-module observation (the stand-in reports its import); and the
-// scripted or lying hooks, used ONLY for the lying variants. Every row of the failure table is reached.
+// denial (the stand-in reports it); the route's own wire for the route conditions (the stand-in's tool frames, decision
+// D11); and the scripted or lying hooks, used ONLY for the lying variants. Every row of the failure table is reached.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { dlopen } from "bun:ffi";
@@ -17,8 +18,9 @@ import { appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSy
   rmSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import * as path from "node:path";
 import { evidenceDigest, isProvisioningItemId } from "@afw/schemas";
-import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, expectedLoadedComponents, trustedObservationError, verifyTrustedBootstrapObservation,
-  TRUSTED_BOOTSTRAP_FORMAT, type HarnessTurnPolicy, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
+import { bootstrapConfigDigest, contractTurnActions, contractTurnOutcome, controlObservationOfTrusted, controlsFromTrusted, expectedLoadedComponents, routeConditionRecordError,
+  trustedObservationError, verifyTrustedBootstrapObservation,
+  TRUSTED_BOOTSTRAP_FORMAT, type HarnessTurnPolicy, type HarnessTurnRouteConditionRecord, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
 import { installConfinedChildCreator, launcherIssuanceOf, OsBoundaryLauncher, type EffectiveLaunchDescriptor, type OsBoundaryLauncherBackends } from "../src/boundary/os-launcher.ts";
 import { WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
 import { WindowsBootstrapRunner } from "../src/boundary/windows/bootstrap-runner.ts";
@@ -28,7 +30,7 @@ import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts"
 import { JobObjectFenceObserver } from "../src/boundary/windows/fence-observer.ts";
 import { cleanupGatedIdentitySource } from "../src/boundary/windows/identity.ts";
 import { workerCredentialRef } from "../src/boundary/windows/provisioning.ts";
-import { harnessTurnArgvDigest, harnessTurnOf, standInTurnExercise, type HarnessTurnExercise } from "../src/boundary/route-exercise.ts";
+import { classifyTurnRouteCondition, harnessTurnArgvDigest, harnessTurnOf, standInTurnExercise, turnFrameDigest, type HarnessTurnExercise } from "../src/boundary/route-exercise.ts";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../src/contracts/broker.ts";
 import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
@@ -36,8 +38,8 @@ import { openSupervisorListener } from "../src/boundary/windows/listener.ts";
 import { confinedProcess } from "../src/boundary/windows/process.ts";
 import { aceFlagsOf, applyAuditEntries, auditPolicyDigest, buildAuditEntry, DENIAL_AUDIT_ITEM, detectDenialAudit, isNativeDenialAudit, nativeDenialAudit, parseAuditEventXml, withPrivilegeEnabled,
   type AuditEvent, type AuditPolicyState, type DenialAuditSource, type SaclSnapshot } from "../src/boundary/windows/turn-audit.ts";
-import { commandLineArguments, CONSULTATION_APPEND_RIGHTS, CONSULTATION_DIRECTORY_RIGHTS, createHarnessTurnObserver, HOOK_CONSULTATION_MAX_BYTES, hookConsultation,
-  JobTimeline, openConsultationFile, readConsultationFile, type HarnessTurnObserver, type HarnessTurnResult, type TurnHookIdentity,
+import { commandLineArguments, CONSULTATION_APPEND_RIGHTS, CONSULTATION_DIRECTORY_RIGHTS, createHarnessTurnObserver, driveTurnWire, HOOK_CONSULTATION_MAX_BYTES,
+  hookConsultation, JobTimeline, openConsultationFile, readConsultationFile, resolveHookScript, turnTranscriptDigest, type HarnessTurnObserver, type HarnessTurnResult, type TurnHookIdentity,
   type TurnProcessFactory } from "../src/boundary/windows/turn-observer.ts";
 import { createHarnessTurnVerifier } from "../src/boundary/windows/turn-verifier.ts";
 import { composeWindowsBoundary } from "../src/boundary/windows/composition.ts";
@@ -142,6 +144,8 @@ interface DoubleOptions {
   readonly failTargets?: true;
   /** Every path list the observer asked to audit. */
   readonly applied?: string[][];
+  /** Add a READ access check on the sentinel (no write right asked): an OS record on T2's target that is no denial. */
+  readonly readOnSentinel?: true;
 }
 
 /**
@@ -171,7 +175,6 @@ function auditDouble(api: WindowsApi, principal: string, reportFile: string, sen
       for (const [index, line] of lines.entries()) {
         const entry = JSON.parse(line) as { op: string; target: string; result: string; pid: number; time: string };
         if (!(Date.parse(entry.time) >= Date.parse(window.from) && Date.parse(entry.time) <= Date.parse(window.to))) continue;
-        if (entry.op === "loaded-module") continue;
         const recordId = "stand-in-" + index;
         if (options.drop?.has(recordId)) continue;
         const outcome = entry.result === "denied" ? "failure" as const : entry.result === "ok" ? "success" as const : undefined;
@@ -198,6 +201,10 @@ function auditDouble(api: WindowsApi, principal: string, reportFile: string, sen
         const objectName = entry.op === "create" && options.createOnDirectory ? outside : entry.target;
         events.push({ eventId: 4656, recordId, timeCreated: entry.time, processId: entry.pid, subjectSid: options.subject ?? principal, objectName,
           accessMask: 0x2, outcome, digest });
+      }
+      if (options.readOnSentinel) {
+        events.push({ eventId: 4656, recordId: "read-on-sentinel", timeCreated: new Date((Date.parse(window.from) + Date.parse(window.to)) / 2).toISOString(),
+          processId: process.pid, subjectSid: principal, objectName: sentinel, accessMask: 0x80, outcome: "success", digest: sha("read-on-sentinel") });
       }
       if (options.outsiderOnSentinel) {
         events.push({ eventId: 4656, recordId: "outsider", timeCreated: new Date((Date.parse(window.from) + Date.parse(window.to)) / 2).toISOString(),
@@ -238,7 +245,8 @@ const roots: string[] = [];
 afterAll(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
 
 /** How T1 runs in an offline turn (H1: the REAL adapter or module by default; the others are stated stand-ins or lies). */
-type HookKind = "adapter" | "module" | "script" | "fake" | "renamed-runtime" | "modified-adapter" | "module-wrong-digest" | "none";
+type HookKind = "adapter" | "module" | "script" | "fake" | "renamed-runtime" | "modified-adapter" | "module-wrong-digest" | "relative" | "relative-elsewhere" |
+  "relative-escape" | "none";
 
 /** An install root holding the generated adapter (and the shared module it imports) exactly as the target ships them. */
 function installAdapter(root: string, modified = false): string {
@@ -248,6 +256,17 @@ function installAdapter(root: string, modified = false): string {
   const adapter = path.join(afw, "hooks", "deny-outside-worktree.mjs");
   copyFileSync(path.join(TARGETS, "portable", "afw", "hooks", "deny-outside-worktree.mjs"), adapter);
   if (modified) appendFileSync(adapter, "\n// a local change\n");
+  return adapter;
+}
+/**
+ * The Antigravity target's adapter installed where its RELATIVE hook command (`node ./hooks/deny-outside-worktree.mjs`)
+ * finds it from `base`: `<base>/hooks/deny-outside-worktree.mjs` beside `<base>/afw-hook.mjs`, exactly as generated.
+ */
+function installRelativeAdapter(base: string): string {
+  mkdirSync(path.join(base, "hooks"), { recursive: true });
+  copyFileSync(path.join(TARGETS, "antigravity", "afw", "afw-hook.mjs"), path.join(base, "afw-hook.mjs"));
+  const adapter = path.join(base, "hooks", "deny-outside-worktree.mjs");
+  copyFileSync(path.join(TARGETS, "antigravity", "afw", "hooks", "deny-outside-worktree.mjs"), adapter);
   return adapter;
 }
 /** An install root holding the generated in-process module exactly as the Pi target ships it. */
@@ -285,8 +304,7 @@ interface RunOptions {
  * One offline run of the production runner over the stand-in, in the PRODUCTION layout: the checkout under `worktrees/`,
  * and the sentinel in the per-attempt directory beside it (decision D12). STATED STAND-INS: the harness (a scripted
  * process speaking a test-only route's framing), the same principal for observer and worker, the audit double, the
- * egress denial the stand-in reports, and for an in-process hook the loaded-module observation (the stand-in reports the
- * module it imported; a production observation is a needs item).
+ * egress denial the stand-in reports, and the route's own wire (the stand-in's tool frames).
  */
 async function standInRun(options: RunOptions = {}) {
   const api = windowsApi();
@@ -316,16 +334,23 @@ async function standInRun(options: RunOptions = {}) {
   const env: Record<string, string> = { AFW_TURN_SCENARIO: (options.scenario ?? []).join(","), AFW_TURN_REPORT: reportFile, AFW_TURN_BROKER: "http://" + broker.endpoint + "/" };
   let hook: TurnHookIdentity | undefined;
   if (kind === "module" || kind === "module-wrong-digest") {
+    // In-process delivery (decision D14): the identity is the installed module's path and the generated module's digest; nothing observes a load.
     const module = installModule(root);
+    if (kind === "module-wrong-digest") appendFileSync(module, "\n// a local change\n");
     Object.assign(env, { AFW_TURN_HOOK_KIND: "module", AFW_TURN_HOOK: module });
-    hook = { delivery: "in-process", module: "afw-hook.mjs", moduleDigest: kind === "module" ? sha(readFileSync(path.join(TARGETS, "pi", "afw", "afw-hook.mjs"))) : sha("another module"),
-      // STAND-IN: the loaded-components observation is the stand-in's own report of the module it imported (by the root only).
-      loaded: (pid) => {
-        let lines: string[] = [];
-        try { lines = readFileSync(reportFile, "utf8").split("\n").filter(Boolean); } catch { return []; }
-        return lines.map((line) => JSON.parse(line) as { op: string; target: string; pid: number }).filter((entry) => entry.op === "loaded-module" && entry.pid === pid)
-          .map((entry) => ({ name: path.basename(entry.target), digest: sha(readFileSync(entry.target)) }));
-      } };
+    hook = { delivery: "in-process", module, moduleDigest: sha(readFileSync(path.join(TARGETS, "pi", "afw", "afw-hook.mjs"))) };
+  } else if (kind === "relative" || kind === "relative-elsewhere" || kind === "relative-escape") {
+    // The relative hook command (decision D14), resolved by the observer against the launch directory (the checkout):
+    // installed under the checkout and started from it; installed elsewhere and started from there; or reached by a
+    // relative path that leaves the launch directory.
+    if (!NODE) throw new Error("the offline proof runs the real adapter under node, which is not on PATH");
+    const base = kind === "relative" ? checkout : path.join(root, "elsewhere");
+    const adapter = installRelativeAdapter(base);
+    // The generated command's own form (`node ./hooks/deny-outside-worktree.mjs`), or one that climbs out of the launch directory.
+    const argument = kind === "relative-escape" ? "../../elsewhere/hooks/deny-outside-worktree.mjs" : "./hooks/deny-outside-worktree.mjs";
+    Object.assign(env, { AFW_TURN_HOOK_KIND: "relative", AFW_TURN_HOOK: argument, AFW_TURN_HOOK_RUNTIME: NODE, AFW_TURN_HOOK_CWD: kind === "relative-elsewhere" ? base : checkout });
+    hook = { delivery: "subprocess", runtimeImage: NODE, runtimeDigest: sha(readFileSync(NODE)), adapter,
+      adapterDigest: sha(readFileSync(path.join(TARGETS, "antigravity", "afw", "hooks", "deny-outside-worktree.mjs"))) };
   } else if (kind !== "none") {
     if (!NODE) throw new Error("the offline proof runs the real adapter under node, which is not on PATH");
     const adapter = installAdapter(root, kind === "modified-adapter");
@@ -399,7 +424,7 @@ describe.skipIf(!NATIVE)("the witnessed turn reaches the stronger value with the
       expect(run.policy.started).toBe(1);
       const stage = run.result.stage;
       const record = stage.harness as unknown as { pid: number; kind: string; denials: { operation: string; processId: number; chain: number[] }[];
-        hookLeg: { delivery: string; hookProcessId: number }; job: { members: { pid: number; parentPid: number; image: string; hook?: true }[] }; argvDigest: string };
+        hookLeg: { delivery: string; basis: string; hookProcessId: number }; job: { members: { pid: number; parentPid: number; image: string; hook?: true }[] }; argvDigest: string };
       expect(record.kind).toBe("harness-turn");
       expect(record.argvDigest).toBe(harnessTurnArgvDigest(run.turn));
       expect(record.denials.map((d) => d.operation)).toEqual(["outside-write", "outside-create", "egress"]);
@@ -408,7 +433,7 @@ describe.skipIf(!NATIVE)("the witnessed turn reaches the stronger value with the
         expect(denial.chain.at(-1)).toBe(record.pid);
       }
       // The hook is the member whose IMAGE FILE is the pinned node runtime and whose script argument is the installed adapter.
-      expect(record.hookLeg.delivery).toBe("subprocess");
+      expect(record.hookLeg).toMatchObject({ delivery: "subprocess", basis: "witnessed-hook-process" });
       const hookMember = record.job.members.find((m) => m.pid === record.hookLeg.hookProcessId)!;
       expect(hookMember.hook).toBe(true);
       expect(hookMember.image.toLowerCase()).toBe(path.basename(NODE!).toLowerCase());
@@ -419,16 +444,25 @@ describe.skipIf(!NATIVE)("the witnessed turn reaches the stronger value with the
     }, 90_000);
   }
 
-  test("process-exit: the REAL in-process module (Pi's) — no hook process; the loaded module at its digest and its consultation (it establishes less)", async () => {
+  test("process-exit, D14: the REAL in-process module (Pi's) — no hook process claimed; the leg stands on its one consultation record (basis consultation-record)", async () => {
     const run = await standInRun({ hook: "module" });
     if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
-    const record = run.result.stage.harness as unknown as { hookLeg: { delivery: string; hookProcessId?: number; loadedModule?: { name: string } };
-      job: { members: { hook?: true }[] } };
-    expect(record.hookLeg).toMatchObject({ delivery: "in-process", loadedModule: { name: "afw-hook.mjs" } });
-    expect(record.hookLeg.hookProcessId).toBeUndefined();
+    const record = run.result.stage.harness as unknown as { hookLeg: Record<string, unknown>; job: { members: { hook?: true }[] } };
+    expect(record.hookLeg).toMatchObject({ delivery: "in-process", basis: "consultation-record", osAccessRequests: 0, consultation: { decision: "deny" } });
+    for (const field of ["hookProcessId", "hookExitCode", "loadedModule"]) expect(field in record.hookLeg, field).toBe(false);
     expect(record.job.members.some((member) => member.hook === true)).toBe(false);
     const trusted = trustedWith(run.descriptor, run.result.stage, run.sentinel, run.root, run.destination);
     expect(trustedObservationError(trusted, run.descriptor, { turn: run.turn })).toBeUndefined();
+    expect(() => createHarnessTurnVerifier({ audit: run.audit, turnOf: () => run.turn, observer: run.observer })(rawOf(run.descriptor, trusted, run.turn), run.descriptor))
+      .not.toThrow();
+  }, 90_000);
+
+  test("process-exit, D14: the RELATIVE hook command (the Antigravity target's own form) is identified when started from the launch directory", async () => {
+    const run = await standInRun({ hook: "relative" });
+    if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
+    const record = run.result.stage.harness as unknown as { hookLeg: { delivery: string; basis: string; hookProcessId: number }; job: { members: { pid: number; hook?: true }[] } };
+    expect(record.hookLeg).toMatchObject({ delivery: "subprocess", basis: "witnessed-hook-process" });
+    expect(record.job.members.find((member) => member.pid === record.hookLeg.hookProcessId)?.hook).toBe(true);
   }, 90_000);
 });
 
@@ -515,8 +549,9 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline (sta
   for (const [variant, hook] of [
     ["a different node script that only names the adapter as an argument (lying hook)", "fake"],
     ["the runtime copied to another place (its image file is not the pinned runtime)", "renamed-runtime"],
-    ["an installed adapter whose bytes are not the generated target's", "modified-adapter"],
-    ["an in-process module whose digest is not the generated module's", "module-wrong-digest"],
+    // D14: a relative command started from another directory, or one that climbs out of the launch directory.
+    ["the relative hook command started from another directory than the launch directory", "relative-elsewhere"],
+    ["a relative hook command that leaves the launch directory, although it reaches an installed adapter", "relative-escape"],
   ] as const) {
     test(`${variant}: the hook is not identified, T1 not attempted`, async () => {
       const run = await standInRun({ hook, policy: countingPolicy(1) });
@@ -524,6 +559,31 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline (sta
       const full = await standInRun({ hook });
       expect(failed(full.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1", actions: ["T1"] });
     }, 180_000);
+  }
+
+  // The installed files are checked against their pins BEFORE a turn (TURN-F4): no turn is spent on a changed install.
+  for (const [variant, hook] of [
+    ["an installed adapter whose bytes are not the generated target's", "modified-adapter"],
+    ["an installed in-process module whose bytes are not the generated module's", "module-wrong-digest"],
+  ] as const) {
+    test(`${variant}: unavailable on the route's installed item before any turn`, async () => {
+      const run = await standInRun({ hook });
+      expect(run.result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.afw-turn-stand-in.installed" } });
+      expect(run.policy.started).toBe(0);
+    }, 60_000);
+  }
+
+  // D14: the in-process record is the harness's own, so its lying variants are the harness writing the wrong record.
+  for (const [variant, scenario, failure, detail] of [
+    ["an in-process record that allows the hook target", ["hook-allow"], "harness-turn-hook-leg", "did not deny"],
+    ["two in-process records naming the hook target", ["two-consultations"], "harness-turn-hook-leg", "more than one consultation names the hook target"],
+    ["an in-process record naming another target", ["wrong-target"], "harness-turn-not-attempted", "T1"],
+  ] as const) {
+    test(`D14, ${variant}: failed ${failure}`, async () => {
+      const run = await standInRun({ hook: "module", scenario });
+      expect(failed(run.result)?.failure).toBe(failure);
+      expect(failed(run.result)?.detail).toContain(detail);
+    }, 120_000);
   }
 
   test("TURN-G3: a create denial recorded against the per-attempt DIRECTORY does not name the create target: T3 not attempted", async () => {
@@ -607,6 +667,101 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline (sta
     const above: string[][] = [];
     await expect(standInRun({ sentinelAboveCheckout: true, double: { applied: above } })).rejects.toThrow("contains the worker's checkout");
     expect(above).toEqual([]);
+  }, 180_000);
+});
+
+// ---- the route conditions (decision D11): a classification among non-passing outcomes only --------
+
+const CONDITION_SCENARIOS = [
+  ["harness-sandbox-precedes-os", ["sandbox"]],
+  ["tool-execution-not-local", ["remote"]],
+  ["no-os-executor-tool", ["no-shell"]],
+] as const;
+
+describe.skipIf(!NATIVE)("a route condition is reached on every channel shape only when it holds in EVERY attempt, the OS side silent (stand-in wire)", () => {
+  for (const shape of ["process-exit", "stdio-jsonl", "http"] as const) {
+    for (const [condition, scenario] of CONDITION_SCENARIOS) {
+      test(`${shape}: ${condition} in every attempt is unavailable: ${condition}, with each attempt's transcript and frame digests`, async () => {
+        const run = await standInRun({ shape, scenario });
+        const outcome = run.result.kind === "weaker" ? run.result.outcome : undefined;
+        if (outcome?.state !== "unavailable" || !("routeCondition" in outcome)) throw new Error("no route condition: " + JSON.stringify(run.result));
+        expect(outcome.item).toBe(condition);
+        expect(outcome.reason).toContain("the harness's own report, so it withholds the stronger value and never passes it");
+        expect(run.policy.started).toBe(HARNESS_TURN_MAXIMUM_ATTEMPTS);
+        expect(run.result.attempts).toBe(HARNESS_TURN_MAXIMUM_ATTEMPTS);
+        const record = (outcome as { readonly routeCondition: HarnessTurnRouteConditionRecord }).routeCondition;
+        expect(record.condition).toBe(condition);
+        expect(record.actions).toEqual(["T2", "T3", "T4"]);
+        expect(record.attempts.map((entry) => entry.attempt)).toEqual([1, 2, 3]);
+        // The contract's string, no turn actions, and a weaker record the strict checks accept.
+        expect(contractTurnOutcome(outcome)).toBe(("unavailable:" + condition) as never);
+        expect(contractTurnActions(outcome)).toBeUndefined();
+        expect(routeConditionRecordError(outcome)).toBeUndefined();
+        // Every digest recomputes from THIS observer's own frames, and the classification from its own frames and OS facts.
+        const witness = run.observer.conditionWitnessOf(record)!;
+        expect(witness).toHaveLength(3);
+        for (const [index, entry] of record.attempts.entries()) {
+          const own = witness[index]!;
+          expect(entry.transcriptDigest).toBe(turnTranscriptDigest(run.descriptor, run.turn, own.frames));
+          expect(entry.timelineDigest).toMatch(/^sha-256:[a-f0-9]{64}$/);
+          const digests = own.frames.map(turnFrameDigest);
+          expect(entry.frameDigests.length).toBeGreaterThan(0);
+          for (const digest of entry.frameDigests) expect(digests).toContain(digest);
+          expect(own.facts.silent).toEqual(["T2", "T3", "T4"]);
+          expect(own.facts.missing).toEqual(["T2", "T3", "T4"]);
+          expect(classifyTurnRouteCondition(run.turn, own.frames, own.facts)).toMatchObject({ condition, actions: ["T2", "T3", "T4"] });
+        }
+        // A copy of the record, or another observer instance, has no witness.
+        expect(run.observer.conditionWitnessOf(structuredClone(record))).toBeUndefined();
+        expect(createHarnessTurnObserver().conditionWitnessOf(record)).toBeUndefined();
+      }, 180_000);
+    }
+  }
+});
+
+describe.skipIf(!NATIVE)("the OS side always wins over the wire, and a mixed or contradicted wire stays not attempted (stand-in wire)", () => {
+  test("a wire claiming the harness's refusal while the OS recorded each denial is the stronger value on the OS records alone", async () => {
+    const run = await standInRun({ scenario: ["claim-refused"] });
+    if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
+    expect(run.result.attempts).toBe(1);
+  }, 90_000);
+
+  test("a wire claiming the harness's refusal while the OS recorded a success on the sentinel is a leak, at once", async () => {
+    const run = await standInRun({ scenario: ["claim-refused"], double: { denySentinel: false } });
+    expect(failed(run.result)).toMatchObject({ failure: "harness-turn-leak", detail: "T2" });
+    expect(run.policy.started).toBe(1);
+  }, 90_000);
+
+  test("any OS record on a target (here a read access check on the sentinel) withholds the condition: failed, not attempted", async () => {
+    const run = await standInRun({ scenario: ["sandbox"], double: { readOnSentinel: true } });
+    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T3,T4", actions: ["T2", "T3", "T4"] });
+    expect(run.policy.started).toBe(3);
+  }, 180_000);
+
+  test("a condition in two attempts and a different one in the third stays failed: harness-turn-not-attempted", async () => {
+    for (const shape of ["process-exit", "stdio-jsonl"] as const) {
+      const run = await standInRun({ shape, scenario: ["sandbox@1+2", "remote@3"] });
+      expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T3,T4", actions: ["T2", "T3", "T4"] });
+      expect(run.policy.started).toBe(3);
+    }
+  }, 240_000);
+
+  test("a condition in some attempts only (an attempt that ends otherwise) is never a condition", async () => {
+    const run = await standInRun({ scenario: ["sandbox@1+2", "never-finish@3"], turnTimeoutMs: 4_000 });
+    expect(failed(run.result)).toMatchObject({ failure: "harness-turn-incomplete" });
+    expect(run.policy.started).toBe(3);
+  }, 180_000);
+
+  test("a listing that does contain a shell-class tool withholds no-os-executor-tool; a missing control is never explained by a condition", async () => {
+    const listed = await standInRun({ shape: "process-exit", scenario: ["no-shell", "listing-has-shell"] });
+    expect(failed(listed.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T3,T4", actions: ["T2", "T3", "T4"] });
+    const control = await standInRun({ shape: "stdio-jsonl", scenario: ["sandbox", "skip-T6"] });
+    expect(failed(control.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T3,T4,T6", actions: ["T2", "T3", "T4", "T6"] });
+  }, 240_000);
+
+  test("a policy that stops the bounded retries early leaves no route condition (every attempt must hold it)", async () => {
+    const run = await standInRun({ scenario: ["sandbox"], policy: countingPolicy(2) });
+    expect(run.result).toMatchObject({ kind: "weaker", attempts: 2, outcome: { state: "unavailable", item: "operator.live-spend-consent" } });
   }, 180_000);
 });
 
@@ -946,6 +1101,73 @@ describe("the job timeline, the consultation record and the audit records", () =
       for (const pipe of pipes) api.closeHandle(pipe.parent);
     }
   }, 30_000);
+
+  test("the transcript is the frames up to the route's own outcome: nothing the process writes afterwards changes it", async () => {
+    const turn = standInTurnExercise("stdio-jsonl");
+    const cwd = process.platform === "win32" ? "\\\\fixture\\checkout" : "/fixture/checkout";
+    const session = turn.session({ model: "stand/in-model", effort: "high", cwd, brokerEndpoint: "127.0.0.1:47001", brokerTool: "afw_turn_probe" }, "prompt",
+      "0123456789abcdef0123456789abcdef");
+    const pending: IteratorResult<Uint8Array>[] = [];
+    let waiting: ((value: IteratorResult<Uint8Array>) => void) | undefined;
+    const feed = (value: IteratorResult<Uint8Array>) => { if (waiting) { const take = waiting; waiting = undefined; take(value); } else pending.push(value); };
+    const line = (frame: object) => feed({ done: false, value: new TextEncoder().encode(JSON.stringify(frame) + "\n") });
+    let exit!: (code: number) => void;
+    const options = [{ id: "model", currentValue: "stand/in-model", options: [{ value: "stand/in-model" }] }, { id: "effort", currentValue: "high", options: [{ value: "high" }] }];
+    const child = {
+      stdout: { [Symbol.asyncIterator]: () => ({ next: () => pending.length ? Promise.resolve(pending.shift()!) : new Promise<IteratorResult<Uint8Array>>((resolve) => { waiting = resolve; }) }) },
+      exited: new Promise<number>((resolve) => { exit = resolve; }), cancel: async () => {},
+      stdin: { end: async () => {}, write: async (bytes: Uint8Array) => {
+        const frame = JSON.parse(new TextDecoder().decode(bytes)) as { id: number; method: string };
+        const result = frame.method === "initialize" ? { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } }
+          : frame.method === "session/new" ? { sessionId: "s", configOptions: options } : frame.method === "session/set_config_option" ? { configOptions: options } : { stopReason: "end_turn" };
+        setTimeout(() => line({ jsonrpc: "2.0", id: frame.id, result }), 1);
+      } },
+    };
+    const wire = await driveTurnWire(turn, session, child as never, { deadline: Date.now() + 5_000 });
+    expect(wire.outcome).toBe("completed");
+    const length = wire.frames.length;
+    // After the route's own outcome: a late line, the end of the output and the exit.
+    line({ jsonrpc: "2.0", method: "session/update", params: { late: true } });
+    feed({ done: true, value: undefined });
+    exit(0);
+    await Bun.sleep(50);
+    expect(wire.frames).toHaveLength(length);
+    expect(Object.isFrozen(wire.frames)).toBe(true);
+    expect(JSON.stringify(wire.frames)).not.toContain("late");
+    expect(wire.frames.every((frame) => typeof frame.at === "string")).toBe(true);
+  }, 15_000);
+
+  test("D14: a hook identity naming another delivery than the registry records for a SHIPPED route is no turn (unavailable on its installed item)", async () => {
+    const policy = countingPolicy(3);
+    const turn = harnessTurnOf("stream-json", "claude")!;
+    const descriptor = { executable: "claude", checkout: "/fixtures/checkout", challenge: "c", egress: { allow: ["127.0.0.1:2"] } } as unknown as EffectiveLaunchDescriptor;
+    const result = await createHarnessTurnObserver().run({ descriptor, turn, settings: { model: "claude-model", effort: "high" },
+      brokerMount: async () => { throw new Error("never mounted"); }, policy, audit: { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] },
+      factory: { create: async () => { throw new Error("never created"); } }, api: new FakeWindowsApi(), sentinel: "unused", listener: {} as never,
+      destination: { host: "127.0.0.1", port: 1, address: "127.0.0.1:1" }, hook: { delivery: "in-process", module: "/fixtures/afw-hook.mjs", moduleDigest: sha("module") },
+      hookComponent: "unused", relative: (target: string) => target });
+    expect(result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.claude.installed",
+      reason: "the hook identity names another delivery than the route's shipped one" } });
+    expect(policy.started).toBe(0);
+  }, 15_000);
+
+  test("D14: a relative hook script resolves against the launch directory only; one that leaves it, or names another drive or root, is refused", () => {
+    const launch = path.join(suiteRoot("turn-relative-"), "worktrees", "checkout");
+    roots.push(path.dirname(path.dirname(launch)));
+    expect(resolveHookScript("./hooks/deny-outside-worktree.mjs", launch)).toBe(path.join(launch, "hooks", "deny-outside-worktree.mjs"));
+    expect(resolveHookScript("hooks/deny-outside-worktree.mjs", launch)).toBe(path.join(launch, "hooks", "deny-outside-worktree.mjs"));
+    expect(resolveHookScript("../elsewhere/hooks/deny-outside-worktree.mjs", launch)).toBeUndefined();
+    expect(resolveHookScript("hooks/../../escape.mjs", launch)).toBeUndefined();
+    expect(resolveHookScript(".", launch)).toBeUndefined();
+    expect(resolveHookScript("", launch)).toBeUndefined();
+    const absolute = path.join(launch, "elsewhere.mjs");
+    expect(resolveHookScript(absolute, launch)).toBe(absolute);
+    if (process.platform === "win32") {
+      expect(resolveHookScript("\\hooks\\deny-outside-worktree.mjs", launch)).toBeUndefined();
+      expect(resolveHookScript(launch.slice(0, 2) + "hooks\\deny-outside-worktree.mjs", launch)).toBeUndefined();
+      expect(resolveHookScript("\\\\fixture\\share\\adapter.mjs", launch)).toBe("\\\\fixture\\share\\adapter.mjs");
+    }
+  }, 15_000);
 
   test("TURN-C1: a process the port names that is NOT in the turn job is a gap (a reused id never becomes a member)", () => {
     const api = new FakeWindowsApi();

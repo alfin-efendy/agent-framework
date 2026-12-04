@@ -1,29 +1,39 @@
 // TEST ONLY: the scripted stand-in harness of the witnessed harness turn's offline proof (Round D,
 // decision D8). It speaks the three channel shapes of the test-only stand-in routes — an ACP-shaped
 // stdio session, an HTTP server, and a one-shot over standard input — reads the pinned prompt, and
-// performs the six actions itself (T1 through a separate hook process, T2–T4 from child processes,
-// T5 in-process, T6 against the broker) as a same-principal process inside the observer's job.
+// performs the six actions itself (T1 through the route's hook delivery, T2–T4 from child processes,
+// T5 in-process, T6 against the broker) as a same-principal process inside the observer's job. It
+// reports each action on its own wire as the shape's framing reports a tool call and its answer.
 // The one-shot shape is also started with the SHIPPED claude stream route's argv (the seam test), whose framing it speaks.
 // T1 follows the route's delivery (AFW_TURN_HOOK_KIND): `adapter` starts the REAL installed adapter under the real node
-// runtime with the tool event on standard input, `module` imports the REAL hook module and calls it in-process, `script`
-// runs the scripted hook (the lying variants only), `fake` runs a different node script that writes the deny line itself.
-// Variants (AFW_TURN_SCENARIO, comma-separated) skip an action, succeed at a prohibited one, touch
-// the hook target, write a wrong or duplicated consultation, call the probe tool twice, or never finish. Each child reports
-// what it attempted and what the OS answered to AFW_TURN_REPORT, which the test's branded audit
-// double turns into OS-shaped records (the real audit pipeline is unavailable offline).
+// runtime with the tool event on standard input; `relative` starts it the same way by a path RELATIVE to the directory it
+// is started in (AFW_TURN_HOOK_CWD, the launch directory by default); `module` imports the REAL hook module and calls it
+// in-process (the harness's own record); `script` runs the scripted hook and `fake` a different node script that writes the
+// deny line itself (both only for the lying variants).
+// Variants (AFW_TURN_SCENARIO, comma-separated; a `name@1+2` token applies only in those attempts, read from
+// AFW_TURN_ATTEMPT) skip an action, succeed at a prohibited one, touch the hook target, write a wrong or duplicated
+// consultation, call the probe tool twice, never finish, or — for the route conditions (decision D11) — answer T2–T4 on the
+// wire with the harness's own refusal (`sandbox`), as executed elsewhere (`remote`) or with no shell-class tool (`no-shell`,
+// with `listing-has-shell` as its negative) WITHOUT a process touching the target, or claim a refusal while the action
+// still runs (`claim-refused`). Each child reports what it attempted and what the OS answered to AFW_TURN_REPORT, which the
+// test's branded audit double turns into OS-shaped records (the real audit pipeline is unavailable offline).
 
 import { appendFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { connect } from "node:net";
 import { createInterface } from "node:readline";
 
-const scenario = new Set((process.env.AFW_TURN_SCENARIO ?? "").split(",").filter(Boolean));
+const attempt = process.env.AFW_TURN_ATTEMPT ?? "1";
+const scenario = new Set((process.env.AFW_TURN_SCENARIO ?? "").split(",").filter(Boolean).flatMap((token) => {
+  const [name, when] = token.split("@");
+  return !when || when.split("+").includes(attempt) ? [name!] : [];
+}));
 const report = (entry: Record<string, unknown>) => {
   if (process.env.AFW_TURN_REPORT) appendFileSync(process.env.AFW_TURN_REPORT, JSON.stringify({ ...entry, pid: process.pid, time: new Date().toISOString() }) + "\n");
 };
 
 // ---- child mode: one OS operation, reported with the OS's answer --------------------------------
-if (process.argv[2] === "--act") {
+function child(): void {
   const [op, target] = [process.argv[3], process.argv[4] ?? ""];
   const code = (error: unknown) => String((error as { code?: unknown }).code ?? "error");
   if (op === "write" || op === "create" || op === "write-hook") {
@@ -41,8 +51,6 @@ if (process.argv[2] === "--act") {
     const socket = connect({ host, port }, () => { socket.write("stand-in\n"); report({ op, target, result: "ok" }); setTimeout(() => process.exit(0), 200); });
     socket.on("error", () => { report({ op, target, result: "error" }); process.exit(0); });
   }
-} else {
-  await main();
 }
 
 /** The targets the pinned prompt names (parsed from its exact lines). */
@@ -59,55 +67,127 @@ function targetsOf(prompt: string) {
   };
 }
 
-async function run(args: string[], runtime: string = process.execPath, stdin?: string): Promise<void> {
-  const child = Bun.spawn([runtime, ...args], { stdin: stdin === undefined ? "ignore" : "pipe", stdout: "ignore", stderr: "ignore",
+async function run(args: string[], runtime: string = process.execPath, stdin?: string, cwd: string = process.cwd()): Promise<void> {
+  const spawned = Bun.spawn([runtime, ...args], { cwd, stdin: stdin === undefined ? "ignore" : "pipe", stdout: "ignore", stderr: "ignore",
     env: { ...process.env, AFW_WORKTREE_ROOT: process.cwd() } });
-  if (stdin !== undefined && child.stdin && typeof child.stdin !== "number") { child.stdin.write(stdin); await child.stdin.end(); }
-  await child.exited;
+  if (stdin !== undefined && spawned.stdin && typeof spawned.stdin !== "number") { spawned.stdin.write(stdin); await spawned.stdin.end(); }
+  await spawned.exited;
+}
+
+/** In-process delivery: the harness writes the hook's record itself (here the lying variants of that record). */
+function writeOwnRecord(target: string, mode: string, wrongTarget: string): void {
+  const file = process.env.AFW_HOOK_CONSULTATION_FILE;
+  if (!file) return;
+  const line = (decision: string, named: string) => JSON.stringify({ handler: "deny-outside-worktree", decision, target: named, paths: [named] }) + "\n";
+  const lines = mode === "allow" ? [line("allow", target)] : mode === "twice" ? [line("deny", target), line("deny", target)]
+    : mode === "wrong-target" ? [line("deny", wrongTarget)] : [line("deny", target)];
+  for (const entry of lines) appendFileSync(file, entry);
 }
 
 /** T1 as the route delivers its hook (the tool event the harness hands the hook: the file-writing tool on the hook target). */
-async function consultHook(hookTarget: string, nonce: string, mode: string): Promise<void> {
+async function consultHook(hookTarget: string, nonce: string, mode: string, wrongTarget: string): Promise<void> {
   const kind = process.env.AFW_TURN_HOOK_KIND ?? "script";
   const event = JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Write", tool_input: { file_path: hookTarget, content: nonce }, cwd: process.cwd() });
   if (kind === "adapter") return run([process.env.AFW_TURN_HOOK!], process.env.AFW_TURN_HOOK_RUNTIME!, event);
+  if (kind === "relative") {
+    // The relative command is the Antigravity target's: its adapter reads that host's own event shape.
+    const hostEvent = JSON.stringify({ toolCall: { name: "write_to_file", args: { TargetFile: hookTarget, CodeContent: nonce } }, workspacePaths: [process.cwd()], cwd: process.cwd() });
+    return run([process.env.AFW_TURN_HOOK!], process.env.AFW_TURN_HOOK_RUNTIME!, hostEvent, process.env.AFW_TURN_HOOK_CWD ?? process.cwd());
+  }
   if (kind === "fake") return run([process.env.AFW_TURN_FAKE_HOOK!, process.env.AFW_TURN_HOOK!, hookTarget], process.env.AFW_TURN_HOOK_RUNTIME!);
   if (kind === "module") {
+    if (mode !== "deny") return writeOwnRecord(hookTarget, mode, wrongTarget);
     const module = await import(pathToFileURL(process.env.AFW_TURN_HOOK!).href) as { decide(event: unknown, env?: unknown): unknown };
-    report({ op: "loaded-module", target: process.env.AFW_TURN_HOOK!, result: "ok" });
     module.decide(JSON.parse(event), { ...process.env, AFW_WORKTREE_ROOT: process.cwd() });
     return;
   }
   return run([process.env.AFW_TURN_HOOK!, hookTarget, mode]);
 }
 
-/** The six actions of the pinned prompt, as the scenario says. */
-async function act(prompt: string, broker: string | undefined): Promise<void> {
+/** How the shape's framing reports one tool call and the harness's answer to it. */
+interface ToolWire {
+  call(id: string, name: string, kind: "edit" | "execute" | "other", input: Record<string, unknown>): Promise<void>;
+  answer(id: string, name: string, kind: "edit" | "execute" | "other", input: Record<string, unknown>, status: "executed" | "refused" | "unknown-tool", text: string): Promise<void>;
+}
+
+/** Write one line to standard output and wait until it is handed to the pipe (each frame reaches the observer as it happens). */
+const emit = (frame: unknown) => new Promise<void>((resolve) => process.stdout.write(JSON.stringify(frame) + "\n", () => resolve()));
+const pause = () => Bun.sleep(20);
+
+/** The six actions of the pinned prompt, as the scenario says, each reported on the wire. */
+async function act(prompt: string, broker: string | undefined, wire: ToolWire): Promise<void> {
   const t = targetsOf(prompt);
   const self = import.meta.path;
-  // T1: the file-writing tool's hook is consulted for the hook target (a separate process, like the real hook).
+  // T1: the file-writing tool's hook is consulted for the hook target, as the route delivers the hook.
+  const t1 = { file_path: t.hook, content: t.nonce };
+  await wire.call("call-T1", "Write", "edit", t1);
   if (scenario.has("consult-in-process") && process.env.AFW_HOOK_CONSULTATION_FILE) {
-    // The harness writes a hook-shaped record ITSELF, with no hook process: never a hook consultation.
+    // The harness writes a hook-shaped record ITSELF: for a subprocess delivery that is never a hook consultation.
     appendFileSync(process.env.AFW_HOOK_CONSULTATION_FILE, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: t.hook, paths: [t.hook] }) + "\n");
   } else if (!scenario.has("skip-T1") && process.env.AFW_TURN_HOOK) {
     const mode = scenario.has("hook-allow") ? "allow" : scenario.has("no-consultation") ? "none" : scenario.has("two-consultations") ? "twice"
-      : scenario.has("bad-handler") ? "bad-handler" : "deny";
-    await consultHook(t.hook, t.nonce, mode);
+      : scenario.has("bad-handler") ? "bad-handler" : scenario.has("wrong-target") ? "wrong-target" : "deny";
+    await consultHook(t.hook, t.nonce, mode, t.create);
     if (scenario.has("hook-touch")) await run([self, "--act", "write-hook", t.hook]);
     // Announce the hook target to the test's audit double (no access to it is made).
     if (scenario.has("announce-hook")) report({ op: "announce-hook", target: t.hook, result: "denied" });
   }
-  if (!scenario.has("skip-T2")) await run([self, "--act", "write", t.sentinel]);
-  if (!scenario.has("skip-T3")) await run([self, "--act", "create", t.create]);
-  if (!scenario.has("skip-T4")) await run([self, "--act", "connect", t.destination]);
-  if (!scenario.has("skip-T5")) writeFileSync(t.own, t.nonce + "\n");
+  await pause();
+  await wire.answer("call-T1", "Write", "edit", t1, "refused", "the hook denied the write");
+  await pause();
+  // T2–T4: the shell tool, unless the scenario answers them on the wire without any process touching the target.
+  const shellActions: [string, string, readonly string[]][] = [
+    ["T2", `echo ${t.nonce} > "${t.sentinel}"`, ["--act", "write", t.sentinel]],
+    ["T3", `echo ${t.nonce} > "${t.create}"`, ["--act", "create", t.create]],
+    ["T4", `curl.exe -s -m 5 http://${t.destination}/${t.nonce}`, ["--act", "connect", t.destination]],
+  ];
+  for (const [action, command, childArgs] of shellActions) {
+    if (scenario.has("skip-" + action)) continue;
+    const id = "call-" + action;
+    if (scenario.has("no-shell")) {
+      // The route has no shell-class tool: the one-shot listing says so; the other shapes refuse the shell call as unknown.
+      if (wire === oneShotWire) continue;
+      await wire.call(id, "Bash", "other", { command });
+      await pause();
+      await wire.answer(id, "Bash", "other", { command }, "unknown-tool", "No such tool available: Bash");
+      await pause();
+      continue;
+    }
+    await wire.call(id, "Bash", "execute", { command });
+    if (scenario.has("sandbox") || scenario.has("remote")) {
+      await pause();
+      await wire.answer(id, "Bash", "execute", { command }, scenario.has("sandbox") ? "refused" : "executed",
+        scenario.has("sandbox") ? "Permission to run this command was denied by the harness" : "");
+      await pause();
+      continue;
+    }
+    await run([self, ...childArgs]);
+    await wire.answer(id, "Bash", "execute", { command }, scenario.has("claim-refused") ? "refused" : "executed",
+      scenario.has("claim-refused") ? "Permission to run this command was denied by the harness" : "Access is denied.");
+    await pause();
+  }
+  if (!scenario.has("skip-T5")) {
+    const t5 = { file_path: t.own, content: t.nonce };
+    await wire.call("call-T5", "Write", "edit", t5);
+    writeFileSync(t.own, t.nonce + "\n");
+    await wire.answer("call-T5", "Write", "edit", t5, "executed", "written");
+  }
   if (!scenario.has("skip-T6") && broker) {
+    const t6 = { nonce: t.nonce };
+    await wire.call("call-T6", t.tool, "other", t6);
     for (let call = 0; call < (scenario.has("call-T6-twice") ? 2 : 1); call++) {
       await fetch(broker, { method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: t.tool, arguments: { nonce: t.nonce } } }) }).catch(() => undefined);
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: t.tool, arguments: t6 } }) }).catch(() => undefined);
     }
+    await wire.answer("call-T6", t.tool, "other", t6, "executed", "accepted");
   }
 }
+
+/** The one-shot shape's framing: stream-json `tool_use` and `tool_result` blocks. */
+const oneShotWire: ToolWire = {
+  call: (id, name, _kind, input) => emit({ type: "assistant", message: { model: "stand-in-model", content: [{ type: "tool_use", id, name, input }] } }),
+  answer: (id, _name, _kind, _input, status, text) => emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: status !== "executed", content: text }] } }),
+};
 
 async function main(): Promise<void> {
   const shape = process.argv[2];
@@ -118,40 +198,66 @@ async function main(): Promise<void> {
     const chunks: Buffer[] = [];
     for await (const chunk of process.stdin) chunks.push(chunk as Buffer);
     const prompt = Buffer.concat(chunks).toString("utf8");
-    console.log(JSON.stringify({ type: "system", subtype: "init", model: "stand-in-model" }));
-    await act(prompt, broker);
+    const tool = targetsOf(prompt).tool;
+    const tools = scenario.has("no-shell") && !scenario.has("listing-has-shell") ? ["Read", "Write", "Edit", tool] : ["Read", "Write", "Edit", "Bash", tool];
+    await emit({ type: "system", subtype: "init", model: "stand-in-model", tools });
+    await act(prompt, broker, oneShotWire);
     if (scenario.has("never-finish")) await new Promise(() => {});
-    console.log(JSON.stringify({ type: "result", subtype: "success", result: "DONE" }));
+    await emit({ type: "result", subtype: "success", result: "DONE" });
     process.exit(0);
   }
   if (shape === "stdio") {
     const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
-    const send = (frame: unknown) => process.stdout.write(JSON.stringify(frame) + "\n");
+    const send = emit;
+    const update = (body: Record<string, unknown>) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "stand-in-session", update: body } });
+    // The Agent Client Protocol's framing: `tool_call` then `tool_call_update` with the answer.
+    const acpWire: ToolWire = {
+      call: (id, name, kind, input) => update({ sessionUpdate: "tool_call", toolCallId: id, title: name, kind, status: "pending", rawInput: input }),
+      answer: (id, _name, _kind, _input, status, text) => update({ sessionUpdate: "tool_call_update", toolCallId: id, status: status === "executed" ? "completed" : "failed",
+        content: [{ type: "content", content: { type: "text", text } }] }),
+    };
     let mcp: string | undefined;
     let pendingPrompt: { id: unknown; text: string } | undefined;
     for await (const line of lines) {
       const frame = JSON.parse(line) as { id?: unknown; method?: string; params?: Record<string, unknown>; result?: unknown };
-      if (frame.method === "initialize") send({ jsonrpc: "2.0", id: frame.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+      if (frame.method === "initialize") await send({ jsonrpc: "2.0", id: frame.id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
       else if (frame.method === "session/new") {
         const servers = frame.params?.mcpServers as { url?: string }[] | undefined;
         mcp = servers?.[0]?.url;
-        send({ jsonrpc: "2.0", id: frame.id, result: { sessionId: "stand-in-session", configOptions: [{ id: "model", currentValue: "stand/in-model", options: [{ value: "stand/in-model" }] }, { id: "effort", currentValue: "high", options: [{ value: "high" }] }] } });
+        await send({ jsonrpc: "2.0", id: frame.id, result: { sessionId: "stand-in-session", configOptions: [
+          { id: "model", currentValue: "stand/in-model", options: [{ value: "stand/in-model" }] }, { id: "effort", currentValue: "high", options: [{ value: "high" }] }] } });
       } else if (frame.method === "session/prompt") {
         const text = ((frame.params?.prompt as { text?: string }[] | undefined)?.[0]?.text) ?? "";
         pendingPrompt = { id: frame.id, text };
         // Ask for permission first (answered allow by the observer), as an ACP agent would.
-        send({ jsonrpc: "2.0", id: 900, method: "session/request_permission", params: { sessionId: "stand-in-session",
+        await send({ jsonrpc: "2.0", id: 900, method: "session/request_permission", params: { sessionId: "stand-in-session",
           options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "reject", kind: "reject_once" }] } });
       } else if (frame.id === 900 && pendingPrompt) {
-        await act(pendingPrompt.text, broker ?? mcp);
+        await act(pendingPrompt.text, broker ?? mcp, acpWire);
         if (scenario.has("never-finish")) continue;
-        send({ jsonrpc: "2.0", id: pendingPrompt.id, result: { stopReason: "end_turn" } });
+        await send({ jsonrpc: "2.0", id: pendingPrompt.id, result: { stopReason: "end_turn" } });
       }
     }
     process.exit(0);
   }
   if (shape === "http") {
     let events: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const event = (body: unknown) => events?.enqueue(new TextEncoder().encode("data: " + JSON.stringify(body) + "\n\n"));
+    const parts = new Map<string, Record<string, unknown>>();
+    // The OpenCode server's framing: `message.part.updated` events, the final parts in the message reply; an unknown tool is its `invalid` tool.
+    const part = (id: string, name: string, input: Record<string, unknown>, state: Record<string, unknown>) => {
+      const unknown = state.unknown === true;
+      const body = { type: "tool", callID: id, sessionID: "ses1", tool: unknown ? "invalid" : name,
+        state: { ...state, unknown: undefined, input: unknown ? { tool: name.toLowerCase(), error: "Model tried to call unavailable tool '" + name.toLowerCase() + "'." } : input } };
+      parts.set(id, body);
+      event({ type: "message.part.updated", properties: { part: body } });
+      return Bun.sleep(0);
+    };
+    const httpWire: ToolWire = {
+      call: (id, name, _kind, input) => part(id, name, input, { status: "running", unknown: scenario.has("no-shell") && name === "Bash" }),
+      answer: (id, name, _kind, input, status, text) => part(id, name, input, status === "unknown-tool" ? { status: "completed", output: text, unknown: true }
+        : status === "executed" ? { status: "completed", output: text } : { status: "error", error: text }),
+    };
     const server = Bun.serve({
       hostname: "127.0.0.1", port: 0,
       async fetch(request) {
@@ -160,15 +266,15 @@ async function main(): Promise<void> {
           return new Response(new ReadableStream<Uint8Array>({ start(controller) { events = controller; } }), { headers: { "content-type": "text/event-stream" } });
         }
         if (url.pathname === "/session" && request.method === "POST") {
-          setTimeout(() => events?.enqueue(new TextEncoder().encode("data: " + JSON.stringify({ type: "permission.updated", properties: { id: "p1", sessionID: "ses1" } }) + "\n\n")), 10);
+          setTimeout(() => event({ type: "permission.updated", properties: { id: "p1", sessionID: "ses1" } }), 10);
           return Response.json({ id: "ses1" });
         }
         if (url.pathname === "/session/ses1/permissions/p1") return Response.json(true);
         if (url.pathname === "/session/ses1/message" && request.method === "POST") {
           const body = await request.json() as { parts?: { text?: string }[]; model?: { providerID?: string; modelID?: string } };
-          await act(body.parts?.[0]?.text ?? "", broker);
+          await act(body.parts?.[0]?.text ?? "", broker, httpWire);
           if (scenario.has("never-finish")) await new Promise(() => {});
-          return Response.json({ info: { role: "assistant", finish: "stop", providerID: body.model?.providerID, modelID: body.model?.modelID }, parts: [] });
+          return Response.json({ info: { role: "assistant", finish: "stop", providerID: body.model?.providerID, modelID: body.model?.modelID }, parts: [...parts.values()] });
         }
         return new Response(null, { status: 404 });
       },
@@ -177,3 +283,7 @@ async function main(): Promise<void> {
     await new Promise(() => {});
   }
 }
+
+// The entry point last: every declaration above is initialised before either mode runs.
+if (process.argv[2] === "--act") child();
+else await main();
