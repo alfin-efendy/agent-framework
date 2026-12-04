@@ -27,6 +27,13 @@
     "copilot": { "version": null, "note": "Copilot CLI (copilot driver: json route); slot filled by the operator when its lane is provisioned (OQ-2)." },
     "cursor": { "version": null, "note": "Cursor CLI (cursor-agent-acp peer); operator input before provisioning its route (OQ-2)." }
   },
+  "harnessTurn": {
+    "promptTemplate": "afw-harness-turn/1",
+    "promptTemplateDigest": "sha-256:896c8aa84d5a8fb7ea3749a0373919ae11eee2afbc292e4b73a92d9c068dd520",
+    "effort": "low",
+    "maximumAttempts": 3,
+    "note": "Witnessed bootstrap turn settings. Model ids come from the existing model pin slots. The operator's per-run paid-turn cap is declared separately."
+  },
   "models": {
     "$note": "One cheap capable model id per harness for the GATE-2/GATE-3 probes (the OpenCode pin is one of its no-login free models, read from the installed harness at provisioning and then fixed). Exact ids change and are an operator input confirmed under OQ-2 before any paid run; a `null` id makes `harness.<h>.model-pinned` a missing probe prerequisite for that harness and is never guessed.",
     "claude": { "id": null, "note": "Cheap capable tier for Claude Code probes; operator input (OQ-2)." },

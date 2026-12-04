@@ -70,6 +70,47 @@ test("W67C-005 derives a harness-turn prerequisite at each declared selection th
   }
 });
 
+test("Round D derives audit only on harness legs and distinguishes failed turns from withheld selections", async () => {
+  const contract = await import("../src/index.ts");
+  const turn = "probe.harness-turn";
+  const audit = "os.denial-audit";
+  const consent = "operator.live-spend-consent";
+  const failure = "failed:harness-turn-not-attempted";
+  const route = (probeId: string, harness: Gate3ExercisedRoute["harness"], family: ModelFamily,
+    turnOutcome: Gate3ExercisedRoute["turnOutcome"]): Gate3ExercisedRoute =>
+    ({ probeId, harness, model: probeId, family, turnOutcome: turnOutcome!, driver: "codex-exec",
+      route: "app-server", digest: evidenceDigest(probeId) });
+  const first = route("first", "codex", "openai", failure);
+  const second = route("second", "claude", "anthropic", "unavailable:operator.live-spend-consent");
+  const context = (auditPresent: boolean, ...routes: Gate3ExercisedRoute[]): Gate3EvidenceContext => ({
+    revision: "fixture", declaredHarnesses: ["codex", "claude"], familyResolution: true,
+    exercised: new Map(routes.map(entry => [entry.probeId, entry])),
+    detection: new Map<string, boolean>([
+      ...contract.RUNNER_PROVISIONING_ITEMS.map(item => [item, true] as const), [audit, auditPresent], [consent, true],
+    ]),
+  });
+  expect(contract.gate3SelectionPrerequisites("writers-two-harnesses", context(false, first, second))).toEqual([audit, turn]);
+  for (const name of ["git-admin-denied", "cross-run-denials"]) {
+    expect(contract.gate3SelectionPrerequisites(name, context(false, first, second))).toEqual([]);
+    expect(contract.isApplicablePrerequisite("GATE-3", name, audit)).toBe(false);
+  }
+  expect(contract.isApplicablePrerequisite("GATE-2", "probe:codex-exec/app-server", audit)).toBe(false);
+  expect(contract.gate3TurnFailure("writers-two-harnesses", context(true, first, second))).toBeUndefined();
+  expect(contract.gate3TurnFailure("narrowed-grant-os-denial", context(true, first))).toBe(failure);
+  expect(contract.gate3TurnFailure("narrowed-grant-os-denial", context(false, first))).toBeUndefined();
+  expect(contract.gate3TurnFailure("narrowed-grant-os-denial", context(true, first, {
+    ...second, harnessWorkerDenials: true,
+  }))).toBeUndefined();
+  expect(contract.gate3SelectionPrerequisites("cross-model-live", context(true, {
+    ...first, harnessWorkerDenials: true,
+  }, second))).toEqual([consent, turn]);
+  expect(contract.gate3SelectionPrerequisites("cross-model-live", context(true, {
+    ...first, harnessWorkerDenials: true,
+  }, {
+    ...first, probeId: "third", model: "third", harnessWorkerDenials: true,
+  }, { ...second, turnOutcome: "unavailable:no-os-executor-tool" }))).toEqual([turn]);
+});
+
 test("CONTRACT-M3 peer checkout reads validate and are required for two opted-in workers", () => {
   const probe = clone(probeGood) as Report;
   const dimension = probe.dimensions.executionBoundary;
@@ -839,8 +880,18 @@ describe("an exercised GATE-2 route needs an observed boundary, the production b
       expect(validate("probe-report", attempt.probe).ok).toBe(false);
     }
     const forged = relabel("harness-turn", true);
+    expect(validate("probe-report", forged.probe).ok).toBe(false);
+    expect(gate2ExercisedError(forged.probe, forged.record as never, d => forged.issuances.get(d))).toContain("v2 turn summary");
+  });
+
+  test("Round D a re-digested turn summary still has to match the launcher seal", () => {
+    const forged = genuinePair("codex-exec", "app-server", "codex", (probe, record) => {
+      probe.bootstrap.harnessStage.turn.timelineDigest = evidenceDigest("substituted timeline");
+      record.executionBoundary = clone(probe.dimensions.executionBoundary.value);
+    });
     expect(validate("probe-report", forged.probe).ok).toBe(true);
-    expect(gate2ExercisedError(forged.probe, forged.record as never, d => forged.issuances.get(d))).toContain("differ from the launcher observation");
+    expect(gate2ExercisedError(forged.probe, forged.record as never, digest => forged.issuances.get(digest)))
+      .toContain("differ from the launcher observation");
   });
   test("a re-digested, correctly linked pair with the boundary downgraded and the bootstrap removed is rejected", () => {
     const downgrade = (probe: Report, record: Report) => {

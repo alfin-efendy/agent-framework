@@ -7,12 +7,12 @@ import type { ProbeReport, Receipt, Subject } from "./generated/probe-report.ts"
 import { isRunId } from "./ipc.ts";
 import {
   aggregateOutcome, canonicalPrerequisites, checkRouteList, CODEX_PORTABLE_INSTALL_ROUTE, codexDecisionRefOf, CONDITIONAL_INVENTORY, declaredItems,
-  DEFERRED_INVENTORY, deriveDriverState, detectedMissing, fixtureLeg, formatPrerequisiteReason, gate3EvidenceContextOf, gate3EvidenceErrors,
-  gate3PrerequisiteAdmissible, gate3SelectionPrerequisites, HARNESS_TURN_PREREQUISITE, INVENTORY_LEG, isApplicablePrerequisite,
-  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf, osConfinementControlsOf, osControlChallengeOf,
+  DEFERRED_INVENTORY, deriveDriverState, detectedMissing, disqualifiesHarnessTurnRoute, fixtureLeg, formatPrerequisiteReason, gate3EvidenceContextOf, gate3EvidenceErrors,
+  gate3PrerequisiteAdmissible, gate3TurnSpendWithheld, gate3TurnWithholdingError, HARNESS_TURN_PREREQUISITE, INVENTORY_LEG, isApplicablePrerequisite,
+  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isHarnessTurnOutcome, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf, osConfinementControlsOf, osControlChallengeOf,
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS, PHASE1_INVENTORY_ITEMS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
-  routeMissingItems, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
+  routeMissingItems, RUNNER_PROVISIONING_ITEMS, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
   controlObservationOf, controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, requiresHarnessTurn, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, gitAdminTrialTargetMatches, OS_CROSS_RUN_PAIRED_ACTIONS, osCrossRunReceiptBodiesDigestOf,
   isWindowsCreationTokenFacts, ownerRunStoreGrantDigest, verifiesRunStoreAccess, windowsWorkerTokenPolicyError,
@@ -51,10 +51,20 @@ function checkHarnessStage(report: Exercised, boundary: Extract<Exercised["dimen
   "missing completed harness-stage transcript for the pinned image in its job");
   if (stage.denialPerformer === "harness-worker") {
     check(stage.kind === "harness-turn" && boundary.limitation === undefined, "harness-worker denials require a completed harness-turn transcript");
+    const turn = stage.turn;
+    check(turn && [turn.promptDigest, turn.timelineDigest, turn.denialsDigest, turn.auditPolicyDigest].every(isRealDigest) &&
+      stage.turnOutcome === undefined && stage.turnPrerequisite === undefined, "harness-worker denials require the v2 turn summary");
+    check(turn.modelObserved === undefined || (typeof turn.modelObserved === "string" && turn.modelObserved.trim() !== ""),
+      "the turn's wire-observed model must be a nonempty model id");
   } else {
     check(stage.denialPerformer === "probe-program" && (stage.kind === "protocol-handshake" || stage.kind === "diagnostic") &&
       boundary.limitation === PROBE_PROGRAM_BOUNDARY_LIMITATION,
       "probe-program denials require the exact execution boundary limitation");
+    check(stage.turn === undefined && (stage.turnOutcome === undefined ||
+      (isHarnessTurnOutcome(stage.turnOutcome) && stage.turnPrerequisite === HARNESS_TURN_PREREQUISITE)),
+      "probe-program denials may carry only a closed turn outcome with its turn prerequisite");
+    check(stage.turnOutcome === undefined || !disqualifiesHarnessTurnRoute(stage.turnOutcome),
+      "the observed harness turn failure disqualifies the route: " + stage.turnOutcome);
   }
 }
 
@@ -467,12 +477,14 @@ export function reportRouteInventory(report: Pick<Phase1Report, "revision" | "dr
 /** The GATE-3 evidence context of a report: its exercised routes and its bound declaration. */
 function reportGate3Context(report: Pick<Phase1Report, "revision" | "drivers">, snapshot: ProvisioningSnapshot,
   modelFamilies?: Phase1RunnerTuple["modelFamilies"], probes?: readonly ProbeReport[]): Gate3EvidenceContext {
-  const harnessTurns = new Set(probes?.filter(hasHarnessWorkerDenials).map(probe => probe.probeId));
+  const byId = new Map(probes?.map(probe => [probe.probeId, probe]));
   return gate3EvidenceContextOf({
     revision: report.revision,
     declaration: snapshot.declaration,
+    detection: snapshot.detection,
     ...(modelFamilies ? { modelFamilies } : {}),
-    ...(probes ? { harnessWorkerDenials: probeId => harnessTurns.has(probeId) } : {}),
+    ...(probes ? { harnessWorkerDenials: probeId => hasHarnessWorkerDenials(byId.get(probeId)),
+      turnOutcome: probeId => harnessTurnOutcomeOf(byId.get(probeId)) } : {}),
     routes: PHASE1_DRIVER_IDS.flatMap(id => routesOf(report, id)).filter(
       route => route.outcome === "exercised" && probeLegOf(route, snapshot, true).outcome === "pass",
     ),
@@ -520,8 +532,9 @@ function checkGateLegs(report: Omit<Phase1Report, "independentVerification">, sn
       check(!leg.name.startsWith("inventory-conformance:"), "the inventory conformance binding belongs in inventoryConformanceDigest");
       check(!leg.prerequisites || isCanonicalPrerequisiteList(leg.prerequisites), gate.id + " leg " + leg.name + " lists prerequisites out of canonical order");
       if (leg.outcome !== "unsupported") continue;
-      if (!structuralOnly && gate.id === "GATE-3" && gate3SelectionPrerequisites(leg.name, context).includes(HARNESS_TURN_PREREQUISITE)) {
-        check(leg.prerequisites?.some(id => id === HARNESS_TURN_PREREQUISITE), leg.name + " must be withheld on " + HARNESS_TURN_PREREQUISITE);
+      if (!structuralOnly && gate.id === "GATE-3") {
+        const defect = gate3TurnWithholdingError(leg.name, leg.prerequisites ?? [], context);
+        check(!defect, defect ?? "");
       }
       for (const id of leg.prerequisites as readonly ProvisioningItemId[]) {
         if (isGate3DerivedPrerequisite(id)) {
@@ -535,8 +548,10 @@ function checkGateLegs(report: Omit<Phase1Report, "independentVerification">, sn
           : isApplicablePrerequisite(gate.id, leg.name, id, routeOfProbeLeg.get(leg.name));
         check(applicable, gate.id + " leg " + leg.name + " is withheld on " + id + ", which is not applicable to it" +
           (gate.id === "GATE-3" && isApplicablePrerequisite("GATE-3", leg.name, id) ? " (its declared, exercised selection is available)" : ""));
-        check(missing.has(id), gate.id + " leg " + leg.name + " is withheld on " + id + ", which detection did not find missing");
-        check(!declared.has(id), gate.id + " leg " + leg.name + " is withheld on the declared item " + id + " (a regression is a failure)");
+        const capped = gate.id === "GATE-3" && requiresHarnessTurn(leg.name) && id === "operator.live-spend-consent" &&
+          (structuralOnly ? leg.prerequisites?.includes(HARNESS_TURN_PREREQUISITE) === true : gate3TurnSpendWithheld(leg.name, context));
+        check(capped || missing.has(id), gate.id + " leg " + leg.name + " is withheld on " + id + ", which detection did not find missing");
+        check(capped || !declared.has(id), gate.id + " leg " + leg.name + " is withheld on the declared item " + id + " (a regression is a failure)");
       }
     }
     for (const required of REQUIRED_LEGS[gate.id]) {
@@ -607,7 +622,7 @@ function checkDriverInventory(report: Phase1Report, snapshot: ProvisioningSnapsh
   const runner = runnerProvisioningLegOf(snapshot);
   check(matchesRule(legOf(gate2, RUNNER_PROVISIONING_LEG), runner),
     "the runner-provisioning leg is not what the bound detection yields (" + runner.outcome + ")");
-  const osMissing = [...missing].some(item => item.startsWith("os."));
+  const osMissing = RUNNER_PROVISIONING_ITEMS.some(item => missing.has(item));
   if (gate2.outcome === "pass") {
     for (const id of PHASE1_DRIVER_IDS) {
       const state = report.drivers[id].probe.state;
@@ -817,12 +832,17 @@ export function gate2ExercisedError(probe: ProbeReport, record?: CapabilityRecor
 }
 
 /** Classify a verified probe for harness-dependent GATE-3 legs. */
-export function hasHarnessWorkerDenials(probe: ProbeReport): boolean {
-  if (probe.outcome !== "exercised") return false;
-  const stage = probe.bootstrap?.harnessStage;
+export function hasHarnessWorkerDenials(probe: ProbeReport | undefined): boolean {
+  if (probe?.outcome !== "exercised") return false;
   const boundary = probe.dimensions.executionBoundary;
-  return boundary.state === "observed" && "harnessStage" in boundary.value && boundary.value.limitation === undefined &&
-    stage?.kind === "harness-turn" && stage.denialPerformer === "harness-worker";
+  if (boundary.state !== "observed" || probe.bootstrap?.harnessStage?.denialPerformer !== "harness-worker") return false;
+  try { checkHarnessStage(probe, boundary.value); return true; }
+  catch { return false; }
+}
+
+/** Read the weaker stage's outcome after verifying the probe and its launcher issuance. */
+export function harnessTurnOutcomeOf(probe: ProbeReport | undefined) {
+  return probe?.outcome === "exercised" ? probe.bootstrap?.harnessStage?.turnOutcome : undefined;
 }
 
 /** The GATE-2 evidence bundle verified at finalize. */

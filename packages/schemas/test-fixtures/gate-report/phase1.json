@@ -1,6 +1,6 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:a9fbb484f6de27a185c302b7bf60c6fba5569ab7a1d2e53c85d88d8c13d1f2ac",
+  "evidenceDigest": "sha-256:8f4965c7f9cc27078a5461bd8da993d4174efb62d20405109da69a3e29c1cf5a",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
@@ -76,8 +76,8 @@
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:a9fbb484f6de27a185c302b7bf60c6fba5569ab7a1d2e53c85d88d8c13d1f2ac",
-    "receiptDigest": "sha-256:35b5171d2b394552680754bf3124442e20a2724f6c55103f20724385cb7979da"
+    "boundEvidenceDigest": "sha-256:8f4965c7f9cc27078a5461bd8da993d4174efb62d20405109da69a3e29c1cf5a",
+    "receiptDigest": "sha-256:9f402aca55084f7d8bfccafc1caf3f9088f1433242fd0ce2dce6d00690826234"
   },
   "phase": "phase-1",
   "gates": [
@@ -2031,6 +2031,10 @@
       },
       {
         "id": "os.issuance-store-protected",
+        "present": true
+      },
+      {
+        "id": "os.denial-audit",
         "present": true
       },
       {

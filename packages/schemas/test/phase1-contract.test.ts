@@ -16,6 +16,7 @@ import {
   REQUIRED_REAL_LEGS, validate, validateGateReportCandidate, validateGateReportCandidateShape, verifyDriverInventoryEvidence,
   probeLegOf, probeLegAdmissible, checkRouteList, routeSubject, routeHarness, declaredRegressions, ROUTE_NAME_PATTERN,
   routeRequiredItems, routeMissingItems,
+  HARNESS_TURN_FAILURE_REASONS, HARNESS_TURN_ROUTE_CONDITIONS, isHarnessTurnOutcome, RUNNER_PROVISIONING_ITEMS, TURN_PROVISIONING_ITEMS,
   type ProvisioningItemId, type ProbeLegRoute, type ProvisioningSnapshot, type RouteEntry, type LegRecord, type HarnessId,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
@@ -369,6 +370,23 @@ describe("the vocabulary constants and the schema enums are one source", () => {
     expect(schema.$defs.phase1.properties.drivers.required).toEqual([...PHASE1_DRIVER_IDS]);
     expect(schema.$defs.inventoryItem.properties.name.enum).toEqual([...PHASE1_INVENTORY_ITEMS]);
     expect(schema.$defs.phase1Verification.allOf.length).toBe(MODEL_FAMILIES.length);
+  });
+  test("Round D the turn vocabulary is closed and denial auditing is outside runner provisioning", () => {
+    const capability = loadSchema("capability-record") as { $defs: Record<string, any> };
+    expect(TURN_PROVISIONING_ITEMS).toEqual(["os.denial-audit"]);
+    expect(RUNNER_PROVISIONING_ITEMS).not.toContain("os.denial-audit" as never);
+    expect(capability.$defs.harnessTurnOutcome.enum).toEqual([
+      ...PROVISIONING_ITEM_IDS.map(item => "not-requested:" + item),
+      ...PROVISIONING_ITEM_IDS.map(item => "unavailable:" + item),
+      ...HARNESS_TURN_ROUTE_CONDITIONS.map(condition => "unavailable:" + condition),
+      ...HARNESS_TURN_FAILURE_REASONS.map(reason => "failed:" + reason),
+    ]);
+    expect(capability.$defs.harnessTurnOutcome.enum.every(isHarnessTurnOutcome)).toBe(true);
+    for (const value of ["failed:unknown", "unavailable:some-route", "not-requested:no-os-executor-tool", "unavailable:probe.harness-turn"]) {
+      expect(isHarnessTurnOutcome(value)).toBe(false);
+    }
+    expect(parseProvisioningDeclaration('{"harnessTurnCap":0}').harnessTurnCap).toBe(0);
+    expect(() => parseProvisioningDeclaration('{"harnessTurnCap":1.5}')).toThrow("nonnegative whole number");
   });
   test("the Phase-1 required arrays are snapshotted (loosening fails this test)", () => {
     const d = schema.$defs;

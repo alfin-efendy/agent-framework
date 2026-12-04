@@ -12,6 +12,7 @@ import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evi
   type ConfinementRecord, type OsControlConfinementRecord, type SupervisorHandlerRequest } from "@afw/schemas";
 import type { Grant, HarnessToolsRegistry, IpcRequestEnvelope } from "@afw/schemas";
 import * as workflow from "@afw/workflow";
+import type { EffectiveLaunchDescriptor } from "../src/boundary/os-launcher.ts";
 import {
   MAX_NESTING_DEPTH,
   PER_TREE_AGENT_CAP,
@@ -82,6 +83,32 @@ import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { registryRoot, RunRegistry } from "../src/contracts/run-registry.ts";
 
 const registryTest = process.platform === "win32" || process.platform === "linux" ? test : test.skip;
+test("Round D the turn policy requires audit and explicit consent with a valid cap, and charges every paid start", () => {
+  const paid = { route: "app-server", executable: "codex" } as EffectiveLaunchDescriptor;
+  const free = { route: "opencode-free-model", executable: "opencode" } as EffectiveLaunchDescriptor;
+  const consent = "operator.live-spend-consent";
+  const declaration = { harnesses: [], items: [consent] } as const;
+  const create = workflow.createHarnessTurnPolicy;
+  expect(create(declaration, false).begin(free)).toMatchObject({ permitted: false, prerequisite: "os.denial-audit" });
+  expect(create({ ...declaration, items: [], harnessTurnCap: 2 }, true).begin(paid))
+    .toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("consent") });
+  for (const cap of [undefined, -1, 0.5, Number.POSITIVE_INFINITY]) {
+    expect(create(cap === undefined ? declaration : { ...declaration, harnessTurnCap: cap }, true).begin(paid))
+      .toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("no harness-turn cap declared") });
+  }
+  expect(create({ ...declaration, harnessTurnCap: 0 }, true).begin(paid))
+    .toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("cap reached") });
+  expect(create({ items: [], harnesses: [] }, true).begin(free)).toEqual({ permitted: true });
+  const budget = create({ ...declaration, harnessTurnCap: 2 }, true);
+  expect(budget.begin(free)).toEqual({ permitted: true });
+  expect(budget.begin(paid)).toEqual({ permitted: true });
+  expect(budget.begin(free)).toEqual({ permitted: true });
+  expect(budget.begin(paid)).toEqual({ permitted: true });
+  expect(budget.begin(paid)).toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("cap reached") });
+  expect(budget.begin(free)).toEqual({ permitted: true });
+  expect(budget.begin({ ...free, executable: "codex" })).toMatchObject({ permitted: false, prerequisite: consent });
+});
+
 test("the workflow barrel verifies broker observer provenance and refuses a lookalike or a sibling broker", () => {
   const owner = { workerId: "fixture-worker", runId: "fixture-run", stepId: "fixture-step", attemptId: "fixture-attempt", grant: readOnlyGrant() };
   let observer!: BrokerRefusalObserver;
@@ -1412,6 +1439,41 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     const { independentVerification: _review, ...candidate } = report;
     expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
   });
+  test.each([
+    ["failed:harness-turn-not-attempted", [HARNESS_TURN_PREREQUISITE], "fail"],
+    ["unavailable:no-os-executor-tool", [HARNESS_TURN_PREREQUISITE], "unsupported"],
+    ["unavailable:operator.live-spend-consent", ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE], "unsupported"],
+  ] as const)("Round D applies sealed outcome %s in aggregation, candidate verification, bundle verification and finalize",
+    (turnOutcome, prerequisites, expected) => {
+      const { report, context, candidateEvidence, bundle, inventory, issuanceOf, runner } =
+        standaloneFixture({ staged: true, turnOutcome });
+      const kind = "real";
+      const legs = gate3Of(report).map<Phase1Leg>(leg => requiresHarnessTurn(leg.name)
+        ? { name: leg.name, kind, outcome: "unsupported" as const, prerequisites: [...prerequisites], reason: formatPrerequisiteReason(prerequisites) }
+        : leg);
+      const aggregate = aggregatePhase1("GATE-3", legs, undefined, context);
+      expect(aggregate.outcome).toBe(expected);
+      expect(aggregate.legs.find(leg => leg.name === "cross-run-denials")?.outcome).toBe("pass");
+      const asCandidate = (outcome: "unsupported" | "fail", rows: readonly Phase1Leg[]) => {
+        const { independentVerification: _verification, evidenceDigest: _previous, ...body } = report;
+        const payload = { ...body, aggregateUnsupported: outcome === "unsupported", gates: body.gates.map((gate: Fixture) =>
+          gate.id === "GATE-3" ? { ...gate, outcome, legs: rows, reason: "harness turn selection" } : gate) };
+        return { ...payload, evidenceDigest: evidenceDigest(payload) };
+      };
+      const verifyBundle = (candidate: ReturnType<typeof asCandidate>) => verifyLegEvidence({
+        ...candidate, independentVerification: { ...report.independentVerification, boundEvidenceDigest: candidate.evidenceDigest },
+      } as never, bundle, candidateEvidence.gate3Artifacts.verifiers, issuanceOf, inventory, runner, candidateEvidence.provisioning);
+      const candidate = asCandidate(expected, aggregate.legs);
+      expect(formatErrors(validateGateReportCandidate(candidate, candidateEvidence).errors)).toBe("no errors");
+      expect(() => verifyBundle(candidate)).not.toThrow();
+      expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: expected === "fail" ? 1 : 3 });
+      if (expected === "fail") {
+        const laundered = asCandidate("unsupported", legs);
+        expect(formatErrors(validateGateReportCandidate(laundered, candidateEvidence).errors)).toContain(turnOutcome);
+        expect(() => verifyBundle(laundered)).toThrow(turnOutcome);
+        expect(phase1GateExit(laundered, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+      }
+    });
   test("standalone GATE-3 reads a detached artifact and rejects a recording body under a production reference", () => {
     const { report, context } = standaloneFixture();
     const legs = gate3Of(report);

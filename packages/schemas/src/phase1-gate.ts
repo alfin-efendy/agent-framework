@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJson, evidenceDigest, isEvidenceDigest } from "./digest.ts";
 import type { Bootstrap, ProbeReport, Receipt } from "./generated/probe-report.ts";
-import type { WorkerControls } from "./generated/capability-record.ts";
+import type { HarnessTurnOutcome, WorkerControls } from "./generated/capability-record.ts";
 
 type Subject = ProbeReport["subject"];
 
@@ -91,6 +91,18 @@ export const RUNNER_PROVISIONING_ITEMS = [
   "os.issuance-store-protected",
 ] as const;
 
+/** Native provisioning used only by witnessed turns and harness-dependent GATE-3 legs. */
+export const TURN_PROVISIONING_ITEMS = ["os.denial-audit"] as const;
+
+export const HARNESS_TURN_ROUTE_CONDITIONS = [
+  "harness-sandbox-precedes-os", "tool-execution-not-local", "no-os-executor-tool",
+] as const;
+
+export const HARNESS_TURN_FAILURE_REASONS = [
+  "harness-turn-not-attempted", "harness-turn-leak", "harness-turn-unattributed", "harness-turn-mismatch",
+  "harness-turn-hook-leg", "harness-turn-incomplete", "harness-turn-broker-control-unavailable",
+] as const;
+
 /** The per-harness item suffixes, in canonical order. `auth` maps to `auth-required`. */
 export const HARNESS_ITEM_SUFFIXES = ["installed", "version-pinned", "model-pinned", "auth"] as const;
 export type HarnessItemSuffix = typeof HARNESS_ITEM_SUFFIXES[number];
@@ -129,12 +141,13 @@ export function harnessItems(harness: HarnessId): readonly HarnessProvisioningIt
 }
 
 /**
- * The CLOSED provisioning vocabulary, in canonical order (runner, per-harness in
+ * The CLOSED provisioning vocabulary, in canonical order (runner, turn, per-harness in
  * harness order, route, operator). An `unsupported` reason outside this set is
  * reclassified as a failure, so "honest unsupported" can never hide a code gap.
  */
 export const PROVISIONING_ITEM_IDS = Object.freeze([
   ...RUNNER_PROVISIONING_ITEMS,
+  ...TURN_PROVISIONING_ITEMS,
   ...HARNESS_IDS.flatMap((harness) => harnessItems(harness)),
   ...ROUTE_PROVISIONING_ITEMS,
   ...OPERATOR_PROVISIONING_ITEMS,
@@ -142,6 +155,7 @@ export const PROVISIONING_ITEM_IDS = Object.freeze([
 
 export type ProvisioningItemId =
   | typeof RUNNER_PROVISIONING_ITEMS[number]
+  | typeof TURN_PROVISIONING_ITEMS[number]
   | HarnessProvisioningItem
   | typeof ROUTE_PROVISIONING_ITEMS[number]
   | typeof OPERATOR_PROVISIONING_ITEMS[number]
@@ -152,6 +166,22 @@ const PROVISIONING_ORDER = new Map<string, number>([...PROVISIONING_ITEM_IDS, ..
 /** True only for an id in the closed provisioning vocabulary. */
 export function isProvisioningItemId(value: unknown): value is ProvisioningItemId {
   return typeof value === "string" && PROVISIONING_ORDER.has(value);
+}
+
+/** Only the closed route conditions and provisioning items can explain withholding a turn. */
+export function isHarnessTurnOutcome(value: unknown): value is HarnessTurnOutcome {
+  if (typeof value !== "string") return false;
+  const [state, detail, extra] = value.split(":");
+  if (extra !== undefined || detail === undefined) return false;
+  if (state === "failed") return HARNESS_TURN_FAILURE_REASONS.some(reason => reason === detail);
+  if (state === "unavailable" && HARNESS_TURN_ROUTE_CONDITIONS.some(reason => reason === detail)) return true;
+  return (state === "not-requested" || state === "unavailable") && isProvisioningItemId(detail) && !isGate3DerivedPrerequisite(detail);
+}
+
+/** These observed failures disqualify the entire route, including its probe-program result. */
+export function disqualifiesHarnessTurnRoute(outcome: HarnessTurnOutcome): boolean {
+  return outcome === "failed:harness-turn-leak" || outcome === "failed:harness-turn-unattributed" ||
+    outcome === "failed:harness-turn-mismatch" || outcome === "failed:harness-turn-hook-leg";
 }
 
 /** Sort and de-duplicate vocabulary ids into canonical order (throws on an unknown id). */
@@ -197,6 +227,8 @@ export interface ProvisioningDeclaration {
   readonly items: readonly ProvisioningItemId[];
   /** The harnesses declared provisioned; each implies its four `harness.<h>.*` items. */
   readonly harnesses: readonly HarnessId[];
+  /** Maximum paid harness turns this run may start, including retries. */
+  readonly harnessTurnCap?: number;
 }
 
 /** The empty declaration (nothing declared): the default when the file is absent. */
@@ -215,7 +247,7 @@ export function parseProvisioningDeclaration(text: string): ProvisioningDeclarat
   }
   const record = value as Record<string, unknown>;
   for (const key of Object.keys(record)) {
-    if (key !== "items" && key !== "harnesses") throw new Error(`unknown provisioning declaration key: ${key}`);
+    if (key !== "items" && key !== "harnesses" && key !== "harnessTurnCap") throw new Error(`unknown provisioning declaration key: ${key}`);
   }
   const list = (key: "items" | "harnesses"): string[] => {
     const raw = record[key];
@@ -227,6 +259,10 @@ export function parseProvisioningDeclaration(text: string): ProvisioningDeclarat
     return raw as string[];
   };
   const items = list("items");
+  const cap = record.harnessTurnCap;
+  if (cap !== undefined && (typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < 0)) {
+    throw new Error("the harness-turn cap must be a nonnegative whole number");
+  }
   if (items.includes(DISTINCT_MODEL_FAMILIES)) throw new Error("the model-family selection is derived, not provisioned");
   if (items.includes(HARNESS_TURN_PREREQUISITE)) throw new Error("the harness-turn prerequisite is derived, not provisioned");
   const harnesses = list("harnesses");
@@ -236,6 +272,7 @@ export function parseProvisioningDeclaration(text: string): ProvisioningDeclarat
   return Object.freeze({
     items: Object.freeze(canonicalPrerequisites(items)),
     harnesses: Object.freeze(HARNESS_IDS.filter((harness) => harnesses.includes(harness))),
+    ...(cap !== undefined && { harnessTurnCap: cap }),
   });
 }
 
@@ -767,6 +804,7 @@ export function isApplicablePrerequisite(
   const key = gate === "GATE-2" && legName.startsWith("probe:") ? "GATE-2/probe:" : `${gate}/${legName}`;
   if (id === DISTINCT_MODEL_FAMILIES) return gate === "GATE-3" && CROSS_MODEL_LEGS.includes(legName);
   if (id === HARNESS_TURN_PREREQUISITE) return gate === "GATE-3" && requiresHarnessTurn(legName);
+  if (id === "os.denial-audit") return gate === "GATE-3" && requiresHarnessTurn(legName);
   const classes = own(PREREQUISITE_APPLICABILITY, key);
   if (!classes) return false;
   const driver = route && isPhase1DriverId(route.driver) ? route.driver : undefined;
@@ -829,9 +867,12 @@ export const SNAPSHOT_REQUIRED_ITEMS: readonly ProvisioningItemId[] = PROVISIONI
 
 /** Bind a detection report and a declaration into a snapshot (canonical order, no remediation). */
 export function provisioningSnapshotOf(report: ProvisioningReport, declaration: ProvisioningDeclaration): ProvisioningSnapshot {
-  const merged = mergeProvisioningReports(report);
+  const missingTurnChecks = TURN_PROVISIONING_ITEMS.filter(id => !report.checks.some(check => check.id === id))
+    .map(id => ({ id, present: false }));
+  const merged = mergeProvisioningReports(report, { checks: missingTurnChecks });
   return {
-    declaration: { items: canonicalPrerequisites(declaration.items), harnesses: HARNESS_IDS.filter((h) => declaration.harnesses.includes(h)) },
+    declaration: { items: canonicalPrerequisites(declaration.items), harnesses: HARNESS_IDS.filter((h) => declaration.harnesses.includes(h)),
+      ...(declaration.harnessTurnCap !== undefined && { harnessTurnCap: declaration.harnessTurnCap }) },
     detection: merged.checks.map((check) => ({ id: check.id, present: check.present })),
   };
 }
@@ -841,6 +882,8 @@ export function provisioningSnapshotError(snapshot: ProvisioningSnapshot): strin
   const ids = snapshot.detection.map((d) => d.id);
   if (ids.length === 0 || !isCanonicalPrerequisiteList(ids)) return "the detection snapshot is not unique and in canonical vocabulary order";
   const declared = snapshot.declaration.items;
+  const cap = snapshot.declaration.harnessTurnCap;
+  if (cap !== undefined && (!Number.isSafeInteger(cap) || cap < 0)) return "the harness-turn cap must be a nonnegative whole number";
   if (ids.includes(DISTINCT_MODEL_FAMILIES) || declared.includes(DISTINCT_MODEL_FAMILIES)) return "the model-family selection is derived, not provisioned";
   if (ids.includes(HARNESS_TURN_PREREQUISITE) || declared.includes(HARNESS_TURN_PREREQUISITE)) return "the harness-turn prerequisite is derived, not provisioned";
   if (declared.length > 0 && !isCanonicalPrerequisiteList(declared)) return "the declared items are not unique and in canonical order";
@@ -866,7 +909,8 @@ export function detectedMissing(snapshot: ProvisioningSnapshot): ProvisioningIte
  * the missing runner items.
  */
 export function runnerProvisioningLegOf(snapshot: ProvisioningSnapshot): LegRecord {
-  const missing = detectedMissing(snapshot).filter((id) => id.startsWith("os."));
+  const absent = new Set(detectedMissing(snapshot));
+  const missing = RUNNER_PROVISIONING_ITEMS.filter(id => absent.has(id));
   if (missing.length === 0) return { name: RUNNER_PROVISIONING_LEG, kind: "real", outcome: "pass" };
   const regressions = declaredRegressions(missing, snapshot.declaration);
   if (regressions.length > 0) {
@@ -1215,6 +1259,8 @@ export interface Gate3ExercisedRoute {
   readonly family?: ModelFamily;
   /** True only when the verified probe includes witnessed harness-worker denials. */
   readonly harnessWorkerDenials?: boolean;
+  /** Outcome sealed into the weaker stage of the verified probe. */
+  readonly turnOutcome?: HarnessTurnOutcome;
 }
 
 export interface ObservedModelFamilyResolver {
@@ -1226,6 +1272,7 @@ export interface Gate3EvidenceContext {
   readonly revision: string;
   readonly declaredHarnesses: readonly HarnessId[];
   readonly familyResolution?: true;
+  readonly detection?: ReadonlyMap<string, boolean>;
   /** The VERIFIED exercised GATE-2 routes, by probe id. */
   readonly exercised: ReadonlyMap<string, Gate3ExercisedRoute>;
 }
@@ -1240,6 +1287,8 @@ export function gate3EvidenceContextOf(input: {
   readonly declaration: ProvisioningDeclaration;
   readonly modelFamilies?: ObservedModelFamilyResolver | undefined;
   readonly harnessWorkerDenials?: (probeId: string) => boolean;
+  readonly turnOutcome?: (probeId: string) => HarnessTurnOutcome | undefined;
+  readonly detection?: ProvisioningSnapshot["detection"];
   readonly routes: Iterable<{
     readonly route: string; readonly probeId: string; readonly digest: string; readonly outcome: string;
     readonly subject: { readonly driver: string; readonly model: string };
@@ -1252,11 +1301,14 @@ export function gate3EvidenceContextOf(input: {
     const harness = pinKeyOf(driver, route.route);
     if (!harness) continue;
     const family = input.modelFamilies?.familyOfObservedModel(route.subject.model);
+    const turnOutcome = input.turnOutcome?.(route.probeId);
     exercised.set(route.probeId, { driver, route: route.route, probeId: route.probeId, digest: route.digest, harness,
       model: route.subject.model, ...(isModelFamily(family) ? { family } : {}),
-      ...(input.harnessWorkerDenials ? { harnessWorkerDenials: input.harnessWorkerDenials(route.probeId) } : {}) });
+      ...(input.harnessWorkerDenials ? { harnessWorkerDenials: input.harnessWorkerDenials(route.probeId) } : {}),
+      ...(isHarnessTurnOutcome(turnOutcome) && { turnOutcome }) });
   }
   return { revision: input.revision, declaredHarnesses: [...input.declaration.harnesses], exercised,
+    ...(input.detection && { detection: new Map(input.detection.map(item => [item.id, item.present])) }),
     ...(input.modelFamilies ? { familyResolution: true } : {}) };
 }
 
@@ -1300,6 +1352,79 @@ function selectionAvailable(legName: string, selection: Gate3Selection): boolean
   return legName !== "narrowed-grant-os-denial" || selection.confinedRoute;
 }
 
+/** A named turn failure can complete the otherwise available selection on a provisioned runner. */
+export function gate3TurnFailure(legName: string, context: Gate3EvidenceContext): HarnessTurnOutcome | undefined {
+  if (!requiresHarnessTurn(legName) || selectionAvailable(legName, gate3SelectionOf(context)) ||
+      !context.detection || [...RUNNER_PROVISIONING_ITEMS, ...TURN_PROVISIONING_ITEMS, "operator.live-spend-consent"]
+        .some(item => context.detection?.get(item) !== true)) return undefined;
+  for (const selection of turnSelections(legName, context,
+    route => route.harnessWorkerDenials === true || route.turnOutcome?.startsWith("failed:") === true)) {
+    const failure = selection.find(route => route.turnOutcome?.startsWith("failed:"))?.turnOutcome;
+    if (failure) return failure;
+  }
+}
+
+function* turnSelections(legName: string, context: Gate3EvidenceContext, eligible: (route: Gate3ExercisedRoute) => boolean) {
+  const routes = [...context.exercised.values()].filter(route => context.declaredHarnesses.includes(route.harness) && eligible(route));
+  for (const [index, first] of routes.entries()) {
+    if (legName === "narrowed-grant-os-denial") yield [first];
+    else for (const second of routes.slice(index + 1)) {
+      if (WRITER_LEGS.includes(legName) && first.harness !== second.harness ||
+          CROSS_MODEL_LEGS.includes(legName) && first.family && second.family && first.family !== second.family && first.model !== second.model) {
+        yield [first, second];
+      }
+    }
+  }
+}
+
+const TURN_SPEND_UNAVAILABLE = "unavailable:operator.live-spend-consent";
+
+/** The cap is per-run. A sealed policy refusal can withhold a turn even with consent detected. */
+export function gate3TurnSpendWithheld(legName: string, context: Gate3EvidenceContext): boolean {
+  return turnOutcomeSelection(legName, context)?.spendWithheld === true;
+}
+
+function turnOutcomeSelection(legName: string, context: Gate3EvidenceContext):
+  { readonly items: readonly ProvisioningItemId[]; readonly spendWithheld: boolean } | undefined {
+  if (!requiresHarnessTurn(legName) || selectionAvailable(legName, gate3SelectionOf(context))) return undefined;
+  const itemsFor = (route: Gate3ExercisedRoute): ProvisioningItemId[] | undefined => {
+    if (route.harnessWorkerDenials === true) return [];
+    const outcome = route.turnOutcome;
+    if (!outcome || outcome.startsWith("failed:")) return undefined;
+    const item = outcome.slice(outcome.indexOf(":") + 1);
+    if (!isProvisioningItemId(item)) return [];
+    if (!isApplicablePrerequisite("GATE-2", "probe:" + route.route, item,
+      { driver: route.driver, route: route.route, subjectHarness: route.harness }) && item !== "os.denial-audit") return undefined;
+    return context.detection?.get(item) === false || outcome === TURN_SPEND_UNAVAILABLE ? [item] : undefined;
+  };
+  let best: ReturnType<typeof turnOutcomeSelection>;
+  for (const selection of turnSelections(legName, context, route => itemsFor(route) !== undefined)) {
+    const items = canonicalPrerequisites(selection.flatMap(route => itemsFor(route)!));
+    if (best === undefined || items.length < best.items.length) {
+      best = { items, spendWithheld: selection.some(route => route.turnOutcome === TURN_SPEND_UNAVAILABLE) };
+    }
+  }
+  return best;
+}
+
+/** Check the same turn withholding rule in aggregation and linked report verification. */
+export function gate3TurnWithholdingError(legName: string, items: readonly string[], context: Gate3EvidenceContext): string | undefined {
+  const failure = gate3TurnFailure(legName, context);
+  if (failure) return legName + " requires a witnessed harness turn: " + failure;
+  const derived = gate3SelectionPrerequisites(legName, context);
+  for (const id of [...TURN_PROVISIONING_ITEMS, HARNESS_TURN_PREREQUISITE] as const) {
+    if (derived.includes(id) && !items.includes(id)) return legName + " must be withheld on " + id;
+  }
+  const turnItems = turnOutcomeSelection(legName, context)?.items;
+  if (turnItems) {
+    const allowance = new Set<string>([...derived, ...RUNNER_PROVISIONING_ITEMS.filter(item => context.detection?.get(item) === false),
+      ...(context.detection?.get("operator.live-spend-consent") === false ? ["operator.live-spend-consent"] : [])]);
+    if (turnItems.some(item => !items.includes(item)) || items.some(item => !allowance.has(item))) {
+      return legName + " must name the exact prerequisites of its verified turn selection";
+    }
+  }
+}
+
 /**
  * Whether `id` may withhold the GATE-3 leg `legName` given the context: applicable to
  * the leg (`isApplicablePrerequisite`) AND, for a harness item or operator provisioning,
@@ -1307,6 +1432,7 @@ function selectionAvailable(legName: string, selection: Gate3Selection): boolean
  * harness never withholds a leg whose declared, exercised selection exists.
  */
 export function gate3PrerequisiteAdmissible(legName: string, id: ProvisioningItemId, context: Gate3EvidenceContext): boolean {
+  if (turnOutcomeSelection(legName, context)?.items.includes(id)) return true;
   if (!isApplicablePrerequisite("GATE-3", legName, id)) return false;
   if (isGate3DerivedPrerequisite(id)) return gate3SelectionPrerequisites(legName, context).includes(id);
   const selection = gate3Selection(context, false);
@@ -1319,8 +1445,13 @@ export function gate3PrerequisiteAdmissible(legName: string, id: ProvisioningIte
 export function gate3SelectionPrerequisites(legName: string, context: Gate3EvidenceContext): ProvisioningItemId[] {
   if (!requiresHarnessTurn(legName)) return [];
   const ids: ProvisioningItemId[] = [];
+  if (context.detection && context.detection.get("os.denial-audit") !== true) ids.push("os.denial-audit");
   const strong = gate3SelectionOf(context);
-  if (CROSS_MODEL_LEGS.includes(legName)) {
+  const withheld = turnOutcomeSelection(legName, context);
+  if (withheld) {
+    // The selected routes already meet the leg's harness or family pairing rule.
+    ids.push(HARNESS_TURN_PREREQUISITE, ...withheld.items);
+  } else if (CROSS_MODEL_LEGS.includes(legName)) {
     const verifiedModels = new Set([...context.exercised.values()]
       .filter(route => route.harnessWorkerDenials === true && context.declaredHarnesses.includes(route.harness))
       .map(route => route.model));
@@ -1333,7 +1464,7 @@ export function gate3SelectionPrerequisites(legName: string, context: Gate3Evide
   } else if (!selectionAvailable(legName, strong)) {
     ids.push(HARNESS_TURN_PREREQUISITE);
   }
-  return ids;
+  return canonicalPrerequisites(ids);
 }
 
 /** A leg with its typed evidence, as the rule reads it. */
@@ -1399,6 +1530,9 @@ export function gate3EvidenceErrors(legs: readonly EvidencedLeg[], context: Gate
       if (!options.structuralOnly && requiresHarnessTurn(name) &&
           [...pair, ...confinements.map(resolve)].some(route => route?.harnessWorkerDenials !== true)) {
         return where + " requires " + HARNESS_TURN_PREREQUISITE + " on each selected route";
+      }
+      if (requiresHarnessTurn(name) && context.detection && context.detection.get("os.denial-audit") !== true) {
+        return where + " requires os.denial-audit";
       }
       if (requirement.pairing === "distinct-harnesses") {
         const key = [routes[0]!.probeId, routes[1]!.probeId].sort().join("|");

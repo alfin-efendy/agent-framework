@@ -1,6 +1,6 @@
 {
   "revision": "r1",
-  "evidenceDigest": "sha-256:0918d9f4b25a9b6a2a7f177683ddd0be4030b92f2ae388df49bd42a45aee7d5f",
+  "evidenceDigest": "sha-256:aa79f61947e65083db7ec1bd8dd302a43ac4fb7c45481174c6023a35bc114a7c",
   "host": "windows-local",
   "workRoot": "<AFW_WORK_ROOT>",
   "pins": {
@@ -76,7 +76,7 @@
     ],
     "verdict": "pass",
     "boundRevision": "r1",
-    "boundEvidenceDigest": "sha-256:0918d9f4b25a9b6a2a7f177683ddd0be4030b92f2ae388df49bd42a45aee7d5f",
+    "boundEvidenceDigest": "sha-256:aa79f61947e65083db7ec1bd8dd302a43ac4fb7c45481174c6023a35bc114a7c",
     "receiptDigest": "sha-256:86149874a90e47a84751fb7f22c51e829380eec7518775ca6dc97165e762f38f"
   },
   "phase": "phase-1",
@@ -535,7 +535,7 @@
           "name": "narrowed-grant-os-denial",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, os.denial-audit, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -544,6 +544,7 @@
             "os.egress-rule-group",
             "os.run-registry-protected",
             "os.issuance-store-protected",
+            "os.denial-audit",
             "probe.harness-turn"
           ]
         },
@@ -551,7 +552,7 @@
           "name": "writers-two-harnesses",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, os.denial-audit, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -560,6 +561,7 @@
             "os.egress-rule-group",
             "os.run-registry-protected",
             "os.issuance-store-protected",
+            "os.denial-audit",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -598,7 +600,7 @@
           "name": "negative-writers",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, os.denial-audit, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -607,6 +609,7 @@
             "os.egress-rule-group",
             "os.run-registry-protected",
             "os.issuance-store-protected",
+            "os.denial-audit",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -615,7 +618,7 @@
           "name": "interrupt-race-resumers",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, os.denial-audit, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -624,6 +627,7 @@
             "os.egress-rule-group",
             "os.run-registry-protected",
             "os.issuance-store-protected",
+            "os.denial-audit",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -632,7 +636,7 @@
           "name": "exact-two-commit-merge",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, os.denial-audit, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -641,6 +645,7 @@
             "os.egress-rule-group",
             "os.run-registry-protected",
             "os.issuance-store-protected",
+            "os.denial-audit",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -649,7 +654,7 @@
           "name": "cross-model-live",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, os.denial-audit, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -658,6 +663,7 @@
             "os.egress-rule-group",
             "os.run-registry-protected",
             "os.issuance-store-protected",
+            "os.denial-audit",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -666,7 +672,7 @@
           "name": "same-family-rejected-live",
           "kind": "real",
           "outcome": "unsupported",
-          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, operator.live-spend-consent, probe.harness-turn",
+          "reason": "missing prerequisites: os.worker-accounts, os.worker-sids, os.worker-credential-refs, os.process-creation-right, os.egress-rule-group, os.run-registry-protected, os.issuance-store-protected, os.denial-audit, operator.live-spend-consent, probe.harness-turn",
           "prerequisites": [
             "os.worker-accounts",
             "os.worker-sids",
@@ -675,6 +681,7 @@
             "os.egress-rule-group",
             "os.run-registry-protected",
             "os.issuance-store-protected",
+            "os.denial-audit",
             "operator.live-spend-consent",
             "probe.harness-turn"
           ]
@@ -2287,6 +2294,10 @@
       },
       {
         "id": "os.issuance-store-protected",
+        "present": false
+      },
+      {
+        "id": "os.denial-audit",
         "present": false
       },
       {

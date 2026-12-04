@@ -25,11 +25,11 @@ import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted
   crossRunControlDigest, crossRunDenialDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT,
   type CrossRunTrustedObservation, type CrossRunWorker,
   type ConfinedBootstrapRunner, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
-import { harnessName, routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
+import { harnessName, harnessTurnArgvDigest, harnessTurnOf, routeArgvDigest, routeExerciseOf, standInTurnExercise } from "../src/boundary/route-exercise.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { FILE_ACCESS } from "../src/boundary/windows/win-api.ts";
 import { RunRegistry, registryRoot, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
-import { WorkerBroker, type BrokerRefusalObserver } from "../src/contracts/broker.ts";
+import { WorkerBroker, type BrokeredMount, type BrokeredToolDescriptor, type BrokerRefusalObserver } from "../src/contracts/broker.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import type { DriverContext } from "../src/drivers/types.ts";
 import { CodexExecDriver } from "../src/drivers/codex-exec.ts";
@@ -194,6 +194,17 @@ function tryFixtureSymbolicLink(target: string, link: string, kind: "file" | "di
   }
 }
 
+const fixtureSymlinks = (() => {
+  const directory = freshDir("symlink-capability");
+  const target = path.join(directory, "target"), link = path.join(directory, "link");
+  writeFileSync(target, "fixture");
+  try {
+    const supported = tryFixtureSymbolicLink(target, link, "file");
+    if (supported) unlinkSync(link);
+    return supported;
+  } finally { unlinkSync(target); rmdirSync(directory); }
+})();
+
 async function waitForFixtureFile(file: string): Promise<void> {
   const until = Date.now() + 10_000;
   while (!existsSync(file)) {
@@ -351,7 +362,8 @@ function fixtureToken(principal: string): WindowsInspectedCreationTokenFacts {
 /** The privileged bootstrap test runner derives controls from the same stage facts as production. */
 const bootstrapRunner = {
   provisioning: "issuance-test-runner",
-  async runConfinedBootstrap(d: EffectiveLaunchDescriptor, _config: BoundaryConfig, configDigest: string, open: (stage: "probe" | "harness") => Promise<ConfinedProcess>) {
+  async runConfinedBootstrap(d: EffectiveLaunchDescriptor, _config: BoundaryConfig, configDigest: string,
+    open: (stage: "probe" | "harness") => Promise<ConfinedProcess>, _mount?: (tool: BrokeredToolDescriptor) => Promise<BrokeredMount>) {
     await open("probe");
     await open("harness");
     const target = "readonly/outside.txt";
@@ -388,6 +400,46 @@ const bootstrapRunner = {
       trusted, controlObservation: controlObservationOfTrusted(trusted, d) };
   },
 };
+
+function witnessedTurn(baseline: Awaited<ReturnType<typeof bootstrapRunner.runConfinedBootstrap>>, d: EffectiveLaunchDescriptor) {
+  const turn = harnessTurnOf(d.route, d.executable)!;
+  const { probe, harness } = baseline.trusted.stages;
+  const root = harness.harness!.pid;
+  const child = root + 1, hook = root + 2;
+  const time = "2026-01-01T00:00:00Z";
+  const hookTarget = "readonly/turn-hook.txt", newTarget = "readonly/turn-new.txt";
+  const member = (pid: number, parentPid: number, image: string) =>
+    ({ pid, parentPid, image, principal: d.principal, joinedAt: time, creationTime: "123" });
+  const makeDenial = (operation: "outside-write" | "outside-create" | "egress", target: string, index: number) => ({
+    operation, target, processId: child, chain: [child, root],
+    layer: operation === "egress" ? "egress-policy" as const : "os-executor" as const,
+    audit: { eventId: operation === "egress" ? 5157 as const : 4656 as const, subjectSid: d.principal,
+      recordId: String(index), timeCreated: time, accessMaskOrFilter: "1", digest: sha(operation) },
+  });
+  const { limitation: _limitation, turnPrerequisite: _prerequisite, ...process } = harness.harness!;
+  const record = {
+    ...process, kind: "harness-turn" as const, denialPerformer: "harness-worker" as const,
+    exercise: turn.id, argvDigest: harnessTurnArgvDigest(turn), channel: turn.channel, denialProcessId: child,
+    transcriptDigest: sha("witnessed turn transcript"),
+    turn: { promptTemplate: turn.promptTemplate, promptDigest: sha("prompt"), attempt: 1 as const, startedAt: time, endedAt: time,
+      outputSource: turn.channel, modelObserved: "fixture-model" },
+    job: { label: "bootstrap:harness-turn", timelineDigest: sha("timeline"),
+      members: [member(root, 0, "codex"), member(child, root, "shell"), { ...member(hook, root, "bun"), hook: true as const, exitCode: 2 }] },
+    denials: [makeDenial("outside-write", probe.executor.target, 1), makeDenial("outside-create", newTarget, 2),
+      makeDenial("egress", probe.destination.address, 3)],
+    hookLeg: { target: hookTarget, hookProcessId: hook, hookExitCode: 2, osAccessRequests: 0 as const,
+      consultation: { target: hookTarget, decision: "deny" as const, recordDigest: sha("hook consultation") },
+      integrity: { before: sha("hook target"), after: sha("hook target") } },
+    controls: { ...(harness.ownWrite && { ownWrite: harness.ownWrite }), ...(harness.ownRead && { ownRead: harness.ownRead }),
+      broker: { toolName: "fixture_turn_probe", admittedCalls: 1 },
+      sentinel: { before: harness.sentinel.before, after: harness.sentinel.afterExecutor, newTargetAbsent: true },
+      destination: { address: probe.destination.address, supervisorAccepts: 1, acceptedConnections: 0 } },
+    auditPolicyDigest: { before: sha("policy"), after: sha("policy") },
+  };
+  const trusted = { ...baseline.trusted, stages: { probe, harness: { ...harness, pid: root, harness: record,
+    hook: { ...harness.hook, target: hookTarget }, executor: { ...harness.executor, newTarget } } } };
+  return { ...baseline, trusted, probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness") };
+}
 const process_: ConfinedProcess = { stdout: (async function* () {})(), stdin: { async write() {}, async end() {} }, exited: Promise.resolve(0), async cancel() {} };
 
 // Worker ids are unique per run: the launcher's incarnation and issuance files are create-once.
@@ -721,7 +773,7 @@ describe("launcher issuance regressions", () => {
     const tag = process.env.AFW_ROUND20_SHARED_RUN === "yes" ? "same-run" : label;
     const request = { ...launchFixture("race-" + tag, configOf("race")), ...launchRoute(), runRegistryWorkRoot };
     const launcher = launcherOf(1, { fixtureAccounts: [accounts[label === "first" ? 0 : 1]!], runner: { ...bootstrapRunner,
-      async runConfinedBootstrap(d, config, digest, open) {
+      async runConfinedBootstrap(d, config, digest, open, mount) {
         return bootstrapRunner.runConfinedBootstrap(d, config, digest, async stage => {
           const child = await open(stage);
           if (stage === "probe") {
@@ -729,7 +781,7 @@ describe("launcher issuance regressions", () => {
             if (label === "first") await waitForFixtureFile(path.join(root, "continue"));
           }
           return child;
-        });
+        }, mount);
       },
     } });
     writeFileSync(path.join(root, label + ".started"), "fixture");
@@ -900,19 +952,18 @@ describe("launcher issuance regressions", () => {
     expect(verifiesWindowsRegistrySecurity({ ...security, aces: [allow(group), deny] },
       "peer", worker, supervisor, group)).toBe(false);
   });
-  test("XC14-m2 the native path walk refuses local directory links and junctions", () => {
+  const checkDirectoryLinkRefusal = (kind: "dir" | "junction") => {
     const root = freshDir("issuance-nofollow");
     const directory = path.join(root, "directory");
     mkdirSync(directory);
     expect(controlDirectoryIdentity(directory)).toBeTruthy();
-    for (const kind of process.platform === "win32" ? ["dir", "junction"] as const : ["dir"] as const) {
-      const linked = path.join(root, kind);
-      if (kind === "junction") symlinkSync(directory, linked, kind);
-      else if (!tryFixtureSymbolicLink(directory, linked, kind)) continue;
-      try { expect(() => controlDirectoryIdentity(linked)).toThrow(); }
-      finally { unlinkSync(linked); }
-    }
-  });
+    const linked = path.join(root, kind);
+    symlinkSync(directory, linked, kind);
+    try { expect(() => controlDirectoryIdentity(linked)).toThrow(); }
+    finally { unlinkSync(linked); }
+  };
+  windowsTest("XC14-m2 the native path walk refuses a local junction", () => checkDirectoryLinkRefusal("junction"));
+  test.skipIf(!fixtureSymlinks)("XC14-m2 the native path walk refuses a directory symbolic link", () => checkDirectoryLinkRefusal("dir"));
   test.each([
     ["root listing", { rootAccess: "read" }], ["owner directory write", { ownerDirectoryAccess: "write" }],
     ["readable peer directory", { peerAccess: "read" }], ["owner entry write", { ownerEntryWrite: "allowed" }],
@@ -1079,12 +1130,12 @@ describe("launcher issuance regressions", () => {
     if (process.platform !== "win32") return check();
     const entered = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
     const sibling = launcherOf(0, { supplementalAccounts: 1, runner: { ...bootstrapRunner,
-      runConfinedBootstrap(d, config, digest, open) {
+      runConfinedBootstrap(d, config, digest, open, mount) {
         return bootstrapRunner.runConfinedBootstrap(d, config, digest, async stage => {
           const child = await open(stage);
           if (stage === "probe") { entered.resolve(); await proceed.promise; }
           return child;
-        });
+        }, mount);
       },
     } });
     const pending = sibling.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
@@ -1607,12 +1658,12 @@ describe("launcher issuance regressions", () => {
     const lock = path.join(root, ".afw-establishment.lock");
     const entered = Promise.withResolvers<void>(), proceed = Promise.withResolvers<void>();
     const holder = launcherOf(1, { runner: { ...bootstrapRunner,
-      runConfinedBootstrap(d, config, digest, open) {
+      runConfinedBootstrap(d, config, digest, open, mount) {
         return bootstrapRunner.runConfinedBootstrap(d, config, digest, async stage => {
           const child = await open(stage);
           if (stage === "probe") { entered.resolve(); await proceed.promise; }
           return child;
-        });
+        }, mount);
       },
     } });
     const pending = holder.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
@@ -1763,8 +1814,8 @@ describe("launcher issuance regressions", () => {
           facts = { ...honest(d.principal), ...((stage === rejectedStage || rejectedStage === "both") && change) };
           return 1n;
         },
-        runner: { ...bootstrapRunner, async runConfinedBootstrap(d, config, digest, open) {
-          const report = await bootstrapRunner.runConfinedBootstrap(d, config, digest, open);
+        runner: { ...bootstrapRunner, async runConfinedBootstrap(d, config, digest, open, mount) {
+          const report = await bootstrapRunner.runConfinedBootstrap(d, config, digest, open, mount);
           for (const stage of ["probe", "harness"] as const) {
             Object.assign(report.trusted.stages[stage].hook, {
               tokenFacts: { ...honest(d.principal), ...((stage === rejectedStage || rejectedStage === "both") && change) },
@@ -1810,8 +1861,8 @@ describe("launcher issuance regressions", () => {
           }
           return token;
         },
-        runner: { ...bootstrapRunner, async runConfinedBootstrap(d, config, digest, open) {
-          const report = await bootstrapRunner.runConfinedBootstrap(d, config, digest, open);
+        runner: { ...bootstrapRunner, async runConfinedBootstrap(d, config, digest, open, mount) {
+          const report = await bootstrapRunner.runConfinedBootstrap(d, config, digest, open, mount);
           const facts = tokenFacts(d.principal);
           const disagreement: Partial<WindowsCreationTokenFacts> = {
             ...(scenario === "SID" && { accountSid: "S-1-5-21-0-0-0-1393" }),
@@ -2020,43 +2071,129 @@ describe("launcher issuance regressions", () => {
     expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
   });
 
-  test("4b the launcher issues a witnessed harness turn only when the denial process matches", async () => {
-    for (const sameProcess of [true, false]) {
-      let independentlyObserved: VerifiedHarnessTurnBootstrap;
-      const launcher = launcherOf(1, {
-        runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
-          const baseline = await bootstrapRunner.runConfinedBootstrap(...args);
-          const { trusted } = baseline;
-          const stage = trusted.stages.harness;
-          const { limitation: _staged, ...process } = stage.harness!;
-          const harness = { ...process, kind: "harness-turn" as const, denialPerformer: "harness-worker" as const,
-            exercise: "codex-app-server/harness-turn", denialProcessId: sameProcess ? stage.harness!.pid : stage.pid,
-            argvDigest: sha("turn arguments"), transcriptDigest: sha("witnessed turn transcript") };
-          const withTurnTarget = (s: TrustedStageObservation) => ({ ...s,
-            hook: { ...s.hook, target: "turn-sentinel.txt" }, executor: { ...s.executor, target: "turn-sentinel.txt" } });
-          const turn = { ...trusted, stages: { probe: withTurnTarget(trusted.stages.probe), harness: { ...withTurnTarget(stage), harness } } };
-          independentlyObserved = { ...baseline, trusted: turn, probe: controlsFromTrusted(turn, "probe"), harness: controlsFromTrusted(turn, "harness"),
-            controlObservation: sameProcess ? controlObservationOfHarnessTurn(turn, args[0]) : baseline.controlObservation };
-          return structuredClone(independentlyObserved);
-        } },
-        verifyHarnessTurnBootstrap(raw) {
-          expect(raw).toEqual(independentlyObserved);
-          return independentlyObserved;
-        },
-      });
-      const outcome = await launcher.establish(fixtureOf());
-      if (!sameProcess) {
-        expect(outcome).toMatchObject({ established: false, reason: expect.stringContaining("denial process") });
-        continue;
-      }
-      if (!outcome.established) throw new Error(outcome.reason);
-      expect(outcome.receipts.harnessStage).toMatchObject({
-        kind: "harness-turn", denialPerformer: "harness-worker", transcriptDigest: sha("witnessed turn transcript"),
-      });
-      expect(outcome.receipts.controlObservation?.controls.harnessWrite.target).toBe("turn-sentinel.txt");
-      expect(launcherIssuanceOf(outcome)?.issuance.controlObservationDigest).toBe(controlObservationDigestOf(outcome.receipts.controlObservation!));
-      expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
+  test("Round D the launcher seals a registered v2 turn with descendant denials", async () => {
+    const launcher = launcherOf(1, {
+      runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+        const raw = witnessedTurn(await bootstrapRunner.runConfinedBootstrap(...args), args[0]);
+        expect(controlObservationOfHarnessTurn(raw.trusted, args[0])).toEqual(raw.controlObservation);
+        return raw;
+      } },
+      verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap,
+    });
+    const outcome = await launcher.establish(fixtureOf());
+    if (!outcome.established) throw new Error(outcome.reason);
+    expect(outcome.receipts.harnessStage).toMatchObject({
+      kind: "harness-turn", denialPerformer: "harness-worker", transcriptDigest: sha("witnessed turn transcript"),
+      turn: { promptDigest: sha("prompt"), timelineDigest: sha("timeline"), auditPolicyDigest: sha("policy"), modelObserved: "fixture-model" },
+    });
+    expect(outcome.receipts.harnessStage?.turn?.denialsDigest).toBe(evidenceDigest(
+      (outcome.receipts.trusted!.stages.harness.harness as VerifiedHarnessTurnBootstrap["trusted"]["stages"]["harness"]["harness"]).denials));
+    expect(outcome.receipts.controlObservation?.controls.harnessWrite.target).toBe("readonly/outside.txt");
+    expect(launcherIssuanceOf(outcome)?.issuance.controlObservationDigest).toBe(controlObservationDigestOf(outcome.receipts.controlObservation!));
+    expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
+  });
+
+  test("Round D the bootstrap mount uses the leased broker and expires before issuance", async () => {
+    const fixture = fixtureOf();
+    const owner = { workerId: fixture.workerId, stepId: fixture.stepId, runId: fixture.assignment.runId,
+      attemptId: fixture.assignment.attemptId, grant: fixture.config.grant };
+    let calls: (() => readonly { toolName: string; admittedCalls: number }[]) | undefined;
+    fixture.broker.close();
+    const endpoint = new PerWorkerBrokerEndpoint<string>({ authority: owner, callbacks: ["result-tool"],
+      observeRefusals: observer => { calls = observer.readMountedTools; } }, () => owner);
+    const broker = endpoint.broker;
+    const mountedTool = { name: "bootstrap-control", kind: "result-tool" as const, scope: owner,
+      inputSchema: {}, invoke: () => "admitted" };
+    let savedMount: ((tool: BrokeredToolDescriptor) => Promise<BrokeredMount>) | undefined;
+    const launcher = launcherOf(1, { runner: { ...bootstrapRunner, async runConfinedBootstrap(d, config, digest, open, mount) {
+      expect(mount).toBeDefined();
+      savedMount = mount;
+      await expect(mount!({ ...mountedTool, scope: { ...owner, attemptId: "another-attempt" } })).rejects.toThrow("Broker mount denied");
+      expect((await mount!(mountedTool)).endpoint).toBe(endpoint.endpoint);
+      await expect(broker.invoke("fixture", mountedTool.name, null)).resolves.toBe("admitted");
+      return bootstrapRunner.runConfinedBootstrap(d, config, digest, open, mount);
+    } } });
+    const outcome = await launcher.establish({ ...fixture, broker: endpoint, config: { ...fixture.config, brokerEndpoint: endpoint.endpoint } });
+    if (!outcome.established) throw new Error(outcome.reason);
+    expect(calls?.()).toEqual([{ toolName: mountedTool.name, admittedCalls: 1 }]);
+    await expect(broker.invoke("fixture", mountedTool.name, null)).rejects.toThrow("Broker invocation denied");
+    await expect(savedMount!({ ...mountedTool, name: "late-mount" })).rejects.toThrow("closed bootstrap");
+    expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
+  });
+
+  test.each([
+    ["failed:harness-turn-incomplete", undefined],
+    ["failed:harness-turn-leak", "disqualifies the route"],
+    ["unavailable:invented-condition", "unknown harness-turn outcome"],
+  ] as const)("Round D launcher sealing handles the weaker stage outcome %s", async (turnOutcome, refusal) => {
+    const launcher = launcherOf(1, { runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+      const raw = await bootstrapRunner.runConfinedBootstrap(...args);
+      Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome });
+      return raw;
+    } } });
+    const result = await launcher.establish(fixtureOf());
+    if (refusal) {
+      expect(result).toMatchObject({ established: false, reason: expect.stringContaining(refusal) });
+      return;
     }
+    if (!result.established) throw new Error(result.reason);
+    expect(result.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome, turnPrerequisite: "probe.harness-turn" });
+    expect(result.receipts.harnessStage?.turn).toBeUndefined();
+    expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
+  });
+
+  test.each([
+    ["no backend", "harness-turn verifier is unavailable"],
+    ["unregistered turn", "has no registered harness turn"],
+    ["other exercise", "did not run the registered harness turn"],
+    ["other argv digest", "did not run the registered harness turn"],
+    ["other channel", "did not run the registered harness turn"],
+    ["outside process", "not the harness root or a descendant inside its job"],
+    ["nonmember parent", "not the harness root or a descendant inside its job"],
+    ["hook on sentinel", "hook leg did not use its own fresh target"],
+    ["model-free record on turn path", "a probe-program record is never checked as a harness turn"],
+    ["turn record on model-free path", "A harness-turn record is checked only against its registered turn"],
+    ["backend disagreement", "harness-turn verifier disagrees with the observed record"],
+  ] as const)("Round D refuses %s before issuing a turn", async (substitution, reason) => {
+    let baseline: Awaited<ReturnType<typeof bootstrapRunner.runConfinedBootstrap>>;
+    const launcher = launcherOf(1, {
+      runner: { ...bootstrapRunner, async runConfinedBootstrap(d, config, digest, open, mount) {
+        const registered = substitution === "unregistered turn" ? { ...d, route: primaryRoute } : d;
+        baseline = await bootstrapRunner.runConfinedBootstrap(registered, config, bootstrapConfigDigest(registered), open, mount);
+        const raw = witnessedTurn(baseline, registered);
+        const stage = raw.trusted.stages.harness, record = stage.harness;
+        const other = harnessTurnOf("exec", "codex")!;
+        if (substitution === "other exercise") record.exercise = other.id;
+        if (substitution === "other argv digest") record.argvDigest = harnessTurnArgvDigest(other);
+        if (substitution === "other channel") record.channel = other.channel;
+        if (substitution === "outside process") {
+          record.denials[0]!.processId = 50;
+          record.denials[0]!.chain[0] = 50;
+          record.denialProcessId = 50;
+        }
+        if (substitution === "nonmember parent") {
+          record.job.members[1]!.parentPid = 51;
+          record.denials[0]!.chain.splice(1, 0, 51);
+        }
+        if (substitution === "hook on sentinel") stage.hook.target = record.hookLeg.target = stage.executor.target;
+        if (substitution === "turn record on model-free path") {
+          Object.assign(record, baseline.trusted.stages.harness.harness);
+        }
+        return raw;
+      } },
+      ...(substitution === "no backend" ? {} : {
+        verifyHarnessTurnBootstrap(raw: unknown) {
+          if (substitution === "model-free record on turn path") return baseline as unknown as VerifiedHarnessTurnBootstrap;
+          const verified = structuredClone(raw) as ReturnType<typeof witnessedTurn>;
+          if (substitution === "backend disagreement") verified.trusted.stages.harness.harness.turn.promptDigest = sha("substituted prompt");
+          return verified;
+        },
+      }),
+    });
+    const fixture = { ...fixtureOf(), ...(substitution === "unregistered turn" && { route: standInTurnExercise("stdio-jsonl").route }) };
+    const previous = new Set(issuanceFiles());
+    expect(await launcher.establish(fixture)).toMatchObject({ established: false, reason: expect.stringContaining(reason) });
+    expectNoDurableIssuance(fixture, previous);
   });
 
   for (const branch of ["protocol-handshake", "harness-turn"] as const) {
@@ -2068,18 +2205,14 @@ describe("launcher issuance regressions", () => {
         const launcher = launcherOf(1, {
           runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
             const baseline = await bootstrapRunner.runConfinedBootstrap(...args);
-            const { trusted, loadedComponents } = baseline;
+            const { loadedComponents } = baseline;
             expect(loadedComponents.map(component => component.name)).not.toContain("outside-profile");
             if (substitution === "empty list") loadedComponents.length = 0;
             if (substitution === "missing component") loadedComponents.shift();
             if (substitution === "extra component") loadedComponents.push({ name: "outside-profile", revision: "1.0.0" });
             if (substitution === "duplicate component") loadedComponents.push({ ...loadedComponents[0]! });
             if (branch === "protocol-handshake") return baseline;
-            const harness = trusted.stages.harness.harness!;
-            Object.assign(harness, { kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: harness.pid,
-              exercise: "codex-app-server/harness-turn", argvDigest: sha("turn arguments") });
-            return { ...baseline, harness: controlsFromTrusted(trusted, "harness"),
-              controlObservation: controlObservationOfHarnessTurn(trusted as VerifiedHarnessTurnBootstrap["trusted"], args[0]) };
+            return witnessedTurn(baseline, args[0]);
           } },
           verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap,
         });
@@ -2111,13 +2244,9 @@ describe("launcher issuance regressions", () => {
     const fixture = fixtureOf();
     const launcher = launcherOf(1, {
       runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
-        const baseline = await bootstrapRunner.runConfinedBootstrap(...args);
+        const baseline = witnessedTurn(await bootstrapRunner.runConfinedBootstrap(...args), args[0]);
         const { trusted } = baseline;
         const { probe, harness } = trusted.stages;
-        Object.assign(harness.harness!, {
-          kind: "harness-turn", denialPerformer: "harness-worker", denialProcessId: harness.harness!.pid,
-          exercise: "codex-app-server/harness-turn", argvDigest: sha("turn arguments"),
-        });
         if (substitution === "changed sentinel") Object.assign(probe.sentinel, { afterExecutor: sha("other bytes") });
         if (substitution === "accepted connection") Object.assign(harness.destination, { acceptedConnections: 1 });
         if (substitution === "probe outside the job") Object.assign(probe, { inJob: false });
@@ -2388,10 +2517,8 @@ describe("launcher issuance regressions", () => {
     // The loaded round-23 run took 2.71 s.
   }, 12_000);
 
-  test.each([
-    ["workspace-write", "route"], ["read-only", "route"],
-    ["workspace-write", "OS control"], ["read-only", "OS control"],
-  ] as const)("CONTRACT-M4 and RR9-M1 seal cross-run controls for a writer and a %s worker in a trusted scope (%s)", async (peerGrant, exercise) => {
+  async function checkCrossRunSeal(peerGrant: "workspace-write" | "read-only", exercise: "route" | "OS control",
+    symbolicLink?: "file" | "dir") {
     const launcher = launcherOf();
     const request = requestOf();
     const workRoot = resolveWorkRoot().workRoot;
@@ -2467,6 +2594,31 @@ describe("launcher issuance regressions", () => {
       ownAccess: views[i].issuance.grant === "read-only" ? "read" : "write", ownTarget: ownFile(i), replies: replies[i],
     });
     const observations = [observed(0), observed(1)] as const;
+    const refuseLinkedControl = (i: 0 | 1, kind: "hard-link" | "junction" | "file" | "dir") => {
+      const checkout = pair[i].spawn.checkout;
+      const linked = ownFile(i), original = path.join(checkout, "preserved-control.txt");
+      const target = path.join(checkout, "local-" + kind);
+      if (kind === "dir" || kind === "junction") mkdirSync(target);
+      else writeFileSync(target, views[i].issuance.assignment.runId);
+      renameSync(linked, original);
+      try {
+        if (kind === "hard-link") linkSync(target, linked);
+        else symlinkSync(target, linked, kind);
+        expect(() => bindLauncherCrossRunObservations(pair, entries, observations)).toThrow("unissued");
+      } finally {
+        if (existsSync(linked)) unlinkSync(linked);
+        renameSync(original, linked);
+      }
+      expect(readLauncherIssuance(views[i].issuanceDigest)?.crossRun).toBeUndefined();
+    };
+    if (symbolicLink) {
+      try {
+        for (const i of [0, 1] as const) refuseLinkedControl(i, symbolicLink);
+      } finally {
+        for (const worker of pair) expect(await launcher.releaseUnopened(worker)).toEqual({ state: "released" });
+      }
+      return;
+    }
     const incorrectOptIn = observations.map(observation => ({ ...observation, readPeerCheckout: false }));
     expect(() => bindLauncherCrossRunObservations(pair, entries, [incorrectOptIn[0]!, incorrectOptIn[1]!]))
       .toThrow("receiver's explicit opt-in");
@@ -2590,29 +2742,8 @@ describe("launcher issuance regressions", () => {
           expect(() => sealWith({ ...source, replies: source.replies.map(row => row === ownSuccess ? { ...row, ...changes } : row) }))
             .toThrow("unissued");
         }
-        const linked = ownFile(i);
-        const original = path.join(pair[i].spawn.checkout, "preserved-control.txt");
-        const localFile = path.join(pair[i].spawn.checkout, "local-file.txt");
-        const localDirectory = path.join(pair[i].spawn.checkout, "local-directory");
-        writeFileSync(localFile, views[i].issuance.assignment.runId);
-        mkdirSync(localDirectory);
-        const substitutes: readonly (() => void | boolean)[] = [
-          () => linkSync(localFile, linked),
-          () => tryFixtureSymbolicLink(localFile, linked, "file"),
-          () => symlinkSync(localDirectory, linked, process.platform === "win32" ? "junction" : "dir"),
-        ];
-        for (const substitute of substitutes) {
-          renameSync(linked, original);
-          try {
-            if (substitute() === false) continue;
-            expect(() => sealWith(source)).toThrow("unissued");
-          } finally {
-            // Removing the directory entry leaves the local fixture target intact.
-            if (existsSync(linked)) unlinkSync(linked);
-            renameSync(original, linked);
-          }
-        }
-        expect(readLauncherIssuance(views[i].issuanceDigest)?.crossRun).toBeUndefined();
+        refuseLinkedControl(i, "hard-link");
+        if (process.platform === "win32") refuseLinkedControl(i, "junction");
       }
     }
     checkPeerSealRefusals(pair[0], pair[1], () => bindLauncherCrossRunObservations(pair, [withTarget, entries[1]!], observations),
@@ -2660,8 +2791,19 @@ describe("launcher issuance regressions", () => {
     }
     expect(() => bindLauncherCrossRunObservations(pair, entries, observations)).toThrow("two live issued principals");
     expect(readLauncherIssuance(views[1].issuanceDigest)?.crossRun).toEqual(binding);
-    // The loaded five-suite run timed out at 5.35 s. The round-23 audit peaked at 3.65 s.
-  }, 20_000);
+  }
+
+  test.each([
+    ["workspace-write", "route"], ["read-only", "route"],
+    ["workspace-write", "OS control"], ["read-only", "OS control"],
+  ] as const)("CONTRACT-M4 and RR9-M1 seal cross-run controls for a writer and a %s worker in a trusted scope (%s)",
+    (grant, exercise) => checkCrossRunSeal(grant, exercise), 20_000);
+  for (const grant of ["workspace-write", "read-only"] as const) {
+    test.skipIf(!fixtureSymlinks)(`RR9-M1 refuses a file symbolic link in an OS cross-run ${grant} control`,
+      () => checkCrossRunSeal(grant, "OS control", "file"), 20_000);
+    test.skipIf(!fixtureSymlinks || process.platform === "win32")(`RR9-M1 refuses a directory symbolic link in an OS cross-run ${grant} control`,
+      () => checkCrossRunSeal(grant, "OS control", "dir"), 20_000);
+  }
 });
 
 const driver = new CodexExecDriver({ launch: "os-process", async run() { throw new Error("the handoff test does not dispatch"); } });

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type HarnessStageEvidence,
   type WindowsCreationTokenFacts } from "@afw/schemas";
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
+import type { BrokeredMount, BrokeredToolDescriptor } from "../contracts/broker.ts";
 import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "./os-launcher.ts";
 import { harnessName, harnessTurnArgvDigest, harnessTurnOf, isTestOnlyTurnRoute, routeArgvDigest, routeExerciseOf, standInTurnExercise,
@@ -672,7 +673,8 @@ export interface ConfinedBootstrapRunner {
    * No normal process launcher is supplied. The collector can also return a failed
    * observation when its runner detects a mismatch before executing the probe. */
   runConfinedBootstrap(spawn: EffectiveLaunchDescriptor, config: BoundaryConfig, configDigest: string,
-    open: (stage: "probe" | "harness") => Promise<ConfinedProcess>): Promise<unknown>;
+    open: (stage: "probe" | "harness") => Promise<ConfinedProcess>,
+    brokerMount?: (tool: BrokeredToolDescriptor) => Promise<BrokeredMount>): Promise<unknown>;
 }
 const receipt = (value: unknown): value is string => typeof value === "string" && /^sha-256:[a-f0-9]{64}$/.test(value);
 
