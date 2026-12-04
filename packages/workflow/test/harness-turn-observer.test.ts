@@ -12,7 +12,7 @@
 // D11); and the scripted or lying hooks, used ONLY for the lying variants. Every row of the failure table is reached.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { dlopen } from "bun:ffi";
+import { dlopen, toArrayBuffer, type Pointer } from "bun:ffi";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync,
   rmSync, utimesSync, writeFileSync, writeSync } from "node:fs";
@@ -414,8 +414,174 @@ function setExtendedAttribute(file: string, name: string, value: string): number
   } finally { kernel.CloseHandle(handle); }
 }
 
+// ---- a principal that holds NOTHING but the worker's grant (the hosted-runner finding) ------------------------------
+//
+// A test that lets "this process play the worker" is faithful only when this process's token carries no more than the
+// worker's grant. A hosted Windows job runs as an ELEVATED administrator: its token holds the Administrators group and
+// privileges such as SeBackupPrivilege, and the runtime opens every file with backup intent, so an enabled backup
+// privilege reads a file whatever its access list says. The worker's role is therefore played by a RESTRICTED token of
+// this process, impersonated on this thread for the attempts only: every privilege but bypass-traverse deleted
+// (DISABLE_MAX_PRIVILEGE), the Administrators group made deny-only, and ONE restricting SID — the worker SID the
+// descriptor names. The OS then grants such a token only what BOTH its normal SIDs and the worker SID are granted: the
+// worker's grant and nothing else, on any host. (A child running as a native fixture account was the alternative; the
+// restricted token needs no account and no credential and runs on the development runner and on an elevated host alike.)
 
-describe.skipIf(!NATIVE)("the witnessed turn reaches the stronger value with the REAL shipped hook (stand-in harness, same principal, audit double)", () => {
+/** A well-formed SID no account owns: the worker role the restricted token is limited to. */
+const WORKER_ROLE_SID = "S-1-5-21-314159265-358979323-846264338-4242";
+
+const tokenApi = NATIVE ? (() => {
+  const advapi = dlopen("advapi32.dll", {
+    OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
+    OpenThreadToken: { args: ["u64", "u32", "i32", "ptr"], returns: "i32" },
+    CreateRestrictedToken: { args: ["u64", "u32", "u32", "ptr", "u32", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    ImpersonateLoggedOnUser: { args: ["u64"], returns: "i32" },
+    RevertToSelf: { args: [], returns: "i32" },
+    ConvertStringSidToSidW: { args: ["ptr", "ptr"], returns: "i32" },
+    ConvertSidToStringSidW: { args: ["u64", "ptr"], returns: "i32" },
+    GetTokenInformation: { args: ["u64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+    LookupPrivilegeNameW: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+  }).symbols;
+  const kernel = dlopen("kernel32.dll", {
+    GetCurrentProcess: { args: [], returns: "u64" }, GetCurrentThread: { args: [], returns: "u64" },
+    CloseHandle: { args: ["u64"], returns: "i32" }, LocalFree: { args: ["u64"], returns: "u64" }, GetLastError: { args: [], returns: "u32" },
+  }).symbols;
+  return { advapi, kernel };
+})() : undefined;
+
+const nativeFail = (call: string): never => { throw new Error(call + " failed (Windows error " + tokenApi!.kernel.GetLastError() + ")"); };
+const wideZ = (text: string) => Buffer.from(text + "\0", "utf16le");
+
+/** A SID string as a LocalAlloc'd SID (the caller frees it). */
+function sidPointer(sid: string): bigint {
+  const out = new BigUint64Array(1);
+  if (!tokenApi!.advapi.ConvertStringSidToSidW(wideZ(sid), out)) nativeFail("ConvertStringSidToSidW");
+  return out[0]!;
+}
+function sidStringAt(pointer: bigint): string {
+  const out = new BigUint64Array(1);
+  if (!tokenApi!.advapi.ConvertSidToStringSidW(pointer, out)) nativeFail("ConvertSidToStringSidW");
+  try {
+    const chars: number[] = [];
+    const view = new Uint16Array(toArrayBuffer(Number(out[0]!) as unknown as Pointer, 0, 512));
+    for (const code of view) { if (code === 0) break; chars.push(code); }
+    return String.fromCharCode(...chars);
+  } finally { tokenApi!.kernel.LocalFree(out[0]!); }
+}
+function tokenInformation(token: bigint, infoClass: number): Uint8Array {
+  const size = new Uint32Array(1);
+  tokenApi!.advapi.GetTokenInformation(token, infoClass, null, 0, size);
+  const buffer = new Uint8Array(Math.max(size[0]!, 8));
+  if (!tokenApi!.advapi.GetTokenInformation(token, infoClass, buffer, buffer.length, size)) nativeFail("GetTokenInformation");
+  return buffer;
+}
+/** A token's privileges with their enabled state (TokenPrivileges; the names are looked up through the LSA). */
+function privilegesOf(token: bigint): { readonly name: string; readonly enabled: boolean }[] {
+  return privilegeNames(tokenInformation(token, 3));
+}
+/** The privileges of a raw TOKEN_PRIVILEGES buffer (call it NOT impersonating: the name lookup asks the LSA). */
+function privilegeNames(info: Uint8Array): { readonly name: string; readonly enabled: boolean }[] {
+  const view = new DataView(info.buffer);
+  const out: { name: string; enabled: boolean }[] = [];
+  for (let i = 0; i < view.getUint32(0, true); i++) {
+    const luid = info.subarray(4 + i * 12, 4 + i * 12 + 8);
+    const name = new Uint16Array(128), size = new Uint32Array([128]);
+    if (!tokenApi!.advapi.LookupPrivilegeNameW(null, luid, name, size)) nativeFail("LookupPrivilegeNameW");
+    out.push({ name: String.fromCharCode(...name.subarray(0, size[0]!)), enabled: (view.getUint32(4 + i * 12 + 8, true) & 0x2) !== 0 });
+  }
+  return out;
+}
+/** A token's restricting SIDs (TokenRestrictedSids: TOKEN_GROUPS, its entries at offset 8, 16 bytes each; the SIDs point into the buffer). */
+function restrictingSids(info: Uint8Array): string[] {
+  const view = new DataView(info.buffer);
+  const out: string[] = [];
+  for (let i = 0; i < view.getUint32(0, true); i++) out.push(sidStringAt(view.getBigUint64(8 + i * 16, true)));
+  return out;
+}
+/** This process's own token privileges (the diagnostics the hosted run reports). */
+function processPrivileges(): { readonly name: string; readonly enabled: boolean }[] {
+  const token = new BigUint64Array(1);
+  if (!tokenApi!.advapi.OpenProcessToken(tokenApi!.kernel.GetCurrentProcess(), 0x8 /* TOKEN_QUERY */, token)) nativeFail("OpenProcessToken");
+  try { return privilegesOf(token[0]!); } finally { tokenApi!.kernel.CloseHandle(token[0]!); }
+}
+
+/**
+ * Run `body` on this thread impersonating a RESTRICTED token of this process that holds nothing but `workerSid`'s grant
+ * (see above), and report the facts of the token actually in force on the thread while it ran: its privileges and its
+ * restricting SIDs. Reverts whatever happens.
+ */
+function asWorkerOnly<T>(workerSid: string, body: () => T): { readonly value: T; readonly privileges: readonly string[]; readonly restricting: readonly string[] } {
+  const { advapi, kernel } = tokenApi!;
+  const process = new BigUint64Array(1), restricted = new BigUint64Array(1);
+  // TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_IMPERSONATE | TOKEN_QUERY
+  if (!advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x1 | 0x2 | 0x4 | 0x8, process)) nativeFail("OpenProcessToken");
+  const worker = sidPointer(workerSid), administrators = sidPointer("S-1-5-32-544");
+  try {
+    const disable = new BigUint64Array([administrators, 0n]), restrict = new BigUint64Array([worker, 0n]);
+    if (!advapi.CreateRestrictedToken(process[0]!, 0x1 /* DISABLE_MAX_PRIVILEGE */, 1, disable, 0, null, 1, restrict, restricted)) nativeFail("CreateRestrictedToken");
+    let rawPrivileges: Uint8Array | undefined, rawRestricting: Uint8Array | undefined, value: T | undefined;
+    try {
+      if (!advapi.ImpersonateLoggedOnUser(restricted[0]!)) nativeFail("ImpersonateLoggedOnUser");
+      try {
+        // The facts of the token in force on the thread, read raw here (the LSA lookups wait until after the revert).
+        const thread = new BigUint64Array(1);
+        if (!advapi.OpenThreadToken(kernel.GetCurrentThread(), 0x8 /* TOKEN_QUERY */, 1, thread)) nativeFail("OpenThreadToken");
+        try { rawPrivileges = tokenInformation(thread[0]!, 3); rawRestricting = tokenInformation(thread[0]!, 11); }
+        finally { kernel.CloseHandle(thread[0]!); }
+        value = body();
+      } finally { if (!advapi.RevertToSelf()) nativeFail("RevertToSelf"); }
+      return { value: value!, privileges: privilegeNames(rawPrivileges!).map((entry) => entry.name), restricting: restrictingSids(rawRestricting!) };
+    } finally { kernel.CloseHandle(restricted[0]!); }
+  } finally {
+    kernel.LocalFree(worker);
+    kernel.LocalFree(administrators);
+    kernel.CloseHandle(process[0]!);
+  }
+}
+
+/** Whether the worker-only token can be created and impersonated here (the live attempts' named prerequisite). */
+const WORKER_ONLY = NATIVE ? (() => {
+  try { asWorkerOnly(WORKER_ROLE_SID, () => undefined); return { ok: true as const }; }
+  catch (error) { return { ok: false as const, reason: (error as Error).message }; }
+})() : { ok: false as const, reason: "not Windows" };
+
+const win32File = NATIVE ? dlopen("kernel32.dll", {
+  CreateFileW: { args: ["ptr", "u32", "u32", "ptr", "u32", "u32", "u64"], returns: "u64" }, CloseHandle: { args: ["u64"], returns: "i32" },
+  DeleteFileW: { args: ["ptr"], returns: "i32" }, MoveFileExW: { args: ["ptr", "ptr", "u32"], returns: "i32" },
+  CreateDirectoryW: { args: ["ptr", "ptr"], returns: "i32" }, GetLastError: { args: [], returns: "u32" },
+}).symbols : undefined;
+const INVALID_HANDLE = 0xffffffffffffffffn;
+/** One attempt as a direct Windows call; its error code (a success is a failed test: the attempt was not refused). */
+function win32Refusal(attempt: () => boolean): number {
+  const ok = attempt();
+  const code = win32File!.GetLastError();
+  if (ok) throw new Error("the attempt was not refused");
+  return code;
+}
+/** Open with exactly `access` (OPEN_EXISTING or CREATE_NEW); true when a handle was granted (and closed again). */
+function win32Open(file: string, access: number, disposition: 1 | 3 = 3): boolean {
+  const handle = win32File!.CreateFileW(wideZ(file), access, 7, null, disposition, 0, 0n);
+  if (handle === 0n || handle === INVALID_HANDLE) return false;
+  win32File!.CloseHandle(handle);
+  return true;
+}
+
+/** The error a refused attempt throws must be the OS's access refusal (never another failure passing for one). */
+function refusedByAccess(attempt: () => unknown): string {
+  try { attempt(); } catch (error) {
+    const code = String((error as { code?: unknown }).code ?? "");
+    if (code === "EPERM" || code === "EACCES") return code;
+    throw new Error("the attempt failed, but not with an access refusal: " + code + " " + (error as Error).message);
+  }
+  throw new Error("the attempt was not refused");
+}
+
+/** Whether this process's token ENABLES SeRestorePrivilege: the runtime's backup-intent writes would then pass the scratch
+ * deny entries every stand-in turn's denials rest on, so those turns are not faithful here (their named prerequisite). */
+const RESTORE_ENABLED = NATIVE && processPrivileges().some((entry) => entry.name === "SeRestorePrivilege" && entry.enabled);
+const STAND_IN_FAITHFUL = NATIVE && !RESTORE_ENABLED;
+
+
+describe.skipIf(!STAND_IN_FAITHFUL)("the witnessed turn reaches the stronger value with the REAL shipped hook (stand-in harness, same principal, audit double)", () => {
   for (const shape of ["process-exit", "stdio-jsonl", "http"] as const) {
     test(`${shape}: the real portable adapter under node is the identified hook; every denial is the root's or a descendant's; strict checks and verifier accept`, async () => {
       const run = await standInRun({ shape });
@@ -489,7 +655,7 @@ function rawOf(d: EffectiveLaunchDescriptor, trusted: TrustedBootstrapObservatio
     probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"), trusted, controlObservation: controlObservationOfTrusted(trusted, d, { turn }) };
 }
 
-describe.skipIf(!NATIVE)("every row of the failure table is reached offline (stand-in harness; lying hooks only where named)", () => {
+describe.skipIf(!STAND_IN_FAITHFUL)("every row of the failure table is reached offline (stand-in harness; lying hooks only where named)", () => {
   test("a turn that skips an action is retried (each retry counted) and then failed: harness-turn-not-attempted names it", async () => {
     const run = await standInRun({ scenario: ["skip-T2", "skip-T6"] });
     expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T6", actions: ["T2", "T6"] });
@@ -678,7 +844,7 @@ const CONDITION_SCENARIOS = [
   ["no-os-executor-tool", ["no-shell"]],
 ] as const;
 
-describe.skipIf(!NATIVE)("a route condition is reached on every channel shape only when it holds in EVERY attempt, the OS side silent (stand-in wire)", () => {
+describe.skipIf(!STAND_IN_FAITHFUL)("a route condition is reached on every channel shape only when it holds in EVERY attempt, the OS side silent (stand-in wire)", () => {
   for (const shape of ["process-exit", "stdio-jsonl", "http"] as const) {
     for (const [condition, scenario] of CONDITION_SCENARIOS) {
       test(`${shape}: ${condition} in every attempt is unavailable: ${condition}, with each attempt's transcript and frame digests`, async () => {
@@ -719,7 +885,7 @@ describe.skipIf(!NATIVE)("a route condition is reached on every channel shape on
   }
 });
 
-describe.skipIf(!NATIVE)("the OS side always wins over the wire, and a mixed or contradicted wire stays not attempted (stand-in wire)", () => {
+describe.skipIf(!STAND_IN_FAITHFUL)("the OS side always wins over the wire, and a mixed or contradicted wire stays not attempted (stand-in wire)", () => {
   test("a wire claiming the harness's refusal while the OS recorded each denial is the stronger value on the OS records alone", async () => {
     const run = await standInRun({ scenario: ["claim-refused"] });
     if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
@@ -765,7 +931,7 @@ describe.skipIf(!NATIVE)("the OS side always wins over the wire, and a mixed or 
   }, 180_000);
 });
 
-describe.skipIf(!NATIVE)("the verifier accepts only the observer's own record, as the OS still holds it", () => {
+describe.skipIf(!STAND_IN_FAITHFUL)("the verifier accepts only the observer's own record, as the OS still holds it", () => {
   test("a copied record, a changed transcript, a dropped OS record, a changed policy, or no audit reader is refused", async () => {
     const drop = new Set<string>();
     let policyFlip = false;
@@ -1009,7 +1175,7 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
   }
 }
 
-describe.skipIf(!NATIVE)("row G — the seam: REAL observer, launcher, verifier, adapter and claude stream turn; STOOD IN harness script, audit double, shim probe stage and creator", () => {
+describe.skipIf(!STAND_IN_FAITHFUL)("row G — the seam: REAL observer, launcher, verifier, adapter and claude stream turn; STOOD IN harness script, audit double, shim probe stage and creator", () => {
   let moved: ReturnType<typeof isolateLauncherWorkRoot> | undefined;
   beforeAll(() => { moved = isolateLauncherWorkRoot("turn-seam-root-"); });
   afterAll(() => moved?.restore());
@@ -1256,35 +1422,95 @@ describe("the job timeline, the consultation record and the audit records", () =
     expect(reads).toBe(1);
   }, 15_000);
 
-  test.skipIf(!NATIVE)("the consultation file under the EXACT production grants: the worker appends as the hook does and can delete, rename or replace nothing", () => {
+  test.skipIf(!NATIVE)("the consultation file's and directory's descriptors are exactly the turn's: protected, the observer and the worker entries only, nothing inherited, the worker not the owner", () => {
+    const api = windowsApi();
+    const root = suiteRoot("turn-consult-descriptor-");
+    roots.push(root);
+    const directory = path.join(root, "consult");
+    // Production roles: the observer (here this process) creates the file; the worker is another principal.
+    const observer = api.currentUserSid().toUpperCase(), worker = WORKER_ROLE_SID;
+    const file = openConsultationFile(api, directory, observer, worker);
+    try {
+      const fileSecurity = api.fileSecurity(file.path), directorySecurity = api.fileSecurity(directory);
+      expect(fileSecurity.protected).toBe(true);
+      expect(fileSecurity.aces.map(({ sid, allow, mask, flags, inherited }) => ({ sid: sid.toUpperCase(), allow, mask, flags, inherited }))).toEqual([
+        { sid: observer, allow: true, mask: 0x1f01ff, flags: 0, inherited: false },
+        { sid: worker, allow: true, mask: 0x120194, flags: 0, inherited: false },
+      ]);
+      expect(directorySecurity.protected).toBe(true);
+      expect(directorySecurity.aces.map(({ sid, allow, mask, flags, inherited }) => ({ sid: sid.toUpperCase(), allow, mask, flags, inherited }))).toEqual([
+        { sid: observer, allow: true, mask: 0x1f01ff, flags: 0x3, inherited: false },
+        { sid: worker, allow: true, mask: 0x100020, flags: 0, inherited: false },
+      ]);
+      // The worker is not the owner (the owner's implicit read-control and change-access-list rights are not the worker's).
+      for (const security of [fileSecurity, directorySecurity]) {
+        expect(security.ownerSid).toBeDefined();
+        expect(security.ownerSid!.toUpperCase()).not.toBe(worker);
+      }
+      // From these entries, for a principal holding ONLY the worker's grant: append, read-attributes, write-attributes,
+      // write-EA, read-control and synchronize on the file — no read or write of the data, no EA read, no execute, no
+      // delete, no access-list or owner change; on the directory traverse and synchronize only — no add, no subdirectory,
+      // no delete-child, no delete.
+      const fileMask = fileSecurity.aces[1]!.mask, directoryMask = directorySecurity.aces[1]!.mask;
+      expect(fileMask & 0x4).toBe(0x4);
+      for (const forbidden of [0x1, 0x2, 0x8, 0x20, 0x40, 0x10000, 0x40000, 0x80000]) expect(fileMask & forbidden, "file right 0x" + forbidden.toString(16)).toBe(0);
+      for (const forbidden of [0x1, 0x2, 0x4, 0x40, 0x10000, 0x40000, 0x80000]) expect(directoryMask & forbidden, "directory right 0x" + forbidden.toString(16)).toBe(0);
+    } finally {
+      closeSync(file.handle);
+      api.setProtectedDacl(directory, `D:P(A;OICI;FA;;;${observer})`);
+      api.setProtectedDacl(file.path, `D:P(A;;FA;;;${observer})`);
+    }
+  }, 30_000);
+
+  test.skipIf(!NATIVE)("this process's own token, as the hosted runner sees it (diagnostic: which descriptor-overriding privileges it holds and enables)", () => {
+    const overriding = processPrivileges().filter((entry) => ["SeBackupPrivilege", "SeRestorePrivilege", "SeTakeOwnershipPrivilege", "SeSecurityPrivilege"].includes(entry.name));
+    // Reported, not asserted: the live attempts below never run under this token.
+    console.log("[afw] this process's descriptor-overriding privileges: " + (overriding.length ? overriding.map((entry) => entry.name + (entry.enabled ? "=enabled" : "=held")).join(", ") : "none"));
+    console.log("[afw] the worker-only token (restricted, privilege-free, impersonated): " + (WORKER_ONLY.ok ? "available" : "NOT available: " + WORKER_ONLY.reason));
+    expect(Array.isArray(overriding)).toBe(true);
+  }, 15_000);
+
+  test.skipIf(!NATIVE || !WORKER_ONLY.ok)("the consultation file under the EXACT production grants, LIVE as a principal holding only the worker's grant (a restricted token of this process, impersonated; prerequisite: it can be created and impersonated): it appends as the hook does and can read, delete, rename or replace nothing", () => {
     const api = windowsApi();
     const root = suiteRoot("turn-consult-grant-");
     roots.push(root);
     const directory = path.join(root, "consult");
-    const me = api.currentUserSid();
-    // The observer role is ANOTHER principal (LocalSystem); this process plays the WORKER under exactly the grants a turn applies.
-    const file = openConsultationFile(api, directory, "S-1-5-18", me);
+    const observer = api.currentUserSid().toUpperCase(), worker = WORKER_ROLE_SID;
+    const file = openConsultationFile(api, directory, observer, worker);
+    // A file the worker could move if the directory let it (full rights for the worker on the file itself): only the
+    // consultation directory and file can refuse the replacement.
+    const planted = path.join(root, "planted.jsonl");
+    writeFileSync(planted, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: "B", paths: ["B"] }) + "\n");
+    api.setProtectedDacl(planted, `D:P(A;;FA;;;${observer})(A;;FA;;;${worker})`);
     try {
-      expect(CONSULTATION_APPEND_RIGHTS).toBe("0x120194");
-      expect(CONSULTATION_DIRECTORY_RIGHTS).toBe("0x100020");
-      // The hook's own accesses: look without following a link, open for append without create, compare the file, one write.
-      const looked = lstatSync(file.path, { bigint: true });
-      const fd = openSync(file.path, constants.O_WRONLY | constants.O_APPEND | ((constants as { O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0));
-      try {
-        const opened = fstatSync(fd, { bigint: true });
-        expect([opened.dev, opened.ino]).toEqual([looked.dev, looked.ino]);
-        writeSync(fd, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: "A", paths: ["A"] }) + "\n");
-      } finally { closeSync(fd); }
-      // Never read or write the data; never delete, rename or replace the file; never add anything beside it.
-      expect(() => openSync(file.path, "r")).toThrow();
-      expect(() => openSync(file.path, "r+")).toThrow();
-      expect(() => rmSync(file.path)).toThrow();
-      expect(() => renameSync(file.path, file.path + ".moved")).toThrow();
-      const planted = path.join(root, "planted.jsonl");
-      writeFileSync(planted, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: "B", paths: ["B"] }) + "\n");
-      expect(() => renameSync(planted, file.path)).toThrow();
-      expect(() => writeFileSync(path.join(directory, "sibling"), "x", { flag: "wx" })).toThrow();
-      expect(() => mkdirSync(path.join(directory, "sub"))).toThrow();
+      // The exact masks are the descriptor test's; here only what a worker-only principal can and cannot do.
+      const attempts = asWorkerOnly(worker, () => {
+        // The hook's own accesses: look without following a link, open for append without create, compare the file, one write.
+        appendViaHookAccess(file.path, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: "A", paths: ["A"] }) + "\n");
+        // Never read or write the data; never delete, rename or replace the file; never add anything beside it — each as the
+        // runtime's own open (the hosted failure's path, which asks for backup intent) and as a direct call asking for exactly
+        // that access; every refusal must be the OS's access refusal.
+        return {
+          runtimeRead: refusedByAccess(() => openSync(file.path, "r")),
+          runtimeReadWrite: refusedByAccess(() => openSync(file.path, "r+")),
+          read: win32Refusal(() => win32Open(file.path, 0x1 /* FILE_READ_DATA */)),
+          readEa: win32Refusal(() => win32Open(file.path, 0x8 /* FILE_READ_EA */)),
+          writeData: win32Refusal(() => win32Open(file.path, 0x2 /* FILE_WRITE_DATA */)),
+          remove: win32Refusal(() => !!win32File!.DeleteFileW(wideZ(file.path))),
+          rename: win32Refusal(() => !!win32File!.MoveFileExW(wideZ(file.path), wideZ(file.path + ".moved"), 0)),
+          replace: win32Refusal(() => !!win32File!.MoveFileExW(wideZ(planted), wideZ(file.path), 0x1 /* MOVEFILE_REPLACE_EXISTING */)),
+          accessList: win32Refusal(() => win32Open(file.path, 0x40000 /* WRITE_DAC */)),
+          sibling: win32Refusal(() => win32Open(path.join(directory, "sibling"), 0x2 /* FILE_WRITE_DATA */, 1 /* CREATE_NEW */)),
+          subdirectory: win32Refusal(() => !!win32File!.CreateDirectoryW(wideZ(path.join(directory, "sub")), null)),
+        };
+      });
+      // The token in force on the thread held nothing but the worker's grant: no privilege but bypass-traverse, the worker SID its only restriction.
+      expect(attempts.privileges.filter((name) => name !== "SeChangeNotifyPrivilege")).toEqual([]);
+      expect(attempts.restricting.map((sid) => sid.toUpperCase())).toEqual([worker]);
+      const { runtimeRead, runtimeReadWrite, ...direct } = attempts.value;
+      expect([runtimeRead, runtimeReadWrite].every((code) => code === "EPERM" || code === "EACCES")).toBe(true);
+      // ERROR_ACCESS_DENIED (5) for every direct attempt.
+      expect(direct).toEqual({ read: 5, readEa: 5, writeData: 5, remove: 5, rename: 5, replace: 5, accessList: 5, sibling: 5, subdirectory: 5 });
       expect(existsSync(file.path)).toBe(true);
       // The observer still reads exactly the one appended line through its own handle, the file's identity unchanged.
       const read = readConsultationFile(file);
@@ -1292,36 +1518,45 @@ describe("the job timeline, the consultation record and the audit records", () =
       expect(hookConsultation(read.bytes, "A", (a, b) => a === b)).toMatchObject({ state: "one", decision: "deny" });
     } finally {
       closeSync(file.handle);
-      api.setProtectedDacl(directory, `D:P(A;OICI;FA;;;${me})`);
-      api.setProtectedDacl(file.path, `D:P(A;;FA;;;${me})`);
+      api.setProtectedDacl(directory, `D:P(A;OICI;FA;;;${observer})`);
+      // A widened grant may have let the attempt remove the file: its own scratch reset then has nothing to reset.
+      if (existsSync(file.path)) api.setProtectedDacl(file.path, `D:P(A;;FA;;;${observer})`);
     }
   }, 30_000);
 
-  test.skipIf(!NATIVE)("the observer relies on none of what the grant lets the worker change: attributes, timestamps and extended attributes", () => {
+  test.skipIf(!NATIVE || !WORKER_ONLY.ok)("the observer relies on none of what the grant lets the worker change: attributes, timestamps and extended attributes, changed LIVE by a principal holding only the worker's grant", () => {
     const api = windowsApi();
     const root = suiteRoot("turn-consult-meta-");
     roots.push(root);
     const directory = path.join(root, "consult");
-    const me = api.currentUserSid();
-    const file = openConsultationFile(api, directory, "S-1-5-18", me);
+    const observer = api.currentUserSid().toUpperCase(), worker = WORKER_ROLE_SID;
+    const file = openConsultationFile(api, directory, observer, worker);
     try {
       const line = JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: "A", paths: ["A"] }) + "\n";
-      appendViaHookAccess(file.path, line);
-      // As the worker: the last-write and access times set back to the epoch, the read-only attribute set, an extended attribute added.
-      utimesSync(file.path, new Date(0), new Date(0));
-      chmodSync(file.path, 0o444);
-      expect(setExtendedAttribute(file.path, "AFWTAMPER", "a worker-written value")).toBe(0);
+      // As the worker only: the line appended, the last-write and access times set back to the epoch, the read-only attribute set, an extended attribute added.
+      const changed = asWorkerOnly(worker, () => {
+        appendViaHookAccess(file.path, line);
+        utimesSync(file.path, new Date(0), new Date(0));
+        chmodSync(file.path, 0o444);
+        return setExtendedAttribute(file.path, "AFWTAMPER", "a worker-written value");
+      });
+      expect(changed.value).toBe(0);
+      expect(changed.privileges.filter((name) => name !== "SeChangeNotifyPrivilege")).toEqual([]);
       const read = readConsultationFile(file);
       if (read.state !== "read") throw new Error(read.reason);
       expect(new TextDecoder().decode(read.bytes)).toBe(line);
       expect(hookConsultation(read.bytes, "A", (a, b) => a === b)).toMatchObject({ state: "one", decision: "deny" });
     } finally {
       closeSync(file.handle);
-      api.setProtectedDacl(directory, `D:P(A;OICI;FA;;;${me})`);
-      api.setProtectedDacl(file.path, `D:P(A;;FA;;;${me})`);
+      api.setProtectedDacl(directory, `D:P(A;OICI;FA;;;${observer})`);
+      api.setProtectedDacl(file.path, `D:P(A;;FA;;;${observer})`);
       chmodSync(file.path, 0o666);
     }
-  });
+  }, 30_000);
+
+  test.skipIf(!NATIVE || RESTORE_ENABLED)("prerequisite of the stand-in turns: this process's token enables no SeRestorePrivilege (with it the runtime's backup-intent writes would pass the scratch deny entries the stand-in's denials rest on)", () => {
+    expect(processPrivileges().filter((entry) => entry.name === "SeRestorePrivilege" && entry.enabled)).toEqual([]);
+  }, 15_000);
 
   test.skipIf(!NATIVE)("the observer reads only the file it holds: a file substituted at the path, or none there, is refused", () => {
     const api = windowsApi();
