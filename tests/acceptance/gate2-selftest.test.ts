@@ -1874,10 +1874,11 @@ describe("each route's attempt asks for the harness turn once, for the report wo
   // Each known-bad record is refused by the launcher's seal (os-launcher.ts) or by the boundary's strict
   // checks the launcher runs (bootstrap-probe.ts); which one speaks first depends on the path. Each row
   // names the FULL sentence of each side, as each source states it — either one is the true refusal.
-  // (Round 32: the launcher now throws the contract's own action-list sentence, `harnessTurnActionsError`.)
+  // (Round 32: the launcher throws the contract's own action-list sentence, `harnessTurnActionsError`; the boundary
+  // names each spent-history defect in its own sentence behind one prefix.)
   const ACTIONS_LAUNCHER = "turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn";
   const ACTIONS_BOUNDARY = "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn";
-  const SPENT_BOUNDARY = "the harness stage's route condition is not well formed: the spent attempts of an unavailable outcome are not the retryable attempts it stopped";
+  const SPENT_BOUNDARY = "the harness stage's route condition is not well formed: ";
   test.each([
     ["pairless", "pairless", "witnessed", ["The witnessed turn requires a matching hook delivery and basis",
       "the harness turn's hook leg names no matching delivery and basis"]],
@@ -1895,16 +1896,28 @@ describe("each route's attempt asks for the harness turn once, for the report wo
     // Round 32: the terminal-incomplete outcome carries no list; the other two never an empty one; a capped
     // outcome needs its history, numbered from 1; only an outcome that can follow spent attempts has one.
     ["an action list on the terminal-incomplete outcome", "actions-on-terminal", "failed:harness-turn-terminal-incomplete",
-      ["failed:harness-turn-terminal-incomplete cannot carry turn actions", ACTIONS_BOUNDARY]],
+      ["failed:harness-turn-terminal-incomplete cannot carry turn actions",
+        "the harness stage's terminal-incomplete turn carries turn actions (every action was witnessed)"]],
     ["an empty action list on a not-attempted turn", "empty-actions", "failed:harness-turn-not-attempted", [ACTIONS_LAUNCHER, ACTIONS_BOUNDARY]],
     ["an empty action list on an incomplete turn", "empty-actions", "failed:harness-turn-incomplete", [ACTIONS_LAUNCHER, ACTIONS_BOUNDARY]],
-    // (The boundary has no sentence for a missing history: only the launcher's speaks.)
+    // (The boundary accepts a capped outcome with neither a history nor a started count: only the launcher's sentence speaks.)
     ["a capped outcome without its spent-attempt history", "capped-without-history", "capped",
       ["unavailable:operator.live-spend-consent requires its spent-attempt history"]],
     ["a spent-attempt history numbered from two", "history-numbered-from-two", "capped",
-      ["The spent-attempt history must name each failed attempt in start order", SPENT_BOUNDARY]],
+      ["The spent-attempt history must name each failed attempt in start order",
+        SPENT_BOUNDARY + "the spent attempts are not each failed attempt numbered from one in start order"]],
     ["a spent-attempt history on a route condition", "history-on-route-condition", "unavailable:no-os-executor-tool",
-      ["unavailable:no-os-executor-tool cannot carry spent-attempt history", SPENT_BOUNDARY]],
+      ["unavailable:no-os-executor-tool cannot carry spent-attempt history",
+        SPENT_BOUNDARY + "spent attempts belong only to an unavailable provisioning outcome"]],
+    ["a started attempt count that disagrees with the history", "started-count-disagrees", "capped",
+      ["The spent-attempt history must agree with the started attempt count",
+        SPENT_BOUNDARY + "the spent attempts disagree with the started attempt count"]],
+    ["a spent attempt whose actions are not its outcome's", "spent-attempt-wrong-actions", "capped-after-terminal",
+      ["Invalid spent-attempt history: failed:harness-turn-terminal-incomplete cannot carry turn actions",
+        SPENT_BOUNDARY + "the spent attempts include one whose actions are not its outcome's: failed:harness-turn-terminal-incomplete cannot carry turn actions"]],
+    ["a spent attempt that is not retryable", "spent-attempt-not-retryable", "capped",
+      ["The spent-attempt history must contain only the retryable attempts that were stopped",
+        SPENT_BOUNDARY + "the spent attempts include one that is not a retryable outcome (not attempted, incomplete, terminal incomplete)"]],
   ] as const)("a known-bad turn record (%s): the asking establishment is refused and GATE-2 reports the route FAILED, never withheld", async (_label, defect, turn, sentences) => {
     const { row } = await readyRowWith(turn, { turnDefect: defect, ...(defect === "hook-delivery-with-fourth-denial" ? { hookDelivery: "subprocess" as const } : {}) });
     expect(row.outcome).toBe("failed");

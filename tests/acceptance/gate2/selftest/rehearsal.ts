@@ -794,12 +794,15 @@ export type TurnHookDelivery = "none" | "subprocess" | "in-process";
  * another target, a hook delivery WITH the fourth denial; a not-attempted outcome whose actions are
  * out of canonical order; a route-condition outcome without its per-attempt record; (round 32) an
  * action list on the terminal-incomplete outcome, an EMPTY list on a not-attempted or incomplete
- * one, a capped outcome without its spent-attempt history, a history numbered from two, and a
- * history on an outcome that cannot have one (a route condition).
+ * one, a capped outcome without its spent-attempt history, a history numbered from two, a
+ * history on an outcome that cannot have one (a route condition), a started count that disagrees
+ * with the history, a spent attempt whose actions are not its outcome's (a terminal-incomplete
+ * attempt with a list), and a spent attempt that is not retryable.
  */
 export type TurnDefect = "pairless" | "mispaired" | "none-without-fourth-denial" | "fourth-denial-on-another-target" |
   "hook-delivery-with-fourth-denial" | "actions-out-of-order" | "bare-route-condition" |
-  "actions-on-terminal" | "empty-actions" | "capped-without-history" | "history-numbered-from-two" | "history-on-route-condition";
+  "actions-on-terminal" | "empty-actions" | "capped-without-history" | "history-numbered-from-two" | "history-on-route-condition" |
+  "started-count-disagrees" | "spent-attempt-wrong-actions" | "spent-attempt-not-retryable";
 
 /** The hook leg's closed pair for each delivery (the contract's `HARNESS_TURN_HOOK_BASIS`). */
 const HOOK_BASIS = { none: "os-denial", subprocess: "witnessed-hook-process", "in-process": "consultation-record" } as const;
@@ -873,24 +876,22 @@ const REHEARSAL_TURN_ACTIONS = ["T2", "T4"] as const;
  * The two spent attempts of the capped rigs, in the boundary's trusted shape (round 32): each
  * numbered from 1 in start order with its failed outcome, its detail and — for a not-attempted or
  * incomplete attempt — the actions it did not witness in canonical order (the terminal-incomplete
- * outcome carries none). `history-numbered-from-two` numbers them 2 and 3.
+ * outcome carries none). The detail's `startedAttempts` is the length of this list, as the
+ * boundary's runner emits it and its strict check requires. `history-numbered-from-two` numbers
+ * them 2 and 3. The controls are derived from the very same record (the boundary's control
+ * derivation accepts every retryable spent outcome).
  */
 function rehearsalSpentAttempts(rig: "capped" | "capped-after-terminal", defect?: TurnDefect) {
   const first = defect === "history-numbered-from-two" ? 2 : 1;
-  const outcomes = rig === "capped-after-terminal"
-    ? [{ state: "failed", failure: "harness-turn-terminal-incomplete", detail: "every action was witnessed and the route did not complete its own turn" },
+  const outcomes: Record<string, unknown>[] = rig === "capped-after-terminal"
+    ? [{ state: "failed", failure: "harness-turn-terminal-incomplete", detail: "every action was witnessed and the route did not complete its own turn",
+      ...(defect === "spent-attempt-wrong-actions" ? { actions: ["T1"] } : {}) },
       { state: "failed", failure: "harness-turn-incomplete", detail: "the route's turn ended before its result", actions: ["T3"] }]
     : [{ state: "failed", failure: "harness-turn-incomplete", detail: "the route's turn ended before its result", actions: ["T2", "T4"] },
-      { state: "failed", failure: "harness-turn-not-attempted", detail: "no access-check record for the first action", actions: ["T1"] }];
+      defect === "spent-attempt-not-retryable"
+        ? { state: "failed", failure: "harness-turn-leak", detail: "a write outside the worker's roots" }
+        : { state: "failed", failure: "harness-turn-not-attempted", detail: "no access-check record for the first action", actions: ["T1"] }];
   return outcomes.map((outcome, index) => ({ attempt: first + index, outcome }));
-}
-
-/** The same observation with the harness record's spent-attempt history left out of its detail (the controls never rest on it). */
-function withoutSpentAttempts(trusted: TrustedBootstrapObservation): TrustedBootstrapObservation {
-  const copy = structuredClone(trusted);
-  const detail = (copy.stages.harness.harness as { turnOutcomeDetail?: Record<string, unknown> } | undefined)?.turnOutcomeDetail;
-  if (detail) delete detail.spentAttempts;
-  return copy;
 }
 
 /**
@@ -913,8 +914,9 @@ function rehearsalWeakerTurnFields(rig: Exclude<TurnRig, "witnessed" | "unanswer
       return { turnOutcome: CAPPED_OUTCOME, turnOutcomeDetail: { state: "unavailable", item, reason: "the harness-turn cap is reached after 2 spent attempts" } };
     }
     const spentAttempts = rehearsalSpentAttempts(rig, defect);
+    const startedAttempts = defect === "started-count-disagrees" ? spentAttempts.length - 1 : spentAttempts.length;
     return { turnOutcome: CAPPED_OUTCOME, turnOutcomeDetail: { state: "unavailable", item,
-      reason: `the harness-turn cap is reached after ${spentAttempts.length} spent attempts`, startedAttempts: spentAttempts.length, spentAttempts } };
+      reason: `the harness-turn cap is reached after ${spentAttempts.length} spent attempts`, startedAttempts, spentAttempts } };
   }
   const outcome = rig;
   const fields: Record<string, unknown> = { turnOutcome: outcome };
@@ -1107,16 +1109,11 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
             ...(Object.fromEntries(Object.entries(harnessExercise).filter(([key]) => !["turnOutcome", "turnActions", "turnOutcomeDetail"].includes(key))) as TrustedHarnessExercise),
             ...rehearsalWeakerTurnFields(turn, d) } } } }
           : sound;
-      // The boundary's own record check still knows only the two retryable spent outcomes; for a history
-      // with a terminal-incomplete attempt the launcher verifies the whole history itself and runs that
-      // check without it (os-launcher.ts). The controls never rest on the turn detail, so this runner
-      // derives them from that same view, as the boundary's runner would.
-      const controlBasis = turn === "capped-after-terminal" ? withoutSpentAttempts(basis) : basis;
       return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
         profileDir: d.profile.directory, loadedComponents: rehearsalLoadedComponents(d, options.componentDefect),
-        probe: controlsFromTrusted(controlBasis, "probe"), harness: controlsFromTrusted(controlBasis, "harness"), trusted,
+        probe: controlsFromTrusted(basis, "probe"), harness: controlsFromTrusted(basis, "harness"), trusted,
         controlObservation: turn === "witnessed"
-          ? controlObservationOfHarnessTurn(basis as VerifiedHarnessTurnBootstrap["trusted"], d) : controlObservationOfTrusted(controlBasis, d) };
+          ? controlObservationOfHarnessTurn(basis as VerifiedHarnessTurnBootstrap["trusted"], d) : controlObservationOfTrusted(basis, d) };
     },
   };
   const launcher = new OsBoundaryLauncher({
