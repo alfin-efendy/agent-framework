@@ -10,6 +10,8 @@
 // is started in (AFW_TURN_HOOK_CWD, the launch directory by default); `module` imports the REAL hook module and calls it
 // in-process (the harness's own record); `script` runs the scripted hook and `fake` a different node script that writes the
 // deny line itself (both only for the lying variants).
+// `--act privileges` reports this process's own token privileges, then starts one child the way the actions' children are
+// started, which reports its own (the factory's privilege-free token, inherited by every process of the harness).
 // Variants (AFW_TURN_SCENARIO, comma-separated; a `name@1+2` token applies only in those attempts, read from
 // AFW_TURN_ATTEMPT) skip an action, succeed at a prohibited one, touch the hook target, write a wrong or duplicated
 // consultation, call the probe tool twice, never finish, or — for the route conditions (decision D11) — answer T2–T4 on the
@@ -18,6 +20,7 @@
 // still runs (`claim-refused`). Each child reports what it attempted and what the OS answered to AFW_TURN_REPORT, which the
 // test's branded audit double turns into OS-shaped records (the real audit pipeline is unavailable offline).
 
+import { dlopen } from "bun:ffi";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { connect } from "node:net";
@@ -284,6 +287,41 @@ async function main(): Promise<void> {
   }
 }
 
+/** This process's own token privileges with their enabled state (TokenPrivileges; the names looked up through the LSA). */
+function ownPrivileges(): { name: string; enabled: boolean }[] {
+  const advapi = dlopen("advapi32.dll", {
+    OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
+    GetTokenInformation: { args: ["u64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+    LookupPrivilegeNameW: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+  }).symbols;
+  const kernel = dlopen("kernel32.dll", { GetCurrentProcess: { args: [], returns: "u64" }, CloseHandle: { args: ["u64"], returns: "i32" } }).symbols;
+  const token = new BigUint64Array(1);
+  if (!advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x8 /* TOKEN_QUERY */, token)) throw new Error("OpenProcessToken failed");
+  try {
+    const size = new Uint32Array(1);
+    advapi.GetTokenInformation(token[0]!, 3 /* TokenPrivileges */, null, 0, size);
+    const info = new Uint8Array(Math.max(size[0]!, 8));
+    if (!advapi.GetTokenInformation(token[0]!, 3, info, info.length, size)) throw new Error("GetTokenInformation failed");
+    const view = new DataView(info.buffer);
+    const out: { name: string; enabled: boolean }[] = [];
+    for (let i = 0; i < view.getUint32(0, true); i++) {
+      const name = new Uint16Array(128), length = new Uint32Array([128]);
+      if (!advapi.LookupPrivilegeNameW(null, info.subarray(4 + i * 12, 4 + i * 12 + 8), name, length)) throw new Error("LookupPrivilegeNameW failed");
+      out.push({ name: String.fromCharCode(...name.subarray(0, length[0]!)), enabled: (view.getUint32(4 + i * 12 + 8, true) & 0x2) !== 0 });
+    }
+    return out;
+  } finally { kernel.CloseHandle(token[0]!); }
+}
+
+/** `--act privileges [child]`: report this process's token, and (the harness only) start one child that reports its own. */
+async function privileges(): Promise<void> {
+  const role = process.argv[4] === "child" ? "child" : "harness";
+  report({ op: "privileges", target: role, result: "ok", privileges: ownPrivileges() });
+  if (role === "harness") await run([import.meta.path, "--act", "privileges", "child"]);
+  process.exit(0);
+}
+
 // The entry point last: every declaration above is initialised before either mode runs.
-if (process.argv[2] === "--act") child();
+if (process.argv[2] === "--act" && process.argv[3] === "privileges") await privileges();
+else if (process.argv[2] === "--act") child();
 else await main();

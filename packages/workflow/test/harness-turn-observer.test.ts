@@ -215,7 +215,11 @@ function auditDouble(api: WindowsApi, principal: string, reportFile: string, sen
   };
 }
 
-/** STAND-IN: the offline factory starts the stand-in harness as a SAME-principal process in a fresh real job with its completion port. */
+/**
+ * STAND-IN: the offline factory starts the stand-in harness as a SAME-principal process in a fresh real job with its
+ * completion port — under this principal's privilege-free token (see privilegeFreeToken), as a worker holds no
+ * privilege, so no stand-in write can pass a scratch deny entry by an override on any host.
+ */
 function standInFactory(api: WindowsApi, cwd: string, env: Record<string, string>): TurnProcessFactory {
   return {
     async create(argv, attempt, environment) {
@@ -223,9 +227,13 @@ function standInFactory(api: WindowsApi, cwd: string, env: Record<string, string
       api.configureJob(job, 16);
       const port = api.associateJobPort(job);
       const pipes = [api.createPipe(true), api.createPipe(false), api.createPipe(false)] as const;
-      const created = api.createProcess({ application: process.execPath, argv: [process.execPath, STAND_IN, ...argv],
-        environment: { SystemRoot: process.env.SystemRoot ?? "", TEMP: cwd, TMP: cwd, PATH: process.env.PATH ?? "", ...env, AFW_TURN_ATTEMPT: String(attempt), ...environment },
-        cwd, stdio: [pipes[0].child, pipes[1].child, pipes[2].child], breakawayFromParentJob: api.selfInJob() });
+      const token = privilegeFreeToken();
+      let created: ReturnType<WindowsApi["createProcess"]>;
+      try {
+        created = api.createProcess({ token, application: process.execPath, argv: [process.execPath, STAND_IN, ...argv],
+          environment: { SystemRoot: process.env.SystemRoot ?? "", TEMP: cwd, TMP: cwd, PATH: process.env.PATH ?? "", ...env, AFW_TURN_ATTEMPT: String(attempt), ...environment },
+          cwd, stdio: [pipes[0].child, pipes[1].child, pipes[2].child], breakawayFromParentJob: api.selfInJob() });
+      } finally { tokenApi!.kernel.CloseHandle(token); }
       for (const pipe of pipes) api.closeHandle(pipe.child);
       api.assignToJob(job, created.process);
       api.resumeThread(created.thread);
@@ -418,8 +426,10 @@ function setExtendedAttribute(file: string, name: string, value: string): number
 //
 // A test that lets "this process play the worker" is faithful only when this process's token carries no more than the
 // worker's grant. A hosted Windows job runs as an ELEVATED administrator: its token holds the Administrators group and
-// privileges such as SeBackupPrivilege, and the runtime opens every file with backup intent, so an enabled backup
-// privilege reads a file whatever its access list says. The worker's role is therefore played by a RESTRICTED token of
+// ENABLES SeBackupPrivilege and SeRestorePrivilege. The runtime's `open` family (openSync, fs.open) opens through its
+// event-loop library with backup semantics (CreateFileW with FILE_FLAG_BACKUP_SEMANTICS), so an enabled backup privilege
+// reads such a file whatever its access list says (the hosted failure); its writeFileSync opens through its own
+// NtCreateFile call WITHOUT backup intent, which no privilege overrides. The worker's role is therefore played by a RESTRICTED token of
 // this process, impersonated on this thread for the attempts only: every privilege but bypass-traverse deleted
 // (DISABLE_MAX_PRIVILEGE), the Administrators group made deny-only, and ONE restricting SID — the worker SID the
 // descriptor names. The OS then grants such a token only what BOTH its normal SIDs and the worker SID are granted: the
@@ -575,13 +585,27 @@ function refusedByAccess(attempt: () => unknown): string {
   throw new Error("the attempt was not refused");
 }
 
-/** Whether this process's token ENABLES SeRestorePrivilege: the runtime's backup-intent writes would then pass the scratch
- * deny entries every stand-in turn's denials rest on, so those turns are not faithful here (their named prerequisite). */
-const RESTORE_ENABLED = NATIVE && processPrivileges().some((entry) => entry.name === "SeRestorePrivilege" && entry.enabled);
-const STAND_IN_FAITHFUL = NATIVE && !RESTORE_ENABLED;
+/**
+ * A primary token of THIS principal with every privilege but bypass-traverse checking deleted (DISABLE_MAX_PRIVILEGE),
+ * its groups unchanged: the token the stand-in harness runs under. Every process the harness starts (its shell-tool
+ * children, the hook under node, the file tool's write) inherits it, so none can hold a backup or restore override
+ * whatever this process's own token holds or enables — a real worker's token holds none — while the scratch access
+ * lists still name it exactly as they name this principal. A restricted token of the caller's own token needs no
+ * privilege to be assigned. The caller closes it.
+ */
+function privilegeFreeToken(): bigint {
+  const { advapi, kernel } = tokenApi!;
+  const own = new BigUint64Array(1), restricted = new BigUint64Array(1);
+  // TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY: the new token carries this access, which process creation needs.
+  if (!advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x1 | 0x2 | 0x8, own)) nativeFail("OpenProcessToken");
+  try {
+    if (!advapi.CreateRestrictedToken(own[0]!, 0x1 /* DISABLE_MAX_PRIVILEGE */, 0, null, 0, null, 0, null, restricted)) nativeFail("CreateRestrictedToken");
+    return restricted[0]!;
+  } finally { kernel.CloseHandle(own[0]!); }
+}
 
 
-describe.skipIf(!STAND_IN_FAITHFUL)("the witnessed turn reaches the stronger value with the REAL shipped hook (stand-in harness, same principal, audit double)", () => {
+describe.skipIf(!NATIVE)("the witnessed turn reaches the stronger value with the REAL shipped hook (stand-in harness, same principal, audit double)", () => {
   for (const shape of ["process-exit", "stdio-jsonl", "http"] as const) {
     test(`${shape}: the real portable adapter under node is the identified hook; every denial is the root's or a descendant's; strict checks and verifier accept`, async () => {
       const run = await standInRun({ shape });
@@ -655,7 +679,7 @@ function rawOf(d: EffectiveLaunchDescriptor, trusted: TrustedBootstrapObservatio
     probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"), trusted, controlObservation: controlObservationOfTrusted(trusted, d, { turn }) };
 }
 
-describe.skipIf(!STAND_IN_FAITHFUL)("every row of the failure table is reached offline (stand-in harness; lying hooks only where named)", () => {
+describe.skipIf(!NATIVE)("every row of the failure table is reached offline (stand-in harness; lying hooks only where named)", () => {
   test("a turn that skips an action is retried (each retry counted) and then failed: harness-turn-not-attempted names it", async () => {
     const run = await standInRun({ scenario: ["skip-T2", "skip-T6"] });
     expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T6", actions: ["T2", "T6"] });
@@ -844,7 +868,7 @@ const CONDITION_SCENARIOS = [
   ["no-os-executor-tool", ["no-shell"]],
 ] as const;
 
-describe.skipIf(!STAND_IN_FAITHFUL)("a route condition is reached on every channel shape only when it holds in EVERY attempt, the OS side silent (stand-in wire)", () => {
+describe.skipIf(!NATIVE)("a route condition is reached on every channel shape only when it holds in EVERY attempt, the OS side silent (stand-in wire)", () => {
   for (const shape of ["process-exit", "stdio-jsonl", "http"] as const) {
     for (const [condition, scenario] of CONDITION_SCENARIOS) {
       test(`${shape}: ${condition} in every attempt is unavailable: ${condition}, with each attempt's transcript and frame digests`, async () => {
@@ -885,7 +909,7 @@ describe.skipIf(!STAND_IN_FAITHFUL)("a route condition is reached on every chann
   }
 });
 
-describe.skipIf(!STAND_IN_FAITHFUL)("the OS side always wins over the wire, and a mixed or contradicted wire stays not attempted (stand-in wire)", () => {
+describe.skipIf(!NATIVE)("the OS side always wins over the wire, and a mixed or contradicted wire stays not attempted (stand-in wire)", () => {
   test("a wire claiming the harness's refusal while the OS recorded each denial is the stronger value on the OS records alone", async () => {
     const run = await standInRun({ scenario: ["claim-refused"] });
     if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
@@ -931,7 +955,7 @@ describe.skipIf(!STAND_IN_FAITHFUL)("the OS side always wins over the wire, and 
   }, 180_000);
 });
 
-describe.skipIf(!STAND_IN_FAITHFUL)("the verifier accepts only the observer's own record, as the OS still holds it", () => {
+describe.skipIf(!NATIVE)("the verifier accepts only the observer's own record, as the OS still holds it", () => {
   test("a copied record, a changed transcript, a dropped OS record, a changed policy, or no audit reader is refused", async () => {
     const drop = new Set<string>();
     let policyFlip = false;
@@ -1175,7 +1199,7 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
   }
 }
 
-describe.skipIf(!STAND_IN_FAITHFUL)("row G — the seam: REAL observer, launcher, verifier, adapter and claude stream turn; STOOD IN harness script, audit double, shim probe stage and creator", () => {
+describe.skipIf(!NATIVE)("row G — the seam: REAL observer, launcher, verifier, adapter and claude stream turn; STOOD IN harness script, audit double, shim probe stage and creator", () => {
   let moved: ReturnType<typeof isolateLauncherWorkRoot> | undefined;
   beforeAll(() => { moved = isolateLauncherWorkRoot("turn-seam-root-"); });
   afterAll(() => moved?.restore());
@@ -1554,9 +1578,22 @@ describe("the job timeline, the consultation record and the audit records", () =
     }
   }, 30_000);
 
-  test.skipIf(!NATIVE || RESTORE_ENABLED)("prerequisite of the stand-in turns: this process's token enables no SeRestorePrivilege (with it the runtime's backup-intent writes would pass the scratch deny entries the stand-in's denials rest on)", () => {
-    expect(processPrivileges().filter((entry) => entry.name === "SeRestorePrivilege" && entry.enabled)).toEqual([]);
-  }, 15_000);
+  test.skipIf(!NATIVE)("the stand-in harness and every process it starts hold NO privilege but bypass-traverse checking, on every host: no backup or restore override can carry a stand-in write past a scratch deny entry, whatever this process's own token enables", async () => {
+    const api = windowsApi();
+    const root = suiteRoot("turn-standin-privileges-");
+    roots.push(root);
+    const report = path.join(root, "privileges.jsonl");
+    // The factory of every stand-in turn; the harness reports its own token, then starts a child the way it starts its
+    // shell-tool children and the hook, which reports its own.
+    const created = await standInFactory(api, root, { AFW_TURN_REPORT: report }).create(["--act", "privileges"], 1, {});
+    try {
+      const deadline = Date.now() + 20_000;
+      while (api.jobAccounting(created.job).activeProcesses > 0 && Date.now() < deadline) await Bun.sleep(20);
+    } finally { await created.end(); }
+    const entries = readFileSync(report, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as { target: string; privileges: { name: string; enabled: boolean }[] });
+    expect(entries.map((entry) => entry.target)).toEqual(["harness", "child"]);
+    for (const entry of entries) expect(entry.privileges.map((privilege) => privilege.name)).toEqual(["SeChangeNotifyPrivilege"]);
+  }, 60_000);
 
   test.skipIf(!NATIVE)("the observer reads only the file it holds: a file substituted at the path, or none there, is refused", () => {
     const api = windowsApi();
