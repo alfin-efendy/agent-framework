@@ -26,12 +26,24 @@
 //     denials (no witnessed harness-worker denials): the derived `probe.harness-turn`. The
 //     contract REQUIRES it on every withheld harness-dependent leg it derives it for, so it is
 //     named whenever the contract derives it — beside every concurrent blocker, whether or not
-//     any route passed this runner's probe rule (W67C-005).
+//     any route passed this runner's probe rule (W67C-005);
+//   - for a harness-dependent leg (round 28), the turn provisioning item `os.denial-audit`
+//     exactly as the contract derives it from the bound detection (`gate3SelectionPrerequisites`):
+//     on each of the seven legs whether or not its selection is available, beside every other
+//     blocker — never on the two OS-only legs (the contract derives nothing for them);
+//   - for a harness-dependent leg whose selection is withheld by the routes' SEALED turn outcomes
+//     (round 28: `unavailable:<item>` or `not-requested:<item>`, a route condition, or a cap
+//     refusal `unavailable:operator.live-spend-consent` with consent detected), exactly the items
+//     of the contract's verified turn selection, which its derivation carries; a route condition
+//     contributes no vocabulary item.
+// A selection whose ONLY obstacle is a sealed `failed:` turn outcome on a provisioned, consented
+// runner is not withheld: the leg FAILS by that outcome (`gate3LegTurnFailure`, the contract's
+// `gate3TurnFailure`), before any dispatch, never `unsupported`.
 // Only routes with witnessed harness-worker denials (`harnessWorkerDenials`) are selected.
 // Each id is kept only when the contract admits it for the leg
 // (`gate3PrerequisiteAdmissible`). An empty list means the leg must RUN.
 
-import { evidenceDigest, type ConfinementEvidence, type ProbeRouteEvidence } from "@afw/schemas";
+import { evidenceDigest, gate3TurnFailure, TURN_PROVISIONING_ITEMS, type ConfinementEvidence, type ProbeRouteEvidence } from "@afw/schemas";
 import {
   canonicalPrerequisites, detectedMissing, gate3EvidenceContextOf, gate3PrerequisiteAdmissible, gate3SelectionOf, gate3SelectionPrerequisites,
   HARNESS_TURN_PREREQUISITE, harnessItems, PHASE1_DRIVER_IDS, pinKeyOf, probeLegOf, provisioningSnapshotOf, readLauncherIssuance, RUNNER_PROVISIONING_ITEMS,
@@ -97,7 +109,9 @@ export function gate3Plan(ctx: Phase1Context): Gate3Plan {
   const snapshot = provisioningSnapshotOf(ctx.provisioning, ctx.declaration);
   const binding = bound.get(ctx);
   const verified = binding?.consistent === true;
-  const context = verified ? binding.context : gate3EvidenceContextOf({ revision: ctx.revision, declaration: snapshot.declaration, routes: [] });
+  // Unverified: no route, but the snapshot's own detection, so a detected-missing turn item is still named.
+  const context = verified ? binding.context
+    : gate3EvidenceContextOf({ revision: ctx.revision, declaration: snapshot.declaration, detection: snapshot.detection, routes: [] });
   const all = verified ? verifiedRoutes(ctx, snapshot, context) : [];
   const harnessOf = (r: RouteOutcome) => pinKeyOf(r.driver, r.route);
   const declared = all.filter((r) => { const h = harnessOf(r); return h !== undefined && snapshot.declaration.harnesses.includes(h); })
@@ -136,11 +150,26 @@ export function selectionAvailable(leg: PlannedLeg, plan: Gate3Plan): boolean {
   return true;
 }
 
+/**
+ * Round 28: the reason a harness-dependent leg FAILS because its selection's only obstacle is a
+ * sealed `failed:` turn outcome on a provisioned, consented runner (the contract's
+ * `gate3TurnFailure` over the bound context; the same text its withholding rule reports).
+ * Undefined otherwise — always for an unverified plan, whose context holds no route.
+ */
+export function gate3LegTurnFailure(leg: PlannedLeg, plan: Gate3Plan): string | undefined {
+  const failure = gate3TurnFailure(leg, plan.context);
+  return failure === undefined ? undefined : `${leg} requires a witnessed harness turn: ${failure}`;
+}
+
 /** The exact prerequisites that withhold `leg` (empty: the leg must run). */
 export function gate3LegPrerequisites(leg: PlannedLeg, plan: Gate3Plan): ProvisioningItemId[] {
   const missing = new Set<ProvisioningItemId>(detectedMissing(plan.snapshot));
   const ids: ProvisioningItemId[] = RUNNER_PROVISIONING_ITEMS.filter((id) => missing.has(id));
   if (PAID.includes(leg) && missing.has("operator.live-spend-consent")) ids.push("operator.live-spend-consent");
+  // The contract's derivation over the bound context (empty for the two OS-only legs). Its turn
+  // item is named on every harness-dependent leg, selection or not, beside every other blocker.
+  const derived = gate3SelectionPrerequisites(leg, plan.context);
+  ids.push(...derived.filter((id) => (TURN_PROVISIONING_ITEMS as readonly string[]).includes(id)));
   if (!selectionAvailable(leg, plan)) {
     for (const harness of plan.snapshot.declaration.harnesses) ids.push(...harnessItems(harness).filter((id) => missing.has(id)));
     if (missing.has("operator.harness-provisioning")) ids.push("operator.harness-provisioning");
@@ -148,9 +177,9 @@ export function gate3LegPrerequisites(leg: PlannedLeg, plan: Gate3Plan): Provisi
         missing.has("route.opencode-free-model.reachable")) ids.push("route.opencode-free-model.reachable");
     // Derived from the verified selection only (never declared, never detected). The model-family
     // item is named when declared routes were exercised or nothing else withholds the leg; the
-    // harness turn whenever the contract derives it (its validator requires it on the row).
+    // harness turn whenever the contract derives it (its validator requires it on the row); a
+    // verified turn selection's own items with it (they need exercised declared routes).
     if (plan.verified) {
-      const derived = gate3SelectionPrerequisites(leg, plan.context);
       if (plan.exercised.length > 0 || ids.length === 0) ids.push(...derived);
       else if (derived.includes(HARNESS_TURN_PREREQUISITE)) ids.push(HARNESS_TURN_PREREQUISITE);
     }

@@ -11,7 +11,8 @@
 //              launcher's control observation itself, digest-bound to it;
 //   denied     the observation's `harnessWrite` control: the harness worker's own write,
 //              performed in the witnessed harness turn (`harness-turn`, `harness-worker`,
-//              the turn's process id), denied by the OS with the sentinel unchanged and the
+//              the turn's process id, the launcher-sealed v2 turn summary since round 28),
+//              denied by the OS with the sentinel unchanged and the
 //              new target absent, recorded under THIS worker's account, grant and attempt;
 //   refused    the identical OS-required step where the driver id resolves to a route that
 //              attests only a tool-policy observation (an operator-registered in-process

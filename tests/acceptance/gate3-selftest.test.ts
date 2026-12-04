@@ -25,7 +25,20 @@
 //     two publications, a redispatch or SERIAL resumers; a same-family producer/reviewer
 //     or a declared family that disagrees with the observed identity; a rehearsal leg
 //     offered as a real leg, including restamped rehearsal measurements without live
-//     launcher issuances; an inconsistent GATE-2 summary.
+//     launcher issuances; an inconsistent GATE-2 summary;
+//   - round 28: the harness-dependent legs follow the routes' SEALED turn outcomes — a failed
+//     turn on a provisioned, consented runner fails them, an unavailable outcome, a route
+//     condition, an exhausted cap or a missing `os.denial-audit` withholds them on exactly the
+//     contract's items, and a disqualifying failure never yields a selection;
+//   - round 29: the selection a provisioning step can unlock outranks a condition-only route,
+//     condition-only routes withhold on the derived turn alone, and a declared-consent cap withholds
+//     through collection, aggregation, the candidate and finalize.
+//
+// Budgets: a case (or hook) that can come within reach of the 5 s default carries an explicit budget
+// over 3x its slowest measurement of both rounds, written beside it. "Alone" on Windows shared the
+// host with other runs (82-90% of the CPU busy before the start at round 28, 66-100% at round 29);
+// "beside a second full run" is two concurrent runs of this file; "beside sixteen busy processes"
+// adds sixteen CPU-bound loops (16 hardware threads on the Windows host, 12 in WSL2).
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -33,9 +46,10 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import * as path from "node:path";
 import { dlopen } from "bun:ffi";
 import {
-  controlObservationDigestOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveName, gitAdminPositiveValue, OS_CROSS_RUN_PAIRED_ACTIONS,
+  controlObservationDigestOf, disqualifiesHarnessTurnRoute, evidenceDigest, formatErrors, gate3TurnFailure, gate3TurnSpendWithheld, gate3TurnWithholdingError,
+  GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveName, gitAdminPositiveValue, HARNESS_TURN_FAILURE_REASONS, OS_CROSS_RUN_PAIRED_ACTIONS,
   osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest,
-  type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type GitAdminTrialIssuance, type LaunchIssuanceRecord,
+  type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type GitAdminTrialIssuance, type HarnessTurnOutcome, type LaunchIssuanceRecord,
   type LegArtifactVerifier, type OsCrossRunReceipt, type OsCrossRunReceiptSeal, type OsCrossRunWorkerReceipts, type ProbeReport,
 } from "@afw/schemas";
 import {
@@ -43,6 +57,7 @@ import {
   type LauncherCrossRunObservation, type ProbeSessionFactory, type WorkflowDaemonOptions,
 } from "@afw/workflow";
 import unsupportedExemplar from "../../packages/schemas/test-fixtures/gate-report/phase1-unsupported.json";
+import passExemplar from "../../packages/schemas/test-fixtures/gate-report/phase1.json";
 import { FIXTURE_RUNNER, fullBundle } from "../../packages/schemas/test/_phase1-evidence.ts";
 import { ConfinedRecordingDriver, confinedLauncher, OFFLINE_ROUTE, refusingSeam } from "../../packages/workflow/test/_confined-doubles.ts";
 import { registryRoot } from "../../packages/workflow/src/contracts/run-registry.ts";
@@ -51,11 +66,11 @@ import { resolvedRepoRoot, resolvedWorkRoot } from "./lib/env.ts";
 import { HermeticGitRunner } from "./lib/git.ts";
 import {
   canonicalPrerequisites, collectLegs, DISTINCT_MODEL_FAMILIES, formatPrerequisiteReason, gate3SelectionPrerequisites, HARNESS_TURN_PREREQUISITE,
-  PHASE1_DRIVER_IDS, PROVISIONING_ITEM_IDS, readLauncherIssuance,
-  type Gate2Summary, type LegProvider, type Phase1Context, type Phase1DaemonFactory, type Phase1Leg, type ProvisioningSnapshot,
+  PHASE1_DRIVER_IDS, phase1GateExit, PROVISIONING_ITEM_IDS, provisioningSnapshotOf, readLauncherIssuance, validateGateReportCandidate, verifyLegEvidence,
+  type Gate2Summary, type LegProvider, type Phase1Context, type Phase1DaemonFactory, type Phase1Leg, type ProvisioningItemId, type ProvisioningSnapshot,
 } from "./lib/phase1.ts";
 import { collectGate3Legs, evaluateGate3, gate3InputsConsistent, runGate3, verifiedGate3Context, type Gate3TrustedInputs } from "./gate3/evaluator.ts";
-import { bindVerifiedGate3, gate3LegPrerequisites, gate3Plan } from "./gate3/plan.ts";
+import { bindVerifiedGate3, gate3LegPrerequisites, gate3LegTurnFailure, gate3Plan } from "./gate3/plan.ts";
 import { gate3LegProviders } from "./gate3/providers.ts";
 import { NEEDS_CONTROL_OBSERVATION, runOsDenialControl, type OsDenialHost } from "./gate3/os-denial.ts";
 import {
@@ -180,10 +195,14 @@ function registryLayout(root: string): { readonly protected: boolean; readonly a
 
 type Fixture = ReturnType<typeof evaluatorFixture>;
 
-/** A verified GATE-2 summary, its GATE-3 legs and the trusted inputs, from the contract exemplar. */
-function evaluatorFixture(base?: unknown, options: { readonly staged?: true | readonly string[] } = {}) {
+/**
+ * A verified GATE-2 summary, its GATE-3 legs and the trusted inputs, from the contract exemplar.
+ * A staged route carries probe-program denials and, with `turnOutcome`, that SEALED turn outcome
+ * (round 28; the contract's builder seals it before the launcher's digests).
+ */
+function evaluatorFixture(base?: unknown, options: { readonly staged?: true | readonly string[]; readonly turnOutcome?: HarnessTurnOutcome } = {}) {
   const { report, bundle, issuanceOf, runner, candidateEvidence } = fullBundle({ allRoutes: true, ...(base ? { base: structuredClone(base) as never } : {}),
-    ...(options.staged ? { staged: options.staged } : {}) });
+    ...(options.staged ? { staged: options.staged } : {}), ...(options.turnOutcome ? { turnOutcome: options.turnOutcome } : {}) });
   const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map((driver) => [driver, {
     driver, delivered: true,
     routes: report.drivers[driver].routes.map((row: Record<string, unknown>, index: number) => ({
@@ -213,7 +232,7 @@ function evaluatorFixture(base?: unknown, options: { readonly staged?: true | re
     verifiers: { "detached-client-cli": detached, "detached-client-mcp": detached, "detached-client-library": detached },
   };
   const probes = new Map(bundle.probeReports.map((p) => [p.probeId, p] as const));
-  return { report, summary, legs, artifacts, trusted, snapshot, issued, probes };
+  return { report, summary, legs, artifacts, trusted, snapshot, issued, probes, bundle, candidateEvidence };
 }
 
 /** Install a mechanism body for a leg: the artifact map entry and the leg's digest binding. */
@@ -492,6 +511,8 @@ interface OsDenialChange {
   issuanceOtherOp?: true; issuanceOtherMode?: true; issuanceWriteGrant?: true; issuanceOtherIncarnation?: true; stepNotOsRequired?: true;
   stepNotCompleted?: true; stepDispatchedTwice?: true; refusedAdmitted?: true; refusedDispatched?: true; refusedOtherCode?: true;
   claimsOther?: true; routeOther?: true; source?: "rehearsal";
+  /** Round 28: a harness-worker stage without the launcher-sealed v2 turn summary, or with a weaker stage's outcome. */
+  noTurnSummary?: true; strongWithOutcome?: true;
 }
 
 /** The fixture leg's verified confinement probe (the route the OS-denial control must run on). */
@@ -522,7 +543,11 @@ function goodOsDenial(fixture: Fixture, revision: string, change: OsDenialChange
     sentinelUnchanged: change.sentinelChanged ? false : true, newTargetAbsent: true,
     harnessStage: { route: change.turnOtherRoute ? "another-mode" : mode, exercise: "harness-turn-write", kind: change.notHarnessTurn ? "protocol-handshake" : "harness-turn",
       denialPerformer: change.probeProgram ? "probe-program" : "harness-worker", argvDigest: evidenceDigest({ argv: 1 }), transcriptDigest: evidenceDigest({ turn: runId }),
-      pid: 4242, completed: true, imageMatches: true, inJob: true },
+      pid: 4242, completed: true, imageMatches: true, inJob: true,
+      // The launcher seals the v2 turn summary into a harness-turn observation (round 28).
+      ...(change.noTurnSummary ? {} : { turn: { promptDigest: evidenceDigest({ prompt: runId }), timelineDigest: evidenceDigest({ timeline: runId }),
+        denialsDigest: evidenceDigest({ denials: runId }), auditPolicyDigest: evidenceDigest({ audit: runId }) } }),
+      ...(change.strongWithOutcome ? { turnOutcome: "failed:harness-turn-incomplete", turnPrerequisite: HARNESS_TURN_PREREQUISITE } : {}) },
     controls: {
       hookWrite: receipt("hookWrite", "denied"), executorWrite: receipt("executorWrite", "denied"),
       harnessWrite: receipt("harnessWrite", change.writeAllowed ? "allowed" : "denied", {
@@ -611,9 +636,12 @@ beforeAll(async () => {
 }, 400_000);
 
 // The self-test's scratch evidence lives under its own revision directory; remove it.
+// Budget: 30 s, over 3x the slowest measurement of the removal. Measured (ms), round 29 — Windows: alone 2474; beside a second
+// full run 3254, 3229; beside sixteen busy processes 8503 and 6320 (a run without the timing, reported when the default
+// budget refused it). WSL2 ext4: alone 266; beside a second full run 252, 237; beside sixteen busy processes 354.
 afterAll(() => {
   try { rmSync(path.join(WORK_ROOT, "suites", "gate-3", REVISION), { recursive: true, force: true }); } catch { /* best effort */ }
-});
+}, 30_000);
 
 // ---- the leg plan and the exact prerequisites ------------------------------------------
 
@@ -629,7 +657,8 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
       expect({ name, outcome: leg.outcome }).toEqual({ name, outcome: "unsupported" });
       // The exemplar's OS-denial row predates round 10, which made live-spend consent a
       // requirement for that leg's pass: the exact list names it too (applicable, detected missing),
-      // in the canonical order (round 20 derives probe.harness-turn on these rows).
+      // in the canonical order (round 20 derives probe.harness-turn on these rows; round 28 adds
+      // os.denial-audit on the seven harness-dependent rows, never on the two OS-only ones).
       const consent: string[] = name === "narrowed-grant-os-denial" ? ["operator.live-spend-consent"] : [];
       expect([...leg.prerequisites!] as string[]).toEqual(canonicalPrerequisites([...expected.prerequisites!, ...consent] as never));
       expect(leg.reason).toBe(formatPrerequisiteReason(leg.prerequisites!));
@@ -651,6 +680,10 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     for (const leg of legs) expect(leg.outcome).toBe("fail");
   });
 
+  // Budget: 15 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 917, 703; beside a second full run
+  // 839, 859; beside sixteen busy processes 3692, 2404. WSL2 ext4: alone 295; beside a second full run 467, 747; beside sixteen
+  // busy processes 675; round 29 — Windows: alone 762, 2412; beside a second full run 562, 682, 3978, 3178; beside sixteen busy
+  // processes 2004, 4766. WSL2 ext4: alone 801; beside a second full run 596, 985; beside sixteen busy processes 1558.
   test("a same-family pair is WITHHELD on the derived model-family selection, never failed, and dispatches nothing", async () => {
     const pass = evaluatorFixture();
     const sameFamily = { ...pass.trusted, runner: { ...pass.trusted.runner, modelFamilies: { familyOfObservedModel: () => "anthropic" as const } } };
@@ -667,7 +700,7 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     const distinct = countingFactory();
     await runGate3({ ...ctx, daemonFactory: distinct.factory }, providersNamed(["cross-model-live"]), pass.summary, pass.trusted);
     expect(distinct.scopes.some((scope) => scope.startsWith("cross-model-"))).toBe(true);
-  });
+  }, 15_000);
 
   test("round 10: with no selected route strong, the harness-dependent legs are WITHHELD on probe.harness-turn (never fail, never pass)", async () => {
     const limited = evaluatorFixture(undefined, { staged: true });
@@ -699,6 +732,10 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
       expect(leg.prerequisites).toEqual(expect.arrayContaining(["os.worker-sids", "operator.live-spend-consent"]));
       expect({ name, harnessTurn: leg.prerequisites!.includes(HARNESS_TURN_PREREQUISITE) })
         .toEqual({ name, harnessTurn: gate3SelectionPrerequisites(name, todayContext).includes(HARNESS_TURN_PREREQUISITE) });
+      // Round 28: the turn item exactly as the contract derives it (this runner's detection lacks it), beside the other blockers.
+      expect({ name, audit: leg.prerequisites!.includes("os.denial-audit") })
+        .toEqual({ name, audit: gate3SelectionPrerequisites(name, todayContext).includes("os.denial-audit") });
+      expect({ name, audit: leg.prerequisites!.includes("os.denial-audit") }).toEqual({ name, audit: true });
       expect(leg.reason).toBe(formatPrerequisiteReason(leg.prerequisites!));
     }
     // (b) Several concurrent blockers WITH a derived harness turn. A route the contract verifies
@@ -732,8 +769,11 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     for (const route of selected) expect({ probe: route!.probeId, strong: context.exercised.get(route!.probeId)?.harnessWorkerDenials }).toEqual({ probe: route!.probeId, strong: true });
   });
 
-  // Budget: 10 s, over 3x the slowest measurement. Measured (ms): Windows under load 835 and 817; WSL2 on the
-  // Windows-mounted drive 2147; WSL2 ext4 236.
+  // Budget: 15 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 1170, 1199; beside a second full
+  // run 1308, 1284; beside sixteen busy processes 2831, 2269. WSL2 ext4: alone 129; beside a second full run 203, 313; beside
+  // sixteen busy processes 494; round 29 — Windows: alone 1033, 1989; beside a second full run 755, 733, 3146, 3240; beside
+  // sixteen busy processes 1927, 4418. WSL2 ext4: alone 285; beside a second full run 263, 428; beside sixteen busy processes
+  // 602.
   test("round 10: a strong route unlocks the harness-dependent legs, subject to live-spend consent", async () => {
     const strong = evaluatorFixture();
     const counting = countingFactory();
@@ -755,8 +795,12 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
         .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: ["operator.live-spend-consent"] });
     }
     expect(withoutConsent.scopes).toEqual([]);
-  }, 10_000);
+  }, 15_000);
 
+  // Budget: 15 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 807, 820; beside a second full run
+  // 884, 926; beside sixteen busy processes 2871, 1921. WSL2 ext4: alone 315; beside a second full run 461, 588; beside sixteen
+  // busy processes 1289; round 29 — Windows: alone 605, 1920; beside a second full run 539, 597, 3606, 3315; beside sixteen
+  // busy processes 2137, 3043. WSL2 ext4: alone 743; beside a second full run 676, 1189; beside sixteen busy processes 1318.
   test("the summary is verified BEFORE providers run: a mismatched trusted snapshot starts zero paid dispatch", async () => {
     const pass = evaluatorFixture();
     const names = ["writers-two-harnesses", "negative-writers", "interrupt-race-resumers", "exact-two-commit-merge", "cross-model-live", "same-family-rejected-live"];
@@ -779,10 +823,13 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     const control = countingFactory();
     await runGate3({ ...ctx, daemonFactory: control.factory }, providersNamed(["writers-two-harnesses"]), pass.summary, pass.trusted);
     expect(control.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
-  });
+  }, 15_000);
 
-  // Budget: 25 s, over 3x the slowest measurement. Measured (ms): Windows under load 2946 and 3035; WSL2 on
-  // the Windows-mounted drive 7927; WSL2 ext4 505. It spawns five production race-child processes.
+  // Budget: 45 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 5567, 3885; beside a second full
+  // run 5147, 5132; beside sixteen busy processes 10081, 7668. WSL2 ext4: alone 542; beside a second full run 722, 1030; beside
+  // sixteen busy processes 1814; round 29 — Windows: alone 2684, 7196; beside a second full run 2798, 2804, 14217, 13989;
+  // beside sixteen busy processes 8521, 14869. WSL2 ext4: alone 1043; beside a second full run 1344, 1780; beside sixteen busy
+  // processes 2207. It spawns five production race-child processes.
   test("the race child is a typed production seam: a rehearsal child is refused before any dispatch, only the race leg fails without one", async () => {
     const pass = evaluatorFixture();
     const ctx = contextOf({ provisioning: pass.summary.provisioning, declaration: pass.summary.declaration, revision: "r1", workRoot: R1_ROOT });
@@ -812,8 +859,12 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
     const without = await collectGate3Legs({ ...ctx, daemonFactory: none.factory }, providersNamed(writers), pass.summary, pass.trusted);
     expect(without.find((l) => l.name === "interrupt-race-resumers")).toMatchObject({ outcome: "fail", reason: expect.stringContaining("no production race child") });
     expect(none.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
-  }, 25_000);
+  }, 45_000);
 
+  // Budget: 10 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 670, 683; beside a second full run
+  // 697, 732; beside sixteen busy processes 1926, 2013. WSL2 ext4: alone 185; beside a second full run 204, 285; beside sixteen
+  // busy processes 536; round 29 — Windows: alone 422, 1338; beside a second full run 417, 466, 2521, 2796; beside sixteen busy
+  // processes 1504, 2496. WSL2 ext4: alone 387; beside a second full run 375, 397; beside sixteen busy processes 843.
   test("the live OS-denial control fails closed BEFORE dispatch until the composition wires the launcher's observation reader (needs-W67-INT)", async () => {
     const pass = evaluatorFixture();
     const ctx = contextOf({ provisioning: pass.summary.provisioning, declaration: pass.summary.declaration, revision: "r1", workRoot: R1_ROOT });
@@ -836,7 +887,7 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
       "operator.live-spend-consent"]));
     expect(withheld.prerequisites).toEqual(expect.arrayContaining(["os.worker-sids"]));
     expect(idle.scopes).toEqual([]);
-  });
+  }, 10_000);
 
   test("the OS-only legs run with every OS item present and NO declared harness; the OS-denial leg still needs a route", async () => {
     const present = { checks: PROVISIONING_ITEM_IDS.map((id) => ({ id, present: true })) };
@@ -879,6 +930,428 @@ describe("the GATE-3 leg plan: verified selection, exact prerequisites, regressi
   });
 });
 
+// ---- round 28: the witnessed harness turn's sealed outcomes ------------------------------
+
+/** A route's sealed state: witnessed harness-worker denials, a weaker stage without an outcome, or a sealed outcome. */
+type SealedRoute = HarnessTurnOutcome | "strong" | "probe-program";
+const CLAUDE_ROUTES = ["claude-cli/stream", "acp-generic/claude-agent-acp"] as const;
+const CODEX_ROUTES = ["codex-exec/exec", "codex-exec/app-server", "acp-generic/codex-acp"] as const;
+
+/**
+ * A verified GATE-2 bundle over the pass exemplar whose routes carry SEALED turn outcomes (round 28),
+ * with detection overrides and the declared items. `routes` maps `driver/route` to its state;
+ * the others take `others` (default: strong). Each distinct state comes from its own contract
+ * bundle — the outcome is sealed before the launcher's digests, so it is never edited afterwards —
+ * and every route row keeps the issuances of the bundle it came from (resolved per route: a worker
+ * record's digest does not cover its cross-run binding, so two bundles can share a digest).
+ */
+function sealedFixture(spec: { readonly routes?: Readonly<Record<string, SealedRoute>>; readonly others?: SealedRoute;
+  readonly detect?: Readonly<Record<string, boolean>>; readonly declare?: readonly ProvisioningItemId[] } = {}) {
+  const built = new Map<SealedRoute, Fixture>();
+  const bundleOf = (state: SealedRoute): Fixture => {
+    let fixture = built.get(state);
+    if (!fixture) {
+      fixture = evaluatorFixture(undefined, state === "strong" ? {} : { staged: true, ...(state === "probe-program" ? {} : { turnOutcome: state }) });
+      built.set(state, fixture);
+    }
+    return fixture;
+  };
+  const base = bundleOf(spec.others ?? "strong");
+  const routed = new Map<string, LaunchIssuanceRecord>();
+  const drivers = Object.fromEntries(PHASE1_DRIVER_IDS.map((driver) => [driver, { ...base.summary.drivers[driver],
+    routes: base.summary.drivers[driver].routes.map((row) => {
+      const source = bundleOf(spec.routes?.[`${driver}/${row.route}`] ?? spec.others ?? "strong");
+      const chosen = source.summary.drivers[driver].routes.find((r) => r.route === row.route)!;
+      const report = chosen.report as ProbeReport;
+      if (report.outcome === "exercised") for (const worker of report.launch!.workers) routed.set(worker.issuanceDigest, source.trusted.issuanceOf(worker.issuanceDigest)!);
+      return chosen;
+    }) }]));
+  const checks = base.snapshot.detection.map((item) => ({ id: item.id, present: spec.detect?.[item.id] ?? item.present }));
+  const declaration = { ...base.snapshot.declaration, items: canonicalPrerequisites([...(spec.declare ?? base.snapshot.declaration.items)]) };
+  const snapshot = provisioningSnapshotOf({ checks }, declaration);
+  const summary = { ...base.summary, drivers, provisioning: { checks }, declaration } as unknown as Gate2Summary;
+  const trusted: Gate3TrustedInputs = { ...base.trusted, provisioning: { revision: base.report.revision, snapshot },
+    issuanceOf: (digest) => routed.get(digest) ?? base.trusted.issuanceOf(digest) };
+  return { ...base, summary, trusted, snapshot };
+}
+
+const sealedContext = (fixture: Fixture, daemonFactory: Phase1DaemonFactory = refusingFactory): Phase1Context =>
+  contextOf({ provisioning: fixture.summary.provisioning, declaration: fixture.summary.declaration, revision: "r1", workRoot: R1_ROOT, daemonFactory });
+
+/**
+ * The whole GATE-3 leg list for the exit path: the providers' rows beside a passing receiver, the
+ * two OS-only legs on their own live-issued artifacts (round 9: no route reference) and the
+ * exemplar's detached legs.
+ */
+function withPassingOthers(fixture: Fixture, rows: readonly Phase1Leg[]): Phase1Leg[] {
+  const legs = fixture.legs.map((l) => rows.find((r) => r.name === l.name) ??
+    (l.name === "git-admin-denied" || l.name === "cross-run-denials" ? { ...l, evidence: (l.evidence ?? []).filter((e) => e.kind === "artifact") } : l));
+  install(fixture, legs, "narrowed-grant-receiver", goodReceiver("r1"));
+  for (const name of ["git-admin-denied", "cross-run-denials"] as const) install(fixture, legs, name, goodConfinement(fixture, name, "r1"));
+  return legs;
+}
+
+/** The OS-only providers over a recording confinement seam: the legs they reach (they never need a turn). */
+async function osOnlyCalls(fixture: Fixture): Promise<{ legs: Phase1Leg[]; calls: string[] }> {
+  const calls: string[] = [];
+  const providers = gate3LegProviders({ confinement: async (ctx, leg, _route, attempt) => {
+    calls.push(leg);
+    return { format: CONFINEMENT_FORMAT, source: "production", revision: ctx.revision, mechanism: leg, issuances: [], controls: [],
+      ...(attempt ? { attemptNonce: attempt.nonce } : {}) } as ConfinementRecord;
+  } }).filter((p) => p.name === "git-admin-denied" || p.name === "cross-run-denials");
+  const legs = await collectGate3Legs(sealedContext(fixture), providers, fixture.summary, fixture.trusted);
+  return { legs, calls: calls.sort() };
+}
+
+describe("round 28: the GATE-3 legs follow the routes' sealed harness-turn outcomes", () => {
+  // Budget: 20 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 773, 626; beside a second full run
+  // 652, 646; beside sixteen busy processes 3392, 1556. WSL2 ext4: alone 778; beside a second full run 1223, 936; beside
+  // sixteen busy processes 1663; round 29 — Windows: alone 502, 2549; beside a second full run 481, 488, 5455, 5738; beside
+  // sixteen busy processes 3201, 6663. WSL2 ext4: alone 1708; beside a second full run 1750, 1446; beside sixteen busy
+  // processes 2247.
+  test("a sealed failed turn on a fully provisioned, consented runner FAILS every harness-dependent leg by name, before any dispatch (exit 1)", async () => {
+    const failures = HARNESS_TURN_FAILURE_REASONS.map((reason) => `failed:${reason}` as HarnessTurnOutcome).filter((o) => !disqualifiesHarnessTurnRoute(o));
+    expect(failures).toEqual(["failed:harness-turn-not-attempted", "failed:harness-turn-incomplete", "failed:harness-turn-broker-control-unavailable"]);
+    for (const outcome of failures) {
+      const failed = sealedFixture({ others: outcome });
+      const context = verifiedGate3Context(failed.summary, failed.trusted);
+      expect({ outcome, exercised: context.exercised.size }).toEqual({ outcome, exercised: 15 });
+      const counting = countingFactory();
+      const rows = await collectGate3Legs(sealedContext(failed, counting.factory), providersNamed(HARNESS_DEPENDENT), failed.summary, failed.trusted);
+      expect(rows.map((l) => l.name).sort()).toEqual([...HARNESS_DEPENDENT].sort());
+      for (const leg of rows) {
+        const reason = `${leg.name} requires a witnessed harness turn: ${outcome}`;
+        expect(gate3TurnFailure(leg.name, context)).toBe(outcome);
+        // The provider's row and the contract's withholding rule name the same failure.
+        expect(gate3TurnWithholdingError(leg.name, [], context)).toBe(reason);
+        expect({ name: leg.name, outcome: leg.outcome, reason: leg.reason, prerequisites: leg.prerequisites ?? [] })
+          .toEqual({ name: leg.name, outcome: "fail", reason, prerequisites: [] });
+      }
+      expect({ outcome, scopes: counting.scopes }).toEqual({ outcome, scopes: [] });
+      // The planner reads the failure only from a bound, verified context; an unverified plan never fails a leg by it.
+      const bound = { ...sealedContext(failed), gate2: failed.summary };
+      bindVerifiedGate3(bound, context, gate3InputsConsistent(bound, failed.summary, failed.trusted));
+      expect(gate3LegTurnFailure("writers-two-harnesses", gate3Plan(bound))).toBe(`writers-two-harnesses requires a witnessed harness turn: ${outcome}`);
+      expect(gate3LegTurnFailure("writers-two-harnesses", gate3Plan(sealedContext(failed)))).toBeUndefined();
+      expect(gate3LegTurnFailure("git-admin-denied", gate3Plan(bound))).toBeUndefined();
+      // Through the contract's aggregation beside passing receiver, OS-only and detached legs: the gate FAILS (exit 1).
+      const result = evaluateGate3(withPassingOthers(failed, rows), failed.summary, failed.trusted).result;
+      for (const name of HARNESS_DEPENDENT) {
+        expect(result.legs.find((l) => l.name === name)).toMatchObject({ outcome: "fail", reason: `${name} requires a witnessed harness turn: ${outcome}` });
+      }
+      expect(result.legs.filter((l) => !HARNESS_DEPENDENT.includes(l.name) && l.outcome !== "pass")).toEqual([]);
+      expect({ outcome, gate: result.outcome }).toEqual({ outcome, gate: "fail" });
+    }
+    // The same sealed failure where the runner lacks an item is no failure: withheld on exactly what the contract derives (exit 3).
+    const unprovisioned = sealedFixture({ others: "failed:harness-turn-not-attempted", detect: { "os.denial-audit": false } });
+    const context = verifiedGate3Context(unprovisioned.summary, unprovisioned.trusted);
+    const rows = await collectGate3Legs(sealedContext(unprovisioned), providersNamed(HARNESS_DEPENDENT), unprovisioned.summary, unprovisioned.trusted);
+    for (const leg of rows) {
+      expect(gate3TurnFailure(leg.name, context)).toBeUndefined();
+      expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites })
+        .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: ["os.denial-audit", HARNESS_TURN_PREREQUISITE] });
+    }
+    expect(evaluateGate3(withPassingOthers(unprovisioned, rows), unprovisioned.summary, unprovisioned.trusted).result.outcome).toBe("unsupported");
+  }, 20_000);
+
+  // Budget: 10 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 218, 185; beside a second full run
+  // 227, 207; beside sixteen busy processes 166, 664. WSL2 ext4: alone 162; beside a second full run 230, 266; beside sixteen
+  // busy processes 551; round 29 — Windows: alone 154, 643; beside a second full run 135, 152, 1914, 1738; beside sixteen busy
+  // processes 1060, 1290. WSL2 ext4: alone 510; beside a second full run 346, 481; beside sixteen busy processes 410.
+  test("a disqualifying sealed failure never reaches GATE-3 as a selection: the summary is refused, nothing is dispatched and every harness-dependent leg fails", async () => {
+    const disqualifying = HARNESS_TURN_FAILURE_REASONS.map((reason) => `failed:${reason}` as HarnessTurnOutcome).filter(disqualifiesHarnessTurnRoute);
+    expect(disqualifying).toEqual(["failed:harness-turn-leak", "failed:harness-turn-unattributed", "failed:harness-turn-mismatch", "failed:harness-turn-hook-leg"]);
+    for (const outcome of disqualifying) {
+      // One route of fifteen carries it: the contract refuses that route's evidence, so the whole summary supplies no selection.
+      const refused = sealedFixture({ routes: { "claude-cli/stream": outcome } });
+      expect({ outcome, exercised: verifiedGate3Context(refused.summary, refused.trusted).exercised.size }).toEqual({ outcome, exercised: 0 });
+      const counting = countingFactory();
+      const rows = await collectGate3Legs(sealedContext(refused, counting.factory), providersNamed(HARNESS_DEPENDENT), refused.summary, refused.trusted);
+      for (const leg of rows) expect({ outcome, name: leg.name, passed: leg.outcome === "pass" }).toEqual({ outcome, name: leg.name, passed: false });
+      expect({ outcome, scopes: counting.scopes }).toEqual({ outcome, scopes: [] });
+      const result = evaluateGate3(withPassingOthers(refused, rows), refused.summary, refused.trusted).result;
+      for (const name of HARNESS_DEPENDENT) expect({ outcome, name, leg: result.legs.find((l) => l.name === name)!.outcome }).toEqual({ outcome, name, leg: "fail" });
+      // The refused summary also fails the legs that need no turn (the receiver and the OS-only legs): nothing is hidden.
+      expect({ outcome, receiver: result.legs.find((l) => l.name === "narrowed-grant-receiver")!.reason })
+        .toEqual({ outcome, receiver: "the GATE-2 summary disagrees with its trusted evidence or provisioning" });
+      expect({ outcome, gate: result.outcome }).toEqual({ outcome, gate: "fail" });
+    }
+  }, 10_000);
+
+  // Budget: 15 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 491, 392; beside a second full run
+  // 457, 466; beside sixteen busy processes 2368, 1098. WSL2 ext4: alone 485; beside a second full run 653, 611; beside sixteen
+  // busy processes 1001; round 29 — Windows: alone 352, 1499; beside a second full run 326, 345, 4431, 4468; beside sixteen
+  // busy processes 2212, 2523. WSL2 ext4: alone 1006; beside a second full run 835, 633; beside sixteen busy processes 1978.
+  test("an unavailable turn outcome withholds every harness-dependent leg on exactly its item and the derived turn (exit 3); the OS-only legs never name it", async () => {
+    for (const outcome of ["unavailable:os.denial-audit", "not-requested:os.denial-audit"] as const) {
+      const audit = sealedFixture({ others: outcome, detect: { "os.denial-audit": false } });
+      const context = verifiedGate3Context(audit.summary, audit.trusted);
+      // Every verified route carries the sealed outcome, read from its own probe.
+      expect({ outcome, sealed: [...new Set([...context.exercised.values()].map((route) => route.turnOutcome))] }).toEqual({ outcome, sealed: [outcome] });
+      const counting = countingFactory();
+      const rows = await collectGate3Legs(sealedContext(audit, counting.factory), providersNamed(HARNESS_DEPENDENT), audit.summary, audit.trusted);
+      const expected: ProvisioningItemId[] = ["os.denial-audit", HARNESS_TURN_PREREQUISITE];
+      for (const leg of rows) {
+        expect({ outcome, name: leg.name, leg: leg.outcome, prerequisites: leg.prerequisites, reason: leg.reason })
+          .toEqual({ outcome, name: leg.name, leg: "unsupported", prerequisites: expected, reason: formatPrerequisiteReason(expected) });
+        expect(gate3SelectionPrerequisites(leg.name, context)).toEqual(expected);
+        expect(gate3TurnWithholdingError(leg.name, leg.prerequisites!, context)).toBeUndefined();
+      }
+      expect({ outcome, scopes: counting.scopes }).toEqual({ outcome, scopes: [] });
+      const result = evaluateGate3(withPassingOthers(audit, rows), audit.summary, audit.trusted).result;
+      expect(result.legs.filter((l) => l.outcome === "fail")).toEqual([]);
+      expect({ outcome, gate: result.outcome }).toEqual({ outcome, gate: "unsupported" });
+      // The two OS-only legs are reached (no turn item withholds them) and never carry the audit item.
+      const osOnly = await osOnlyCalls(audit);
+      expect(osOnly.calls).toEqual(["cross-run-denials", "git-admin-denied"]);
+      for (const leg of osOnly.legs) {
+        expect({ name: leg.name, outcome: leg.outcome }).not.toEqual({ name: leg.name, outcome: "unsupported" });
+        expect({ name: leg.name, prerequisites: leg.prerequisites ?? [] }).toEqual({ name: leg.name, prerequisites: [] });
+      }
+    }
+  }, 15_000);
+
+  // Budget: 25 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 1555, 1413; beside a second full
+  // run 1562, 1468; beside sixteen busy processes 4497, 2010. WSL2 ext4: alone 422; beside a second full run 729, 528; beside
+  // sixteen busy processes 675; round 29 — Windows: alone 893, 2685; beside a second full run 937, 934, 4185, 6670; beside
+  // sixteen busy processes 2680, 6371. WSL2 ext4: alone 931; beside a second full run 985, 610; beside sixteen busy processes
+  // 1545.
+  test("a route condition on one route withholds only through the other routes of its selection: never a vocabulary item, a failure or a pass", async () => {
+    // (a) Every claude route observed `harness-sandbox-precedes-os`, every codex route refused by the cap, opencode never asked.
+    // No selection has two witnessed turns. The writer and cross-model selections pair a condition route with an eligible
+    // codex route; the OS-denial leg has a condition-only claude route and a cap-refused codex route, and round 29 ranks the
+    // selection a provisioning step can unlock first. So every row names exactly the cap's item and the derived turn,
+    // never the condition.
+    const condition = "unavailable:harness-sandbox-precedes-os" as const;
+    const mixed = sealedFixture({ others: "probe-program", routes: Object.fromEntries([...CLAUDE_ROUTES.map((r) => [r, condition]),
+      ...CODEX_ROUTES.map((r) => [r, "unavailable:operator.live-spend-consent"])]) as Record<string, SealedRoute> });
+    const context = verifiedGate3Context(mixed.summary, mixed.trusted);
+    expect(context.exercised.get("gate-2/claude-cli/stream")?.turnOutcome).toBe(condition);
+    const counting = countingFactory();
+    const rows = await collectGate3Legs(sealedContext(mixed, counting.factory), providersNamed(HARNESS_DEPENDENT), mixed.summary, mixed.trusted);
+    expect(rows.map((leg) => leg.name).sort()).toEqual([...HARNESS_DEPENDENT].sort());
+    for (const leg of rows) {
+      expect(gate3TurnFailure(leg.name, context)).toBeUndefined();
+      expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites })
+        .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE] });
+      expect({ name: leg.name, prerequisites: leg.prerequisites }).toEqual({ name: leg.name, prerequisites: gate3SelectionPrerequisites(leg.name, context) });
+      expect(leg.reason).not.toContain("harness-sandbox-precedes-os");
+      expect(gate3TurnWithholdingError(leg.name, leg.prerequisites!, context)).toBeUndefined();
+      expect({ name: leg.name, capped: gate3TurnSpendWithheld(leg.name, context) }).toEqual({ name: leg.name, capped: true });
+    }
+    expect(counting.scopes).toEqual([]);
+    expect(evaluateGate3(withPassingOthers(mixed, rows), mixed.summary, mixed.trusted).result.outcome).toBe("unsupported");
+    // (b) The condition on the primary claude route only, every other route witnessed: the condition route is never selected
+    // and the legs reach the paid path on the witnessed routes.
+    const one = sealedFixture({ routes: { "claude-cli/stream": condition } });
+    const ctx = { ...sealedContext(one), gate2: one.summary };
+    const oneContext = verifiedGate3Context(one.summary, one.trusted);
+    bindVerifiedGate3(ctx, oneContext, gate3InputsConsistent(ctx, one.summary, one.trusted));
+    const plan = gate3Plan(ctx);
+    const selected = [...(plan.writerPair ?? []), plan.crossModelPair?.producer, plan.crossModelPair?.reviewer, plan.confinedRoute];
+    expect(selected.every((route) => route !== undefined)).toBe(true);
+    for (const route of selected) {
+      expect({ probe: route!.probeId, strong: oneContext.exercised.get(route!.probeId)?.harnessWorkerDenials }).toEqual({ probe: route!.probeId, strong: true });
+    }
+    for (const name of HARNESS_DEPENDENT) expect({ name, ids: gate3LegPrerequisites(name as never, plan) }).toEqual({ name, ids: [] });
+    const reached = countingFactory();
+    await collectGate3Legs(sealedContext(one, reached.factory), providersNamed(HARNESS_DEPENDENT), one.summary, one.trusted);
+    expect(reached.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
+    expect(reached.scopes.some((scope) => scope.startsWith("cross-model-"))).toBe(true);
+  }, 25_000);
+
+  // Budget: 10 s, over 3x the slowest measurement. Measured (ms), round 29 — Windows: alone 161, 1064; beside a second full run
+  // 172, 162, 1998, 1801; beside sixteen busy processes 793, 3001. WSL2 ext4: alone 570; beside a second full run 464, 494;
+  // beside sixteen busy processes 653.
+  test("round 29: where only condition-blocked routes exist, every harness-dependent leg is withheld on probe.harness-turn alone, naming no condition", async () => {
+    // Each declared harness observed a different route condition on every one of its routes; every other route was never asked.
+    const conditions = { claude: "unavailable:harness-sandbox-precedes-os", codex: "unavailable:no-os-executor-tool",
+      opencode: "unavailable:tool-execution-not-local" } as const;
+    const routes: Record<string, SealedRoute> = Object.fromEntries([...CLAUDE_ROUTES.map((r) => [r, conditions.claude]),
+      ...CODEX_ROUTES.map((r) => [r, conditions.codex]),
+      ...["opencode/acp", "opencode/standalone", "opencode/http", "opencode/free-model"].map((r) => [r, conditions.opencode])]);
+    const blocked = sealedFixture({ others: "probe-program", routes });
+    const context = verifiedGate3Context(blocked.summary, blocked.trusted);
+    expect([...new Set([...context.exercised.values()].map((route) => route.turnOutcome).filter(Boolean))].sort())
+      .toEqual(Object.values(conditions).sort());
+    const counting = countingFactory();
+    const rows = await collectGate3Legs(sealedContext(blocked, counting.factory), providersNamed(HARNESS_DEPENDENT), blocked.summary, blocked.trusted);
+    expect(rows.map((leg) => leg.name).sort()).toEqual([...HARNESS_DEPENDENT].sort());
+    for (const leg of rows) {
+      expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites, reason: leg.reason })
+        .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: [HARNESS_TURN_PREREQUISITE], reason: formatPrerequisiteReason([HARNESS_TURN_PREREQUISITE]) });
+      expect(gate3SelectionPrerequisites(leg.name, context)).toEqual([HARNESS_TURN_PREREQUISITE]);
+      for (const outcome of Object.values(conditions)) expect(leg.reason).not.toContain(outcome.slice("unavailable:".length));
+      expect(gate3TurnFailure(leg.name, context)).toBeUndefined();
+      expect(gate3TurnSpendWithheld(leg.name, context)).toBe(false);
+      expect(gate3TurnWithholdingError(leg.name, leg.prerequisites!, context)).toBeUndefined();
+    }
+    expect(counting.scopes).toEqual([]);
+    expect(evaluateGate3(withPassingOthers(blocked, rows), blocked.summary, blocked.trusted).result.outcome).toBe("unsupported");
+  }, 10_000);
+
+  // Budget: 10 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 284, 209; beside a second full run
+  // 279, 267; beside sixteen busy processes 1632, 523. WSL2 ext4: alone 242; beside a second full run 365, 300; beside sixteen
+  // busy processes 791; round 29 — Windows: alone 148, 703; beside a second full run 133, 153, 1609, 915; beside sixteen busy
+  // processes 722, 1752. WSL2 ext4: alone 437; beside a second full run 198, 568; beside sixteen busy processes 658.
+  test("an exhausted turn cap withholds every harness-dependent leg on operator.live-spend-consent though detection finds consent present (exit 3)", async () => {
+    const capped = sealedFixture({ others: "unavailable:operator.live-spend-consent" });
+    expect(capped.snapshot.detection.find((d) => d.id === "operator.live-spend-consent")?.present).toBe(true);
+    const context = verifiedGate3Context(capped.summary, capped.trusted);
+    const counting = countingFactory();
+    const rows = await collectGate3Legs(sealedContext(capped, counting.factory), providersNamed(HARNESS_DEPENDENT), capped.summary, capped.trusted);
+    const expected: ProvisioningItemId[] = ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE];
+    for (const leg of rows) {
+      expect(gate3TurnSpendWithheld(leg.name, context)).toBe(true);
+      expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites })
+        .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: expected });
+      expect(gate3TurnWithholdingError(leg.name, leg.prerequisites!, context)).toBeUndefined();
+    }
+    expect(counting.scopes).toEqual([]);
+    const result = evaluateGate3(withPassingOthers(capped, rows), capped.summary, capped.trusted).result;
+    for (const name of HARNESS_DEPENDENT) expect(result.legs.find((l) => l.name === name)).toMatchObject({ outcome: "unsupported", prerequisites: expected });
+    expect(result.outcome).toBe("unsupported");
+  }, 10_000);
+
+  // Budget: 30 s, over 3x the slowest measurement. Measured (ms), round 29 — Windows: alone 931, 3304; beside a second full run
+  // 838, 866, 9760, 9322; beside sixteen busy processes 3764, 6789. WSL2 ext4: alone 2177; beside a second full run 1343, 2649;
+  // beside sixteen busy processes 3439.
+  test("round 29: a cap-reached runner with consent DECLARED withholds through the provider, collection, aggregation, the candidate and finalize (exit 3); an unsealed outcome or unconfirmed detection fails", async () => {
+    // Consent declared is the reference turn policy's precondition for any paid turn, so this is the usual way a cap is
+    // reached. `declare` adds it to the exemplar's declaration; `consentDetected: false` makes detection not confirm it.
+    const capRows = HARNESS_DEPENDENT.map((name): Phase1Leg => ({ name, kind: "real", outcome: "unsupported",
+      prerequisites: ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE], reason: formatPrerequisiteReason(["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE]) }));
+    const expected: ProvisioningItemId[] = ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE];
+    const declaredFixture = (options: { readonly turnOutcome?: HarnessTurnOutcome; readonly consentDetected?: false }) => {
+      const base = structuredClone(passExemplar) as unknown as { provisioning: { declaration: { items: string[] }; detection: Array<{ id: string; present: boolean }> } };
+      base.provisioning.declaration.items.push("operator.live-spend-consent");
+      if (options.consentDetected === false) base.provisioning.detection.find((d) => d.id === "operator.live-spend-consent")!.present = false;
+      return evaluatorFixture(base, { staged: true, ...(options.turnOutcome ? { turnOutcome: options.turnOutcome } : {}) });
+    };
+    // The rows offered for the seven legs, through the evaluator's collection (its verified binding) at zero dispatch.
+    const collected = async (fixture: Fixture, provided?: readonly Phase1Leg[]) => {
+      const counting = countingFactory();
+      const providers: LegProvider[] = provided ? [{ gate: "GATE-3", kind: "real", name: "cap-rows", provide: async () => provided }] : providersNamed(HARNESS_DEPENDENT);
+      const legs = await collectGate3Legs(sealedContext(fixture, counting.factory), providers, fixture.summary, fixture.trusted);
+      expect(counting.scopes).toEqual([]);
+      return legs;
+    };
+    const aggregated = (fixture: Fixture, rows: readonly Phase1Leg[]) => evaluateGate3(withPassingOthers(fixture, rows), fixture.summary, fixture.trusted).result;
+    // The candidate over the bundle's own report: its other GATE-3 legs as built, the seven rows replaced (the contract's candidate rules).
+    const candidateOf = (fixture: Fixture, rows: readonly Phase1Leg[], outcome: "unsupported" | "fail") => {
+      const { independentVerification, evidenceDigest: _previous, ...body } = fixture.report;
+      const gates = (body.gates as Array<{ id: string; legs: Phase1Leg[] }>).map((gate) => gate.id !== "GATE-3" ? gate
+        : { ...gate, outcome, reason: "harness turn selection", legs: gate.legs.map((leg) => rows.find((row) => row.name === leg.name) ?? leg) });
+      const payload = { ...body, aggregateUnsupported: outcome === "unsupported", gates };
+      const candidate = { ...payload, evidenceDigest: evidenceDigest(payload) };
+      const evidence = fixture.candidateEvidence;
+      return {
+        errors: formatErrors(validateGateReportCandidate(candidate, evidence).errors),
+        bundle: () => verifyLegEvidence({ ...candidate, independentVerification: { ...independentVerification, boundEvidenceDigest: candidate.evidenceDigest } } as never,
+          fixture.bundle, evidence.gate3Artifacts.verifiers, fixture.trusted.issuanceOf, evidence.routeInventory, evidence.runner, evidence.provisioning),
+        exit: phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, evidence),
+      };
+    };
+    const pick = (legs: readonly Phase1Leg[]) => legs.filter((leg) => HARNESS_DEPENDENT.includes(leg.name));
+
+    // (1) Sealed cap outcome, consent declared and detected: every step withholds on exactly the cap's item and the turn.
+    const capped = declaredFixture({ turnOutcome: "unavailable:operator.live-spend-consent" });
+    const context = verifiedGate3Context(capped.summary, capped.trusted);
+    expect(capped.snapshot.declaration.items).toContain("operator.live-spend-consent");
+    expect(capped.snapshot.detection.find((d) => d.id === "operator.live-spend-consent")?.present).toBe(true);
+    const ctx = { ...sealedContext(capped), gate2: capped.summary };
+    bindVerifiedGate3(ctx, context, gate3InputsConsistent(ctx, capped.summary, capped.trusted));
+    for (const provider of providersNamed(HARNESS_DEPENDENT)) {
+      const [row] = await provider.provide(ctx);
+      expect({ name: row!.name, outcome: row!.outcome, prerequisites: row!.prerequisites }).toEqual({ name: provider.name, outcome: "unsupported", prerequisites: expected });
+      expect(gate3TurnSpendWithheld(provider.name, context)).toBe(true);
+    }
+    const rows = await collected(capped);
+    for (const leg of rows) expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites }).toEqual({ name: leg.name, outcome: "unsupported", prerequisites: expected });
+    const result = aggregated(capped, rows);
+    for (const leg of pick(result.legs)) expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites }).toEqual({ name: leg.name, outcome: "unsupported", prerequisites: expected });
+    expect(result.outcome).toBe("unsupported");
+    const withheld = candidateOf(capped, pick(result.legs), "unsupported");
+    expect(withheld.errors).toBe("no errors");
+    expect(withheld.bundle).not.toThrow();
+    expect(withheld.exit).toEqual({ exit: 3 });
+
+    // (2) The same rows without a sealed cap outcome (weaker stages that carry none): the consent item is a declared item
+    // detection found present, so collection and aggregation FAIL the legs; the candidate claiming them withheld is refused.
+    // The providers themselves never offer it: they name the derived turn alone.
+    const unsealed = declaredFixture({});
+    const unsealedContext = verifiedGate3Context(unsealed.summary, unsealed.trusted);
+    expect(unsealedContext.exercised.size).toBe(15);
+    for (const leg of await collected(unsealed)) expect({ name: leg.name, prerequisites: leg.prerequisites }).toEqual({ name: leg.name, prerequisites: [HARNESS_TURN_PREREQUISITE] });
+    const laundered = await collected(unsealed, capRows);
+    for (const leg of laundered) expect({ name: leg.name, outcome: leg.outcome }).toEqual({ name: leg.name, outcome: "fail" });
+    const unsealedResult = aggregated(unsealed, capRows);
+    for (const leg of pick(unsealedResult.legs)) expect({ name: leg.name, outcome: leg.outcome }).toEqual({ name: leg.name, outcome: "fail" });
+    expect(unsealedResult.outcome).toBe("fail");
+    const claimed = candidateOf(unsealed, capRows, "unsupported");
+    expect(claimed.errors).not.toBe("no errors");
+    expect(claimed.bundle).toThrow();
+    expect(claimed.exit).toEqual({ exit: 2 });
+    const honest = candidateOf(unsealed, pick(unsealedResult.legs), "fail");
+    expect(honest.errors).toBe("no errors");
+    expect(honest.exit).toEqual({ exit: 1 });
+
+    // (3) A sealed cap outcome where detection does not confirm consent: the paid routes cannot have been exercised, so
+    // the summary is refused and nothing is selected; the cap rows fail through collection and aggregation, and the
+    // candidate claiming them withheld is refused.
+    const unconfirmed = declaredFixture({ turnOutcome: "unavailable:operator.live-spend-consent", consentDetected: false });
+    expect(verifiedGate3Context(unconfirmed.summary, unconfirmed.trusted).exercised.size).toBe(0);
+    for (const leg of await collected(unconfirmed, capRows)) expect({ name: leg.name, outcome: leg.outcome }).toEqual({ name: leg.name, outcome: "fail" });
+    const unconfirmedResult = aggregated(unconfirmed, capRows);
+    for (const leg of pick(unconfirmedResult.legs)) expect({ name: leg.name, outcome: leg.outcome }).toEqual({ name: leg.name, outcome: "fail" });
+    expect(unconfirmedResult.outcome).toBe("fail");
+    const refused = candidateOf(unconfirmed, capRows, "unsupported");
+    expect(refused.errors).not.toBe("no errors");
+    expect(refused.exit).toEqual({ exit: 2 });
+  }, 30_000);
+
+  // Budget: 30 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 1862, 1192; beside a second full
+  // run 1377, 1337; beside sixteen busy processes 4104, 2305. WSL2 ext4: alone 331; beside a second full run 476, 434; beside
+  // sixteen busy processes 1039; round 29 — Windows: alone 908, 2635; beside a second full run 1348, 1405, 6143, 6137; beside
+  // sixteen busy processes 8926, 3506. WSL2 ext4: alone 847; beside a second full run 953, 930; beside sixteen busy processes
+  // 1455.
+  test("os.denial-audit missing ALONE withholds every harness-dependent leg on exactly that item, even over a witnessed selection, at zero dispatch", async () => {
+    const alone = sealedFixture({ detect: { "os.denial-audit": false } });
+    const context = verifiedGate3Context(alone.summary, alone.trusted);
+    expect([...context.exercised.values()].every((route) => route.harnessWorkerDenials === true)).toBe(true);
+    const counting = countingFactory();
+    const ctx = sealedContext(alone, counting.factory);
+    const rows = await collectGate3Legs(ctx, providersNamed(HARNESS_DEPENDENT), alone.summary, alone.trusted);
+    for (const leg of rows) {
+      expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites, reason: leg.reason })
+        .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: ["os.denial-audit"], reason: formatPrerequisiteReason(["os.denial-audit"]) });
+      expect(gate3SelectionPrerequisites(leg.name, context)).toEqual(["os.denial-audit"]);
+      expect(gate3TurnFailure(leg.name, context)).toBeUndefined();
+    }
+    expect(counting.scopes).toEqual([]);
+    expect(evaluateGate3(withPassingOthers(alone, rows), alone.summary, alone.trusted).result.outcome).toBe("unsupported");
+    // Without a verified binding nothing is selected, and the detected-missing turn item is still named: no
+    // harness-dependent row claims that no prerequisite is missing.
+    const unbound = countingFactory();
+    const unboundRows = await collectLegs("GATE-3", providersNamed(HARNESS_DEPENDENT), sealedContext(alone, unbound.factory));
+    for (const leg of unboundRows) {
+      expect({ name: leg.name, outcome: leg.outcome, prerequisites: leg.prerequisites })
+        .toEqual({ name: leg.name, outcome: "unsupported", prerequisites: ["os.denial-audit"] });
+    }
+    expect(unbound.scopes).toEqual([]);
+    // The OS-only legs never name it and are reached.
+    const osOnly = await osOnlyCalls(alone);
+    expect(osOnly.calls).toEqual(["cross-run-denials", "git-admin-denied"]);
+    for (const leg of osOnly.legs) expect(leg.prerequisites ?? []).toEqual([]);
+    // The positive control: the same witnessed bundle with the audit item present reaches the paid path.
+    const present = sealedFixture();
+    const reached = countingFactory();
+    await collectGate3Legs(sealedContext(present, reached.factory), providersNamed(HARNESS_DEPENDENT), present.summary, present.trusted);
+    expect(reached.scopes.some((scope) => scope.startsWith("writers-"))).toBe(true);
+    expect(reached.scopes.some((scope) => scope.startsWith("cross-model-"))).toBe(true);
+  }, 30_000);
+});
+
 // ---- the rehearsals and the receiver (live runtime, real git) ---------------------------
 
 describe("the rehearsals pass offline, are labelled rehearsal and never carry leg evidence", () => {
@@ -897,8 +1370,11 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect(sequence!.merge.introduced).toEqual([...sequence!.merge.selected]);
   });
 
-  // Budget: 20 s, over 3x the slowest measurement. Measured (ms): Windows under load 3770 and 4178; WSL2 ext4 571;
-  // the integration unit saw it exceed the 5000 default under load on Windows.
+  // Budget: 75 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 6492, 4514; beside a second full
+  // run 5985, 5809; beside sixteen busy processes 14838, 9412. WSL2 ext4: alone 510; beside a second full run 573, 584; beside
+  // sixteen busy processes 3212; round 29 — Windows: alone 4442, 11013; beside a second full run 4112, 4116, 19341, 19016;
+  // beside sixteen busy processes 22360, 24946. WSL2 ext4: alone 1190; beside a second full run 1354, 1655; beside sixteen busy
+  // processes 2160. The integration unit saw it exceed the 5000 default under load on Windows.
   test.if(LIVE)("a rehearsal scene works under the longest work-root prefix the platform allows; one character deeper is refused by name", async () => {
     // How many characters a scene root may still grow: the binding bound of the platform (Windows: git's
     // GIT_DIR limit for a writer checkout's `.git`; POSIX: SQLite's pathname limit for the run lock).
@@ -939,7 +1415,7 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     } finally {
       await composed.close();
     }
-  }, 20_000);
+  }, 75_000);
 
   test.if(LIVE)("a race that could not run fails only its cut (the race leg), never the pair, the negatives or the merge", () => {
     const failed = { ...sequence!, race: sequence!.race.map((r, i) => (i === 0 ? { ...r, failure: "the production race child could not compose" } : r)) };
@@ -1015,8 +1491,11 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     }
   }
 
-  // Budget: 20 s, over 3x the slowest measurement. Measured (ms): Windows under load 1636 and 1742; WSL2 ext4 291;
-  // the integration unit saw 5007-5047 on WSL2's Windows-mounted drive (where this run's rig cannot set POSIX ACLs).
+  // Budget: 30 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 2803, 2880; beside a second full
+  // run 2665, 2714; beside sixteen busy processes 6321, 4152. WSL2 ext4: alone 378; beside a second full run 387, 382; beside
+  // sixteen busy processes 2243; round 29 — Windows: alone 1709, 5077; beside a second full run 1792, 1857, 9114, 8980; beside
+  // sixteen busy processes 9440, 9594. WSL2 ext4: alone 1052; beside a second full run 1069, 1106; beside sixteen busy
+  // processes 1442.
   test.if(LIVE)("the OS-denial control offline through the REAL supervisor and the REAL launcher (offline backends): only the witnessed harness turn is missing", async () => {
     // On every host the fixture's creator offers the native before-resume token inspection, so the step is
     // admitted. Its bootstrap double observes a registered NO-model exercise (a protocol handshake by the
@@ -1045,9 +1524,13 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
       expect(registryLayout(prepared[0]!)).toEqual({ protected: true, inherited: 0,
         allows: [SYSTEM_SID, ADMINISTRATORS_SID, windowsApi().currentUserSid().toUpperCase()].sort() });
     }
-  }, 20_000);
+  }, 30_000);
 
-  // Budget: 20 s (the same offline OS-denial composition as the test above).
+  // Budget: 25 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 2153, 1872; beside a second full
+  // run 2184, 2061; beside sixteen busy processes 5217, 3323. WSL2 ext4: alone 259; beside a second full run 310, 304; beside
+  // sixteen busy processes 1443; round 29 — Windows: alone 1488, 3911; beside a second full run 1505, 1498, 7450, 7495; beside
+  // sixteen busy processes 7343, 7590. WSL2 ext4: alone 818; beside a second full run 990, 1091; beside sixteen busy processes
+  // 985.
   test.if(LIVE)("round 23: a creator that opts out of the native token inspection is refused by name before any child runs", async () => {
     // The deliberate no-capability fixture: the launcher refuses the establishment by name before any
     // child runs, so nothing is dispatched or issued; the tool-policy twin is still refused at zero dispatch.
@@ -1058,10 +1541,13 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
     expect(record.issuances).toEqual([]);
     expect(observations.size).toBe(0);
     expect(record.refused).toEqual({ driver: "confined", outcome: "refused", code: "enforcement-unmet", dispatches: 0 });
-  }, 20_000);
+  }, 25_000);
 
-  // Budget: 20 s (the same offline OS-denial composition as the test above). Measured (ms): Windows under load
-  // 1374 and 1489; WSL2 ext4 232; covers the integration unit's 5007-5047 OS-denial rehearsal measurement as well.
+  // Budget: 25 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 2288, 1829; beside a second full
+  // run 1909, 2058; beside sixteen busy processes 5806, 3132. WSL2 ext4: alone 256; beside a second full run 287, 309; beside
+  // sixteen busy processes 1579; round 29 — Windows: alone 1481, 3781; beside a second full run 1636, 1624, 7443, 7330; beside
+  // sixteen busy processes 7384, 7912. WSL2 ext4: alone 785; beside a second full run 914, 945; beside sixteen busy processes
+  // 1321.
   test.if(LIVE)("the OS-denial control offline through the REAL supervisor: no matching observed establishment, no admission; the tool-policy twin refused", async () => {
     // The admitted half needs the provisioned launcher (its verified bootstrap and the native
     // run-store permissions); offline the launcher seam REFUSES the establishment, so the
@@ -1095,7 +1581,7 @@ describe("the rehearsals pass offline, are labelled rehearsal and never carry le
       `the OS-required step was not admitted to completion (${record.step.status}: ${record.step.error})`,
       "the OS-required step has 0 launcher issuances, not exactly one live establishment",
     ]);
-  }, 20_000);
+  }, 25_000);
 
   test.if(LIVE)("the cross-model rehearsal: different families accepted, same family refused at zero dispatch, a substitution refused", () => {
     const leg = rehearsalLegs.find((l) => l.name === "cross-model-rehearsal");
@@ -1151,6 +1637,11 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(legOf(bare, "cross-run-denials").outcome).toBe("pass");
   });
 
+  // Budget: 55 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 2286, 1795; beside a second full
+  // run 1808, 1783; beside sixteen busy processes 10146, 5179. WSL2 ext4: alone 1868; beside a second full run 2535, 2501;
+  // beside sixteen busy processes 3770; round 29 — Windows: alone 1725, 9257; beside a second full run 1839, 1862, 17418,
+  // 17992; beside sixteen busy processes 14535, 14958. WSL2 ext4: alone 4187; beside a second full run 3417, 4139; beside
+  // sixteen busy processes 5568.
   test.if(LIVE)("the live OS-denial record: only the matching launcher-bound observation and the refused tool-policy twin pass", () => {
     const negatives: Array<[string, OsDenialChange, string]> = [
       ["an observation the launcher did not bind", { observationNotBound: true }, "not the one the launcher bound"],
@@ -1177,6 +1668,8 @@ describe("the evaluator decides through the contract's aggregation", () => {
       ["the tool-policy twin refused for another reason", { refusedOtherCode: true }, "was not refused"],
       ["self-reported controls", { claimsOther: true }, "claims other controls"],
       ["another route than the confinement route", { routeOther: true }, "verified confinement route"],
+      ["a harness-worker stage without the v2 turn summary (round 28)", { noTurnSummary: true }, "launcher-sealed v2 turn summary"],
+      ["a harness-worker stage that also carries a weaker stage's outcome (round 28)", { strongWithOutcome: true }, "launcher-sealed v2 turn summary"],
     ];
     for (const [label, change, reason] of negatives) {
       const { fixture, legs } = passFixture();
@@ -1191,7 +1684,7 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(osDenialViolations(rehearsal, fixture.trusted.issuanceOf)).toEqual([]);
     install(fixture, legs, "narrowed-grant-os-denial", rehearsal);
     expect(legOf(decide(fixture, legs), "narrowed-grant-os-denial").outcome).toBe("fail");
-  });
+  }, 55_000);
 
   test.if(LIVE)("round 15: the contract's canonical OS-only artifacts (the positive control every archived negative mutates) pass the W6-X verifiers", () => {
     // The contract fixture's own OS-control bodies and issuances, untouched: the W6-X verifier accepts them directly ...
@@ -1226,6 +1719,11 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(result.outcome).toBe("unsupported");
   });
 
+  // Budget: 45 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 1897, 1542; beside a second full
+  // run 1643, 1633; beside sixteen busy processes 8172, 3645. WSL2 ext4: alone 1494; beside a second full run 1811, 1808;
+  // beside sixteen busy processes 3630; round 29 — Windows: alone 1399, 5128; beside a second full run 1429, 1450, 10960,
+  // 10771; beside sixteen busy processes 13397, 10750. WSL2 ext4: alone 3655; beside a second full run 2912, 4485; beside
+  // sixteen busy processes 3575.
   test.if(LIVE)("a pass with ANY real leg not passing is rejected (withheld -> unsupported, failed -> fail)", () => {
     for (const name of W6X_REAL_LEGS) {
       const { fixture, legs } = passFixture();
@@ -1235,7 +1733,7 @@ describe("the evaluator decides through the contract's aggregation", () => {
       l2[l2.findIndex((l) => l.name === name)] = { name, kind: "real", outcome: "unsupported", prerequisites: ["os.worker-sids"] };
       expect(decide(f2, l2).outcome).not.toBe("pass");
     }
-  });
+  }, 45_000);
 
   test.if(LIVE)("a real pass without evidence, or with a caller's permissive verifier, is rejected", () => {
     const { fixture, legs } = passFixture();
@@ -1248,6 +1746,10 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(legOf(evaluateGate3(second.legs, second.fixture.summary, permissive).result, "exact-two-commit-merge").outcome).toBe("fail");
   });
 
+  // Budget: 10 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 305, 229; beside a second full run
+  // 261, 256; beside sixteen busy processes 1079, 490. WSL2 ext4: alone 221; beside a second full run 252, 236; beside sixteen
+  // busy processes 316; round 29 — Windows: alone 216, 820; beside a second full run 214, 217, 848, 591; beside sixteen busy
+  // processes 2081, 2553. WSL2 ext4: alone 303; beside a second full run 432, 760; beside sixteen busy processes 1023.
   test.if(LIVE)("a rehearsal leg offered as a real leg is rejected (kind, body source, rehearsal mechanism)", () => {
     const asKind = passFixture();
     const at = asKind.legs.findIndex((l) => l.name === "writers-two-harnesses");
@@ -1264,7 +1766,7 @@ describe("the evaluator decides through the contract's aggregation", () => {
     const asMechanism = passFixture();
     install(asMechanism.fixture, asMechanism.legs, "writers-two-harnesses", writerBody(asMechanism.fixture, sequence!, "commit-service-rehearsal", "r1"));
     expect(legOf(decide(asMechanism.fixture, asMechanism.legs), "writers-two-harnesses").outcome).toBe("fail");
-  });
+  }, 10_000);
 
   test.if(LIVE)("restamped rehearsal measurements with matching real-leg metadata but no live launcher issuance are refused", () => {
     const { fixture, legs } = passFixture();
@@ -1284,6 +1786,10 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(legOf(decide(forged.fixture, forged.legs), "writers-two-harnesses").reason).toContain("not an independently issued record");
   });
 
+  // Budget: 10 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 396, 328; beside a second full run
+  // 333, 336; beside sixteen busy processes 876, 716. WSL2 ext4: alone 302; beside a second full run 337, 326; beside sixteen
+  // busy processes 436; round 29 — Windows: alone 251, 257; beside a second full run 304, 307, 256, 254; beside sixteen busy
+  // processes 2605, 1869. WSL2 ext4: alone 851; beside a second full run 440, 823; beside sixteen busy processes 836.
   test.if(LIVE)("the merge is rejected with an extra ancestor, the failed payload, the extra file or a differing tree", () => {
     const merge = sequence!.merge;
     const failedPayload = sequence!.negatives.find((n) => n.role === "failing-checker")!.payloadPath;
@@ -1301,8 +1807,12 @@ describe("the evaluator decides through the contract's aggregation", () => {
       install(fixture, legs, "exact-two-commit-merge", writerBody(fixture, mutated, "exact-two-commit-merge", "r1"));
       expect({ what, outcome: legOf(decide(fixture, legs), "exact-two-commit-merge").outcome }).toEqual({ what, outcome: "fail" });
     }
-  });
+  }, 10_000);
 
+  // Budget: 15 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 624, 514; beside a second full run
+  // 616, 606; beside sixteen busy processes 1805, 1379. WSL2 ext4: alone 474; beside a second full run 551, 547; beside sixteen
+  // busy processes 907; round 29 — Windows: alone 464, 1695; beside a second full run 531, 532, 2128, 1799; beside sixteen busy
+  // processes 4459, 4264. WSL2 ext4: alone 1149; beside a second full run 1661, 1038; beside sixteen busy processes 2289.
   test.if(LIVE)("the race is rejected with two publications, a redispatch, SERIAL resumers or an in-process race", () => {
     const serial = (r: WriterSequenceRecord["race"][number]) => ({ ...r, contended: false, resumers: r.resumers.map((x, i) => ({
       ...x, code: 0, refused: null, status: r.expected.status, startedAt: 1_000 + i * 10_000, endedAt: 2_000 + i * 10_000 })) });
@@ -1328,8 +1838,12 @@ describe("the evaluator decides through the contract's aggregation", () => {
     const { fixture, legs } = passFixture();
     install(fixture, legs, "interrupt-race-resumers", writerBody(fixture, inProcess, "interrupt-race-resumers", "r1"));
     expect(legOf(decide(fixture, legs), "interrupt-race-resumers").outcome).toBe("fail");
-  });
+  }, 15_000);
 
+  // Budget: 10 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 276, 261; beside a second full run
+  // 297, 291; beside sixteen busy processes 803, 671. WSL2 ext4: alone 206; beside a second full run 280, 298; beside sixteen
+  // busy processes 939; round 29 — Windows: alone 239, 889; beside a second full run 241, 269, 550, 1282; beside sixteen busy
+  // processes 2410, 2329. WSL2 ext4: alone 739; beside a second full run 402, 477; beside sixteen busy processes 717.
   test.if(LIVE)("cross-model is rejected for a same-family pair or a declared family that disagrees with the observed identity", () => {
     const { fixture: f0 } = passFixture();
     const base = crossModelBody(f0, crossModel!, "cross-model-live", "r1");
@@ -1347,7 +1861,7 @@ describe("the evaluator decides through the contract's aggregation", () => {
     const notRefused = crossModelBody(fixture, crossModel!, "same-family-rejected-live", "r1");
     install(fixture, legs, "same-family-rejected-live", { ...notRefused, sameFamily: { ...notRefused.sameFamily, refused: false, dispatches: 2 } });
     expect(legOf(decide(fixture, legs), "same-family-rejected-live").outcome).toBe("fail");
-  });
+  }, 10_000);
 
   test.if(LIVE)("today's runner with the REAL receiver: it passes, the confinement legs are withheld, the gate is unsupported (exit 3)", () => {
     const today = evaluatorFixture(unsupportedExemplar);
@@ -1363,6 +1877,11 @@ describe("the evaluator decides through the contract's aggregation", () => {
     expect(evaluateGate3(failed, today.summary, today.trusted).result.outcome).toBe("fail");
   });
 
+  // Budget: 60 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 2617, 2235; beside a second full
+  // run 2447, 2467; beside sixteen busy processes 9555, 8211. WSL2 ext4: alone 2081; beside a second full run 2785, 2673;
+  // beside sixteen busy processes 3807; round 29 — Windows: alone 1945, 5881; beside a second full run 2064, 2092, 4230, 7095;
+  // beside sixteen busy processes 14295, 18628. WSL2 ext4: alone 5573; beside a second full run 5603, 4187; beside sixteen busy
+  // processes 5344.
   test.if(LIVE)("round 11: the OS-only legs are refused on a stale launcher revision, a stale challenge, a null control observation or no seal", () => {
     const cases: Array<[string, "git-admin-denied" | "cross-run-denials", Parameters<typeof goodOsControl>[3]]> = [
       ["an older launcherRevision", "git-admin-denied", { launcherRevision: "r0" }],
@@ -1399,8 +1918,13 @@ describe("the evaluator decides through the contract's aggregation", () => {
       install(fixture, legs, leg, goodOsControl(fixture, leg, "r1", change)); // issuance digests and the artifact digest recomputed
       expect({ what, leg, outcome: legOf(decide(fixture, legs), leg).outcome }).toEqual({ what, leg, outcome: "fail" });
     }
-  });
+  }, 60_000);
 
+  // Budget: 60 s, over 3x the slowest measurement. Measured (ms), round 28 — Windows: alone 2191, 1969; beside a second full
+  // run 2413, 2289; beside sixteen busy processes 8563, 3075. WSL2 ext4: alone 2085; beside a second full run 2328, 2342;
+  // beside sixteen busy processes 3940; round 29 — Windows: alone 1689, 3824; beside a second full run 1749, 1802, 5970, 5536;
+  // beside sixteen busy processes 12481, 19680. WSL2 ext4: alone 3047; beside a second full run 3352, 4523; beside sixteen busy
+  // processes 5459.
   test.if(LIVE)("rounds 23-24: both OS-only legs refuse native token facts outside the worker-token policy, naming the offender", () => {
     // Worker A of each leg is the first synthetic principal of that leg (its logon sessions are named after its RID).
     const sessionsOf = (leg: "git-admin-denied" | "cross-run-denials") => {
@@ -1442,7 +1966,7 @@ describe("the evaluator decides through the contract's aggregation", () => {
         expect({ leg, what, direct }).toEqual({ leg, what, direct: expect.stringContaining(offender) });
       }
     }
-  });
+  }, 60_000);
 
   test.if(LIVE)("round 11: the OS-only verifier checks the record's observations against the launcher's records, not its own labels", () => {
     const { fixture } = passFixture();

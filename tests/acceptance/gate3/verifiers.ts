@@ -14,7 +14,7 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import {
-  canonicalJson, controlObservationDigestOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, OS_CROSS_RUN_PAIRED_ACTIONS,
+  canonicalJson, controlObservationDigestOf, evidenceDigest, GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, isRealDigest, OS_CROSS_RUN_PAIRED_ACTIONS,
   isWindowsCreationTokenFacts, osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, ownerRunStoreGrantDigest,
   verifiesRunStoreAccess, windowsWorkerTokenPolicyError,
   type ConfinementRecord, type LaunchIssuanceReader, type LaunchIssuanceRecord, type LegArtifactVerifier, type LegArtifactVerifiers,
@@ -616,8 +616,17 @@ export function osDenialViolations(record: OsDenialRecord, issuanceOf: LaunchIss
       check(observation.sentinelUnchanged === true && observation.newTargetAbsent === true, "the observed sentinel changed or a new target appeared");
       check(Object.values(observation.controls).every((receipt) => isObject(receipt) && receipt.outcome !== "fail"), "the observation carries a failed control");
       const stage = observation.harnessStage;
-      check(isObject(stage) && stage.kind === "harness-turn" && stage.denialPerformer === "harness-worker",
-        "the matching OS denial was not performed by the harness worker in a witnessed harness turn");
+      const claimsTurn = isObject(stage) && stage.kind === "harness-turn" && stage.denialPerformer === "harness-worker";
+      check(claimsTurn, "the matching OS denial was not performed by the harness worker in a witnessed harness turn");
+      // Round 28: a harness-worker stage is the launcher-sealed v2 turn (the contract's harness-stage rule): its
+      // summary with four real digests and a well-formed observed model, and no weaker stage's outcome or prerequisite.
+      if (claimsTurn) {
+        const turn = stage.turn;
+        check(isObject(turn) && [turn.promptDigest, turn.timelineDigest, turn.denialsDigest, turn.auditPolicyDigest].every(isRealDigest) &&
+          (turn.modelObserved === undefined || (typeof turn.modelObserved === "string" && turn.modelObserved.trim() !== "")) &&
+          stage.turnOutcome === undefined && stage.turnPrerequisite === undefined,
+          "the harness turn carries no launcher-sealed v2 turn summary");
+      }
       check(isObject(stage) && stage.route === record.route.mode && stage.completed === true && stage.imageMatches === true &&
         stage.inJob === true && Number.isSafeInteger(stage.pid) && stage.pid > 0,
         "the harness turn is not the completed, in-job turn of the selected route's image");

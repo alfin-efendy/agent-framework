@@ -3,6 +3,8 @@
 // W6-DETACH's detached-client providers in `gates/gate-3-cross-harness.ts`.
 //
 //   narrowed-grant-receiver   real; runs today through the production receiver
+//   (each harness-dependent leg below FAILS, before any dispatch, when its selection's only
+//   obstacle is a sealed `failed:` turn outcome on a provisioned, consented runner; round 28)
 //   writers-two-harnesses,    real; withheld (`unsupported`) on the exact prerequisites
 //   negative-writers,               of plan.ts, else the writer sequence runs through the
 //   interrupt-race-resumers,        production daemon on the selected writer pair
@@ -36,7 +38,7 @@ import {
 import { HermeticGitRunner } from "../lib/git.ts";
 import { rehearsalCrossModelHost, runCrossModel } from "./cross-model.ts";
 import {
-  CONFINED_LEGS, confinementEvidence, CROSS_MODEL_LEGS, gate3LegPrerequisites, gate3Plan, probeRouteEvidence, WRITER_LEGS,
+  CONFINED_LEGS, confinementEvidence, CROSS_MODEL_LEGS, gate3LegPrerequisites, gate3LegTurnFailure, gate3Plan, probeRouteEvidence, WRITER_LEGS,
   type ConfinedLeg, type CrossModelLeg, type Gate3Plan, type WriterLeg,
 } from "./plan.ts";
 import { realOsDenialHost, runOsDenialControl } from "./os-denial.ts";
@@ -111,12 +113,18 @@ function sharedOf(ctx: Phase1Context): Shared {
   return state;
 }
 
-/** A real leg: withheld on its exact prerequisites, otherwise its mechanism runs. */
+/**
+ * A real leg: FAILED by a sealed turn failure that is its selection's only obstacle (round 28),
+ * else withheld on its exact prerequisites, otherwise its mechanism runs. Neither of the first
+ * two ever dispatches.
+ */
 function realLeg(name: WriterLeg | CrossModelLeg | ConfinedLeg, run: (ctx: Phase1Context, plan: Gate3Plan) => Promise<Phase1Leg>): LegProvider {
   return {
     gate: "GATE-3", kind: "real", name,
     async provide(ctx) {
       const { plan } = sharedOf(ctx);
+      const failure = gate3LegTurnFailure(name, plan);
+      if (failure) return [fail(name, "real", failure)];
       const ids = gate3LegPrerequisites(name, plan);
       if (ids.length > 0) return [{ name, kind: "real", outcome: "unsupported", reason: formatPrerequisiteReason(ids), prerequisites: ids }];
       return [await run(ctx, plan)];
