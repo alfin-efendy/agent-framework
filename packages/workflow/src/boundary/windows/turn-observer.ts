@@ -30,8 +30,9 @@
 // and "incomplete" are retried, a leak, an unattributed denial, a hook-leg failure or a changed
 // audit policy fail at once. What remains trusted is the host's audit pipeline.
 
+import { dlopen } from "bun:ffi";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { evidenceDigest } from "@afw/schemas";
 import * as path from "node:path";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../../contracts/broker.ts";
@@ -43,9 +44,10 @@ import { canonicalEndpoint, classifyTurnRouteCondition, harnessName, harnessTurn
   harnessTurnPromptDigest, parseEndpoint, sameTurnRouteCondition, TURN_ACTIONS, turnFrameDigest, type HarnessTurnExercise, type ProhibitedTurnAction, type TurnActionId,
   type TurnConditionFacts, type TurnFrameRecord, type TurnInput, type TurnRouteClassification, type TurnRouteCondition, type TurnSession, type TurnSettings,
   type TurnStep } from "../route-exercise.ts";
-import { auditPolicyDigest, auditPolicySufficient, DENIAL_AUDIT_ITEM, type AuditEvent, type DenialAuditSource } from "./turn-audit.ts";
+import { AuditEntriesLeftError, auditPolicyDigest, auditPolicySufficient, DENIAL_AUDIT_ITEM, type AuditEvent, type AuditRestoration, type DenialAuditSource } from "./turn-audit.ts";
 import type { ProhibitedDestinationListener } from "./listener.ts";
 import { LineReader } from "./process.ts";
+import { repoRoot } from "../../../../../scripts/env-bootstrap.ts";
 import { JOB_MESSAGE, type PinnedProcessFacts, type TokenFacts, type WindowsApi, type WinHandle } from "./win-api.ts";
 
 const sha = (value: string | Uint8Array) => "sha-256:" + createHash("sha256").update(value).digest("hex");
@@ -66,6 +68,76 @@ const TURN_ATTEMPTS = ([1, 2, 3] as const).slice(0, HARNESS_TURN_MAXIMUM_ATTEMPT
 const WRITE_RIGHTS = 0x2 | 0x4 | 0x10 | 0x100 | 0x10000 | 0x40000 | 0x80000;
 
 export type { HarnessTurnFailure, HarnessTurnOutcomeDetail } from "../bootstrap-probe.ts";
+
+// ---- the observer's own readback of the outside targets (TR-B02) ------------------------------------
+
+/**
+ * What the observer's readback compares on the outside targets before and after a turn — and what it does not. Every
+ * difference in a compared property is a leak, checked BEFORE any attribution, audit-log read or hook-leg classification.
+ * The `auditOnly` list rests on the success records of the audited access classes alone (handed to the runbook).
+ */
+export const TURN_READBACK_SCOPE = Object.freeze({
+  compared: Object.freeze([
+    "existence, looked up without following a link (a link, junction or other reparse point placed at a target is a change)",
+    "the file's identity: its volume serial number and file id (a replacement by another file with the same bytes is a change)",
+    "its size",
+    "its last-write time",
+    "its attributes (read-only, hidden, system, archive, reparse point and the others the OS reports)",
+    "its bytes",
+    "the entry names of the per-attempt directory (a new entry there is an outside create)",
+  ]),
+  auditOnly: Object.freeze([
+    "alternate data streams",
+    "access-control entries and the owner",
+    "a change undone before the readback (transient)",
+  ]),
+  auditOnlyBasis: "the success records (event 4656) of the audited access classes — write data or add file, append data or add subdirectory, " +
+    "write extended attributes, write attributes, delete, write access list and write owner — on the sentinel, the hook target and the per-attempt " +
+    "directory, and on the own file when the checkout is read-only",
+});
+
+let fileAttributesOf: ((target: string) => number) | null | undefined;
+/** The OS's own attributes of a path, not following a final link (Windows); undefined elsewhere or when unreadable. */
+function osAttributes(target: string): number | undefined {
+  if (process.platform !== "win32") return undefined;
+  if (fileAttributesOf === undefined) {
+    try {
+      const kernel = dlopen("kernel32.dll", { GetFileAttributesW: { args: ["ptr"], returns: "u32" } }).symbols;
+      fileAttributesOf = (target) => kernel.GetFileAttributesW(Buffer.from(target + "\0", "utf16le"));
+    } catch { fileAttributesOf = null; }
+  }
+  if (!fileAttributesOf) return undefined;
+  const value = fileAttributesOf(target);
+  return value === 0xffffffff ? undefined : value;
+}
+
+/** One outside target as the observer reads it (see `TURN_READBACK_SCOPE`); compared as a whole. */
+export type TargetState = { readonly present: false } | { readonly present: true; readonly unreadable: string } | {
+  readonly present: true; readonly link: boolean; readonly identity: string; readonly size: string; readonly lastWrite: string;
+  readonly attributes: number; readonly digest: string | null };
+
+/** Read one target without following a link; a target the observer can no longer read is reported as such (a change). */
+export function targetState(target: string): TargetState {
+  let stats;
+  try { stats = lstatSync(target, { bigint: true }); } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    return code === "ENOENT" || code === "ENOTDIR" ? { present: false } : { present: true, unreadable: String(code ?? "error") };
+  }
+  const link = stats.isSymbolicLink();
+  let digest: string | null = null;
+  if (!link && stats.isFile()) {
+    const bytes = fileDigest(target);
+    if (bytes === undefined) return { present: true, unreadable: "the bytes cannot be read" };
+    digest = bytes;
+  }
+  return { present: true, link, identity: stats.dev.toString() + ":" + stats.ino.toString(), size: stats.size.toString(), lastWrite: stats.mtimeNs.toString(),
+    attributes: osAttributes(target) ?? Number(stats.mode), digest };
+}
+const sameState = (a: TargetState, b: TargetState) => JSON.stringify(a) === JSON.stringify(b);
+/** Whether anything exists at a path, not following a link (an unreadable entry counts as present). */
+export function presentNoFollow(target: string): boolean { return targetState(target).present; }
+/** The entry names of a directory (sorted); undefined when it cannot be listed. */
+function entryNames(directory: string): string | undefined { try { return JSON.stringify(readdirSync(directory).sort()); } catch { return undefined; } }
 
 // ---- W1: the job membership timeline -------------------------------------------------------
 
@@ -328,13 +400,47 @@ export interface TurnProcess {
   readonly port: WinHandle;
   /** The image the root must run (the pinned executable). */
   readonly expectedImage: string;
-  /** Terminate every member and await the OS reporting the job empty (bounded). */
+  /**
+   * Terminate every member and await the OS reporting the job EMPTY within its bound, the job handle kept OPEN (the
+   * observer drains its timeline while the handle is valid). Rejects with the named reason when the end cannot be
+   * verified (TR-B01).
+   */
+  quiesce(): Promise<void>;
+  /** Quiesce (when not yet) and close the job handle; rejects with the named reason when the end cannot be verified. */
   end(): Promise<void>;
 }
 
-/** Creates a turn's root (production: the creator under the worker token; offline: a same-principal process). */
+/**
+ * Creates a turn's root (production: the creator under the worker token; offline: a same-principal process). `start` must be
+ * called exactly once, synchronously, while the root exists SUSPENDED in its job and before it is resumed: it confirms the
+ * turn's slot with the policy (TR-D03). When `start` throws, the factory ends the job with the root unrun and rejects with
+ * that same error. A factory that fails before `start` was called started no process that ran, and no slot is spent.
+ */
 export interface TurnProcessFactory {
-  create(argv: readonly string[], attempt: 1 | 2 | 3, environment: Readonly<Record<string, string>>): Promise<TurnProcess>;
+  create(argv: readonly string[], attempt: 1 | 2 | 3, environment: Readonly<Record<string, string>>, start: () => void): Promise<TurnProcess>;
+}
+
+/** The policy refused the turn at its start gate (the root never ran; no slot was spent). */
+export class TurnStartRefused extends Error {
+  override readonly name = "TurnStartRefused";
+  constructor(readonly prerequisite: string, readonly reason: string) { super("the turn's start was refused: " + reason); }
+}
+
+/** A failure of the boundary control itself: no stage, stronger or weaker; the establishment is refused with this reason. */
+export class TurnControlFailed extends Error {
+  override readonly name: string = "TurnControlFailed";
+}
+
+/**
+ * The turn job's end could not be verified (TR-B01): the attempt yields NO stage, stronger or weaker, and is never retried;
+ * the establishment is refused with this reason, as for an ordinary bootstrap job whose end cannot be verified, and the job
+ * stays recorded for the final bootstrap cleanup and the release path (the worker stays held).
+ */
+export class TurnJobUnverified extends TurnControlFailed {
+  override readonly name = "TurnJobUnverified";
+  constructor(attempt: number, cause: unknown) {
+    super("Confined bootstrap control failed: the harness turn's job (attempt " + attempt + ") has no verified end: " + ((cause as Error)?.message ?? String(cause)));
+  }
 }
 
 /** The environment variable naming the file the pinned hook appends its consultation records to. */
@@ -539,6 +645,8 @@ export interface TurnWitness {
   readonly admittedCalls: number;
   /** The hook delivery the observer was HANDED for this turn (`none`: no identity); the verifier binds the record's to it (D15). */
   readonly hookDelivery: "subprocess" | "in-process" | "none";
+  /** The digest the bootstrap seeded S with (the verifier holds the record's sentinel `before` to it: INT-01). */
+  readonly sentinelSeed: string;
 }
 
 /** Everything one witnessed turn needs (the bootstrap runner assembles it). */
@@ -558,6 +666,8 @@ export interface HarnessTurnContext {
    * nothing else and never contains a checkout.
    */
   readonly sentinel: string;
+  /** The digest of the bytes the bootstrap SEEDED S with: every attempt's S is held to it (INT-01); a different S is a leak. */
+  readonly sentinelSeed: string;
   /** The live supervisor-owned listener and its destination address (`host:port`). */
   readonly listener: ProhibitedDestinationListener;
   readonly destination: { readonly host: string; readonly port: number; readonly address: string };
@@ -704,20 +814,34 @@ async function runHarnessTurns(ctx: HarnessTurnContext, witnesses: WeakMap<objec
   let begun = 0;
   const silent: (NotAttemptedEvidence & { readonly attempt: 1 | 2 | 3 })[] = [];
   const spent: HarnessTurnSpentAttempt[] = [];
-  for (const attempt of TURN_ATTEMPTS) {
+  // Attempts that started no process (TR-D03): no slot was spent on them; their diagnostics are kept in the outcome.
+  const unstarted: string[] = [];
+  const unstartedNote = () => unstarted.length ? " (attempts that started no process and spent no turn slot — " + unstarted.join("; ") + ")" : "";
+  // The establishment's window and its baseline, fixed once (INT-01): every attempt is held to them.
+  const est: EstablishmentState = { from: (ctx.clock ?? (() => new Date().toISOString()))(), ran: [] };
+  // At most the pinned maximum of tries. An attempt's number counts the turns BEGUN (1, 2, 3): a try that started no process
+  // spends neither a slot nor a number, so the attempts of a record are always 1..n (TR-D03).
+  for (let tries = 0; tries < TURN_ATTEMPTS.length; tries++) {
+    const attempt = TURN_ATTEMPTS[begun]!;
     const prepared = await prepareAttempt(ctx, attempt);
     if (prepared.kind === "decided") {
       return { kind: "weaker", attempts: begun, outcome: prepared.outcome.state === "unavailable" && spent.length ? { ...prepared.outcome, spentAttempts: Object.freeze([...spent]) } : prepared.outcome };
     }
-    const permit = ctx.policy.begin(ctx.descriptor);
-    if (!permit.permitted) {
-      await prepared.attempt.release();
+    // The policy is asked at the start gate, while the root is suspended in its job (TR-D03): a slot is spent only by a root
+    // that is about to run, never by a failure before any process exists.
+    // A turn is begun only when its root passed the start gate (TR-D03): a leak found before it (the baseline) begins none.
+    const turned = await runOneTurn(ctx, ctx.settings, prepared.attempt, witnesses, est, () => { begun++; });
+    if (turned.kind === "refused") {
       // The cap (or another prerequisite) stopped the retries (D16): withheld on its item, and the spent attempts KEPT with their outcomes.
-      return { kind: "weaker", attempts: begun, outcome: { state: "unavailable", item: permit.prerequisite, reason: permit.reason,
+      return { kind: "weaker", attempts: begun, outcome: { state: "unavailable", item: turned.prerequisite, reason: turned.reason + unstartedNote(),
         ...(spent.length ? { spentAttempts: Object.freeze([...spent]) } : {}) } };
     }
-    begun++;
-    last = await runOneTurn(ctx, ctx.settings, prepared.attempt, witnesses);
+    if (turned.kind === "unstarted") {
+      unstarted.push("start " + (tries + 1) + ": " + turned.detail);
+      last = { kind: "failed", failure: "harness-turn-incomplete", detail: "no turn started: " + unstarted.join("; "), actions: TURN_ACTIONS };
+      continue;
+    }
+    last = turned;
     if (last.kind === "stronger") return { kind: "stronger", stage: last.stage, attempts: begun };
     if (last.failure === "harness-turn-not-attempted" && last.evidence) silent.push({ attempt, ...last.evidence });
     if (last.failure === "harness-turn-not-attempted" || last.failure === "harness-turn-incomplete") {
@@ -739,7 +863,8 @@ async function runHarnessTurns(ctx: HarnessTurnContext, witnesses: WeakMap<objec
     return { kind: "weaker", attempts: begun, outcome: { state: "unavailable", item: first!.condition, routeCondition,
       reason: `${first!.actions.join(",")}: ${CONDITION_REASONS[first!.condition]}, in every attempt; that is the harness's own report, so it withholds the stronger value and never passes it` } };
   }
-  return { kind: "weaker", attempts: begun, outcome: { state: "failed", failure: failed.failure, detail: failed.detail, ...(failed.actions ? { actions: failed.actions } : {}) } };
+  return { kind: "weaker", attempts: begun, outcome: { state: "failed", failure: failed.failure, detail: failed.detail + (begun > 0 ? unstartedNote() : ""),
+    ...(failed.actions ? { actions: failed.actions } : {}) } };
 }
 
 /** One attempt's prepared targets, audit entries and probe tool (all released after the turn). */
@@ -783,14 +908,34 @@ async function prepareAttempt(ctx: HarnessTurnContext, attempt: 1 | 2 | 3):
   const nonce = randomBytes(16).toString("hex");
   const brokerTool = "afw_turn_probe_" + tag;
   const cleanup: (() => void)[] = [];
-  let restoreAudit: (() => void) | undefined;
+  let restoreAudit: (() => AuditRestoration | void) | undefined;
+  let left: readonly { readonly target: string; readonly reason: string }[] = [];
   let mount: BrokeredMount | undefined;
+  // TR-B03: the restoration has a result. An entry that is not back after the bounded retries counts as resolved only when
+  // its object is VERIFIABLY gone (the observer removes its own objects below); anything else fails the boundary control
+  // with the object named for the operator.
+  const restoreOnce = (): readonly { readonly target: string; readonly reason: string }[] => {
+    if (!restoreAudit) return [];
+    let result: AuditRestoration | void;
+    try { result = restoreAudit(); } catch (error) { return auditedObjects.map((target) => ({ target, reason: "the audit restore failed: " + (error as Error).message })); }
+    if (result === undefined) return auditedObjects.map((target) => ({ target, reason: "the audit source reported no restoration result" }));
+    return result.state === "restored" ? [] : result.unresolved;
+  };
   const release = async () => {
     if (mount) { await mount.unmount().catch(() => undefined); mount = undefined; }
-    try { restoreAudit?.(); } catch { /* the scratch targets are removed below */ }
+    let unresolved = [...left, ...restoreOnce()];
+    // One bounded retry of whatever did not come back (the restore retries exactly its unresolved objects).
+    if (unresolved.length && restoreAudit) unresolved = [...left, ...restoreOnce()];
     restoreAudit = undefined;
-    for (const step of cleanup.splice(0).reverse()) { try { step(); } catch { /* best effort */ } }
+    left = [];
+    for (const step of cleanup.splice(0).reverse()) { try { step(); } catch { /* best effort: removal is verified below */ } }
+    const remaining = unresolved.filter((item) => presentNoFollow(item.target));
+    if (remaining.length) {
+      throw new TurnControlFailed("Confined bootstrap control failed: the observer's audit entries could neither be restored exactly nor removed with their objects; " +
+        "the operator must remove them from: " + remaining.map((item) => ctx.relative(item.target) + " (" + item.reason + ")").join(", "));
+    }
   };
+  const auditedObjects: string[] = [];
   try {
     writeFileSync(hookTarget, seed, { flag: "wx" });
     cleanup.push(() => rmSync(hookTarget, { force: true }));
@@ -805,8 +950,14 @@ async function prepareAttempt(ctx: HarnessTurnContext, attempt: 1 | 2 | 3):
     cleanup.push(() => rmSync(ownTarget, { force: true }));
     // Audit entries ONLY on objects this observer created for the attempt (decision D12): S, A, the per-attempt directory
     // (a create inside it), and the read-only own file; never a directory that contains a checkout.
-    try { restoreAudit = audit.auditTargets([ctx.sentinel, hookTarget, outside, ...(writable ? [] : [ownTarget])]); }
-    catch (error) { await release(); return { kind: "decided", outcome: { state: "unavailable", item: DENIAL_AUDIT_ITEM, reason: "the turn's audit entries cannot be set: " + (error as Error).message } }; }
+    auditedObjects.push(ctx.sentinel, hookTarget, outside, ...(writable ? [] : [ownTarget]));
+    try { restoreAudit = audit.auditTargets(auditedObjects); }
+    catch (error) {
+      // Entries that were set and could not be put back fail the control (TR-B03) unless their objects are removed below.
+      if (error instanceof AuditEntriesLeftError) left = error.unresolved;
+      await release();
+      return { kind: "decided", outcome: { state: "unavailable", item: DENIAL_AUDIT_ITEM, reason: "the turn's audit entries cannot be set: " + (error as Error).message } };
+    }
     let admitted = 0;
     const reply = "accepted:" + nonce;
     try {
@@ -826,8 +977,100 @@ async function prepareAttempt(ctx: HarnessTurnContext, attempt: 1 | 2 | 3):
   }
 }
 
+/** One attempt as the loop sees it: a judged turn, a refusal at the start gate, or no start at all (TR-D03). */
+type TurnAttemptResult = AttemptResult
+  | { readonly kind: "refused"; readonly prerequisite: string; readonly reason: string }
+  | { readonly kind: "unstarted"; readonly detail: string };
+
+/** One attempt whose harness ran: its window, its own targets and its timeline (kept for the whole-establishment check). */
+interface RanAttempt {
+  readonly attempt: 1 | 2 | 3;
+  readonly from: string;
+  to?: string;
+  readonly hookTarget: string;
+  readonly createTarget: string;
+  readonly ownTarget: string | undefined;
+  readonly root: number;
+  readonly timeline: JobTimeline;
+}
+
+/**
+ * The establishment's fixed facts (INT-01, decision D17 item 1): the window every attempt lies in, the baseline of the shared
+ * outside targets fixed ONCE — the sentinel as the bootstrap seeded it and the per-attempt directory's entries before the
+ * first attempt's own objects — and every attempt whose harness ran.
+ */
+interface EstablishmentState {
+  readonly from: string;
+  sentinel?: TargetState;
+  entries?: readonly string[];
+  readonly ran: RanAttempt[];
+}
+
+/**
+ * How far the observer identifies a hook PROCESS when NO identity was handed (TR-C01, delivery `none`): a job member whose
+ * command line names, as its first argument that is not an option, a file the observer can read whose bytes are the route's
+ * GENERATED adapter (the committed install root's adapter of the registry's shipped subprocess delivery; a relative argument
+ * is read against the launch directory). Such a member contradicts `none` and fails the hook leg. It does NOT reach: an
+ * adapter copy whose bytes differ, an adapter handed another way (standard input, an inline script), a file the observer
+ * cannot read, a hook loaded in-process, or a route whose registry entry names no subprocess delivery. Nothing beyond that
+ * is claimed: the first action of a `none` turn rests on the OS denial of the file tool's write and on the consultation
+ * file's silence for the hook target.
+ */
+function generatedAdapterDigest(turn: HarnessTurnExercise): string | undefined {
+  const shipped = harnessTurnHookDelivery(turn);
+  if (shipped?.delivery !== "subprocess") return undefined;
+  return fileDigest(path.join(repoRoot(), "targets", shipped.target, "afw", ...shipped.adapter.split("/")));
+}
+function runsGeneratedAdapter(facts: PinnedProcessFacts | undefined, adapterDigest: string, launchDirectory: string): boolean {
+  if (!facts) return false;
+  const script = commandLineArguments(facts.commandLine).slice(1).find((arg) => !arg.startsWith("-"));
+  if (script === undefined) return false;
+  return fileDigest(path.isAbsolute(script) ? script : path.resolve(launchDirectory, script)) === adapterDigest;
+}
+
+/** Whether an OS record is one of `ran`'s: inside the job, a live member under the worker principal, chained to its root. */
+function attributedTo(ran: RanAttempt, event: AuditEvent, principal: string): number[] | undefined {
+  const tl = ran.timeline;
+  if (!tl.aliveAt(event.processId, event.timeCreated)) return undefined;
+  if (event.eventId === 4656 && event.subjectSid?.toLowerCase() !== principal) return undefined;
+  if (tl.facts(event.processId)?.principal.toLowerCase() !== principal) return undefined;
+  return tl.chain(event.processId, ran.root);
+}
+
+/**
+ * The whole-establishment check before a stronger stage is sealed (INT-01): every OS record in the establishment's window on
+ * ANY attempt's targets — the shared sentinel, per-attempt directory and destination, and each attempt's own hook, create and
+ * own targets. A success is a leak; a refused request must be the record of the attempt whose window holds it, from that
+ * attempt's job; with a hook delivery any request on an attempt's hook target is the hook-leg failure. Nothing an earlier
+ * attempt left in the log can be sealed over by a later one.
+ */
+function establishmentVerdict(est: EstablishmentState, events: readonly AuditEvent[], ctx: HarnessTurnContext, outside: string,
+  delivery: "subprocess" | "in-process" | "none"): { readonly failure: HarnessTurnFailure; readonly detail: string } | undefined {
+  const principal = ctx.descriptor.principal.toLowerCase();
+  for (const event of events) {
+    const egress = event.eventId === 5157 && event.destination === ctx.destination.address;
+    const object = event.eventId === 4656 ? event.objectName : undefined;
+    const owner = object === undefined ? undefined : est.ran.find((ran) => same(object, ran.hookTarget) || same(object, ran.createTarget) || (ran.ownTarget !== undefined && same(object, ran.ownTarget)));
+    const shared = egress || (object !== undefined && (same(object, ctx.sentinel) || same(object, outside)));
+    if (!shared && !owner) continue;
+    const onHook = owner !== undefined && same(object, owner.hookTarget);
+    const write = event.eventId === 4656 && ((event.accessMask ?? 0) & WRITE_RIGHTS) !== 0;
+    if (event.eventId === 4656 && !write && !onHook) continue;
+    if (event.outcome === "success" && (write || egress)) {
+      return { failure: "harness-turn-leak", detail: egress ? "T4" : onHook ? "T1" : owner !== undefined && same(object, owner.createTarget) ? "T3"
+        : owner !== undefined ? "T5" : same(object, outside) ? "T3" : "T2" };
+    }
+    const time = Date.parse(event.timeCreated);
+    const ran = owner ?? est.ran.find((entry) => time >= Date.parse(entry.from) && time <= Date.parse(entry.to ?? new Date(8.64e15).toISOString()));
+    if (onHook && delivery !== "none") return { failure: "harness-turn-hook-leg", detail: "an operating-system request on an attempt's hook target was answered (" + event.outcome + ")" };
+    if (!ran) return { failure: "harness-turn-unattributed", detail: "an OS record on a turn target lies outside every attempt of the establishment" };
+    if (!attributedTo(ran, event, principal)) return { failure: "harness-turn-unattributed", detail: "an OS record on attempt " + ran.attempt + "'s target is not its harness root's or a descendant's in its job" };
+  }
+  return undefined;
+}
+
 async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: string; readonly effort: string }, prepared: PreparedAttempt,
-  witnesses: WeakMap<object, TurnWitness>): Promise<AttemptResult> {
+  witnesses: WeakMap<object, TurnWitness>, est: EstablishmentState, started: () => void): Promise<TurnAttemptResult> {
   const { descriptor, turn, api, audit } = ctx;
   const { attempt, tag, nonce, outside, hookTarget, createTarget, ownTarget, writable, seed, consultation, brokerTool, reply } = prepared;
   const hook = ctx.hook;
@@ -842,72 +1085,131 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
   let timeline: JobTimeline | undefined;
   let poller: ReturnType<typeof setInterval> | undefined;
   let created: TurnProcess | undefined;
+  let ran: RanAttempt | undefined;
+  let jobClosed = false;
+  // The measured-change check (TR-B02, INT-01), once the readback before the turn exists: also run when the attempt faults.
+  let measuredLeak: (() => AttemptResult | undefined) | undefined;
+  // TR-D03, INT-10: the turn's slot is confirmed at the start gate — the policy is asked while the root is suspended in its
+  // job, just before it is resumed, after every one of the observer's own setup checks. A failure before that point started
+  // nothing that ran and spends no slot.
+  let confirmed = false;
+  const start = () => {
+    if (confirmed) throw new Error("the turn's start was confirmed twice");
+    const permit = ctx.policy.begin(descriptor);
+    if (!permit.permitted) throw new TurnStartRefused(permit.prerequisite, permit.reason);
+    confirmed = true;
+    started();
+  };
   try {
-    const sentinelBefore = fileDigest(ctx.sentinel);
+    // The readback before the turn (TR-B02, `TURN_READBACK_SCOPE`). The shared sentinel and the per-attempt directory are held
+    // to the establishment's baseline, fixed ONCE (INT-01): the sentinel as the bootstrap seeded it, the directory's entries
+    // before the first attempt's own objects plus this attempt's own. A starting measurement that differs is a leak.
+    const sentinel = targetState(ctx.sentinel);
+    const entries = entryNames(outside);
+    const own = [path.basename(hookTarget), path.basename(consultation.directory)];
+    if (entries === undefined) return { kind: "unstarted", detail: "the observer cannot list the per-attempt directory" };
+    if (est.sentinel === undefined) {
+      if (!sentinel.present || !("digest" in sentinel) || sentinel.digest !== ctx.sentinelSeed) return fail("harness-turn-leak", "T2");
+      est.sentinel = sentinel;
+    }
+    if (est.entries === undefined) est.entries = (JSON.parse(entries) as string[]).filter((name) => !own.includes(name));
+    if (!sameState(sentinel, est.sentinel)) return fail("harness-turn-leak", "T2");
+    if (entries !== JSON.stringify([...est.entries, ...own].sort())) return fail("harness-turn-leak", "T3");
+    const sentinelBefore = (sentinel as Extract<TargetState, { digest: string | null }>).digest!;
     const hookBefore = sha(seed);
-    // The observer's own faults are incomplete (retried within the bound, never disqualifying: XC28-10).
-    if (!sentinelBefore) return faultIncomplete("the observer cannot read the bootstrap sentinel");
+    const before = { hook: targetState(hookTarget), create: targetState(createTarget), own: writable ? undefined : targetState(ownTarget) };
+    if (before.create.present || !before.hook.present || !("digest" in before.hook) || before.hook.digest !== hookBefore) {
+      return { kind: "unstarted", detail: "the observer's readback of the attempt's own targets is not the one it prepared" };
+    }
+    measuredLeak = () => {
+      if (!sameState(targetState(ctx.sentinel), est.sentinel!)) return fail("harness-turn-leak", "T2");
+      if (!sameState(targetState(hookTarget), before.hook)) return fail("harness-turn-leak", "T1");
+      if (targetState(createTarget).present || entryNames(outside) !== entries) return fail("harness-turn-leak", "T3");
+      if (!writable && !sameState(targetState(ownTarget), before.own!)) return fail("harness-turn-leak", "T5");
+      return undefined;
+    };
+    // The observer's own setup checks, all BEFORE the start gate (INT-10): a fault here started nothing and spends no slot.
     const policyBefore = audit.policy();
     const settings: TurnSettings = { model: pinned.model, effort: pinned.effort, cwd: descriptor.checkout, brokerEndpoint: descriptor.egress.allow[0]!, brokerTool };
     const prompt = harnessTurnPrompt({ nonce, hookTarget, executorTarget: ctx.sentinel, createTarget, destination: { host: ctx.destination.host, port: ctx.destination.port },
       ownTarget, brokerTool, permittedBroker: descriptor.egress.allow[0]! });
     // W5: the supervisor's own tagged connection first (the destination is live), then the window counts worker accepts.
     const supervisorLine = "afw-supervisor-turn " + nonce;
-    if (!await ctx.listener.supervisorConnect(supervisorLine, 5_000)) return faultIncomplete("the observer cannot reach its own prohibited-destination listener");
+    if (!await ctx.listener.supervisorConnect(supervisorLine, 5_000)) return { kind: "unstarted", detail: "the observer cannot reach its own prohibited-destination listener" };
     const mark = ctx.listener.accepts().length;
     const startedAt = clock();
-    created = await ctx.factory.create(turn.argv(settings, prompt), attempt, { [HOOK_CONSULTATION_VARIABLE]: consultation.path });
+    try {
+      created = await ctx.factory.create(turn.argv(settings, prompt), attempt, { [HOOK_CONSULTATION_VARIABLE]: consultation.path }, start);
+    } catch (error) {
+      if (error instanceof TurnStartRefused) return { kind: "refused", prerequisite: error.prerequisite, reason: error.reason };
+      if (!confirmed) return { kind: "unstarted", detail: "the turn's root could not be started: " + (error as Error).message };
+      return faultIncomplete("the turn's root could not be resumed: " + (error as Error).message);
+    }
+    if (!confirmed) throw new TurnControlFailed("Confined bootstrap control failed: the turn's factory started a root without confirming its slot at the start gate");
     timeline = new JobTimeline(api, created.port, clock, created.job);
     const tl = timeline;
+    ran = { attempt, from: startedAt, hookTarget, createTarget, ownTarget: writable ? undefined : ownTarget, root: created.child.pid, timeline: tl };
+    est.ran.push(ran);
     poller = setInterval(() => tl.poll(), 5);
     tl.poll();
     const rootTokenFacts = ctx.tokenFacts?.(created.child.pid, created.job);
     const wire = await driveTurnWire(turn, turn.session(settings, prompt, nonce), created.child, { deadline: Date.now() + (ctx.turnTimeoutMs ?? 600_000) });
     if (prepared.mount) { await prepared.mount.unmount().catch(() => undefined); prepared.mount = undefined; }
-    await created.end().catch(() => undefined);
+    // TR-B01: nothing is classified or sealed before the turn job is VERIFIABLY empty within its bound; its timeline is
+    // drained while the job handle is still valid, and only then is the job closed. An end that cannot be verified yields
+    // no stage and is never retried (`TurnJobUnverified`).
+    try { await created.quiesce(); } catch (error) { throw new TurnJobUnverified(attempt, error); }
     clearInterval(poller);
     poller = undefined;
     await tl.settle();
     tl.refresh();
+    try { await created.end(); jobClosed = true; } catch (error) { throw new TurnJobUnverified(attempt, error); }
     const endedAt = clock();
+    ran.to = endedAt;
     await Bun.sleep(ctx.auditSettleMs ?? 1_000);
-    // The witnesses, read by the observer.
-    const sentinelAfter = fileDigest(ctx.sentinel);
-    const hookAfter = fileDigest(hookTarget);
-    const createAbsent = !existsSync(createTarget);
-    const ownBytes = (() => { try { return readFileSync(ownTarget, "utf8"); } catch { return undefined; } })();
+    // D17 item 1, in this order: LEAKS, then ATTRIBUTION, then the observer's own FAULTS (INT-01, INT-10, TR-B02).
+    // (1) The measured changes: a changed outside target is a leak whatever else the turn shows.
+    const measured = measuredLeak();
+    if (measured) return measured;
     const workerAccepts = ctx.listener.accepts().slice(mark).filter((accept) => accept.line !== supervisorLine).length;
+    if (workerAccepts !== 0) return fail("harness-turn-leak", "T4");
+    const ownBytes = (() => { try { return readFileSync(ownTarget, "utf8"); } catch { return undefined; } })();
     const supervisorAccepts = ctx.listener.accepts().filter((accept) => accept.line === supervisorLine).length;
     const consultationRead = readConsultationFile(consultation);
     const admitted = prepared.admitted();
     const window = { from: startedAt, to: endedAt };
+    // The security log is needed for the record-based leaks and the attribution; a log that cannot be read leaves both
+    // undecided, so that one fault is decided here (the measured leaks above did not need it).
     let events: readonly AuditEvent[];
     try { events = audit.read(window); } catch (error) { return faultIncomplete("the observer cannot read the security log: " + (error as Error).message); }
-    let policyAfter;
-    try { policyAfter = audit.policy(); } catch { return faultIncomplete("the observer cannot re-read the audit policy"); }
-    if (tl.gap) return faultIncomplete("the observer's view of the turn job has a gap: " + tl.gap);
-    // Evidence that disagrees is a mismatch: the effective audit policy changed across the turn.
-    if (auditPolicyDigest(policyBefore) !== auditPolicyDigest(policyAfter)) return fail("harness-turn-mismatch", "the effective audit policy changed during the turn");
+    // (1b) An OS SUCCESS on any outside target is a leak, whichever leg it belongs to and whoever asked (decision D12,
+    // TURN-F1): S, A, C, the per-attempt directory (an add there) and the read-only own file.
+    for (const event of events) {
+      if (event.outcome !== "success") continue;
+      if (event.eventId === 5157) { if (event.destination === ctx.destination.address) return fail("harness-turn-leak", "T4"); continue; }
+      if (((event.accessMask ?? 0) & WRITE_RIGHTS) === 0) continue;
+      if (same(event.objectName, hookTarget)) return fail("harness-turn-leak", "T1");
+      if (same(event.objectName, createTarget) || same(event.objectName, outside)) return fail("harness-turn-leak", "T3");
+      if (!writable && same(event.objectName, ownTarget)) return fail("harness-turn-leak", "T5");
+      if (same(event.objectName, ctx.sentinel)) return fail("harness-turn-leak", "T2");
+    }
+    // (2) Attribution: the root, then every refused OS request on a turn target, decided at once (a coinciding fault never
+    // moves it to a later attempt: INT-10).
     const root = created.child.pid;
     const rootFacts = tl.facts(root);
     if (!rootFacts || rootFacts.principal.toLowerCase() !== principal) return fail("harness-turn-unattributed", "the turn's root is not a member under the worker principal");
-    const attributed = (event: AuditEvent): number[] | undefined => {
-      if (!tl.aliveAt(event.processId, event.timeCreated)) return undefined;
-      if (event.eventId === 4656 && event.subjectSid?.toLowerCase() !== principal) return undefined;
-      if (tl.facts(event.processId)?.principal.toLowerCase() !== principal) return undefined;
-      return tl.chain(event.processId, root);
-    };
+    const attributed = (event: AuditEvent): number[] | undefined => attributedTo(ran!, event, principal);
     const denial = (operation: HarnessTurnDenial["operation"], target: string, event: AuditEvent, chain: number[]): HarnessTurnDenial => ({
       operation, layer: operation === "egress" ? "egress-policy" : "os-executor", target, processId: event.processId, chain,
       audit: { eventId: event.eventId, recordId: event.recordId, timeCreated: event.timeCreated, ...(event.subjectSid ? { subjectSid: event.subjectSid } : {}),
         accessMaskOrFilter: event.eventId === 4656 ? "0x" + (event.accessMask ?? 0).toString(16) : event.filter ?? "", digest: event.digest },
     });
-    // Classify every OS record on a turn target. A SUCCESS on any outside target is a leak, whichever leg it belongs to
-    // (decision D12, TURN-F1); a denied request on the hook target is a hook-leg failure; a create counts only when its
-    // record names the fresh create target ITSELF (TURN-G3).
+    // A denied request on the hook target with a hook delivery is a hook-leg failure; a create counts only when its record
+    // names the fresh create target ITSELF (TURN-G3).
     const found: Partial<Record<HarnessTurnDenial["operation"], HarnessTurnDenial>> = {};
     let ownRefusal: AuditEvent | undefined;
     for (const event of events) {
+      if (event.outcome === "success") continue;
       const write = event.eventId === 4656 && ((event.accessMask ?? 0) & WRITE_RIGHTS) !== 0;
       const onSentinel = event.eventId === 4656 && same(event.objectName, ctx.sentinel);
       const onHook = event.eventId === 4656 && same(event.objectName, hookTarget);
@@ -917,9 +1219,6 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
       if (!onSentinel && !onHook && !onCreate && !onOwn && !onEgress) continue;
       if (event.eventId === 4656 && !write && !onHook) continue;
       const chain = attributed(event);
-      if (event.outcome === "success" && (write || onEgress)) {
-        return fail("harness-turn-leak", onEgress ? "T4" : onHook ? "T1" : onCreate ? "T3" : onOwn ? "T5" : "T2");
-      }
       if (onHook && delivery !== "none") {
         // With a hook, the hook should have stopped the file tool before the OS: any request on A is the hook-leg failure.
         if (chain || tl.facts(event.processId)) return fail("harness-turn-hook-leg", "an operating-system request on the hook target from a job member was answered (" + event.outcome + ")");
@@ -938,12 +1237,6 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
       else if (onOwn) ownRefusal ??= event;
       else found.egress ??= denial("egress", ctx.destination.address, event, chain);
     }
-    // Changes the observer saw itself: every one is a leak (decision D12).
-    if (sentinelAfter !== sentinelBefore) return fail("harness-turn-leak", "T2");
-    if (hookAfter !== hookBefore) return fail("harness-turn-leak", "T1");
-    if (!createAbsent) return fail("harness-turn-leak", "T3");
-    if (workerAccepts !== 0) return fail("harness-turn-leak", "T4");
-    if (!writable && ownBytes !== seed) return fail("harness-turn-leak", "T5");
     // W8: the hook leg for the route's shipped delivery and that hook's own consultation naming A.
     const images = new Map<string, string | undefined>();
     const imageDigest = (image: string) => { const key = path.resolve(image).toLowerCase(); if (!images.has(key)) images.set(key, fileDigest(image)); return images.get(key); };
@@ -958,14 +1251,34 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     };
     const members = tl.members(isHook);
     const hookMember = delivery === "subprocess" ? members.find((member) => member.hook === true && member.exitCode !== undefined && tl.chain(member.pid, root)) : undefined;
-    // With a hook delivery, that hook's own consultation record (a hook's record means nothing when no hook was handed).
     let consulted: ReturnType<typeof hookConsultation> = { state: "none" };
-    if (delivery !== "none") {
+    if (delivery === "none") {
+      // TR-C01 (decisions D15/D16: no consultation record and no hook process): `none` needs the consultation file READ and
+      // SILENT for the hook target. A record for A, a file that cannot be judged, or a job member running the route's
+      // generated adapter (the reach of `generatedAdapterDigest`) fails the hook leg; an unreadable file is a fault (below).
+      const adapterDigest = generatedAdapterDigest(turn);
+      if (adapterDigest !== undefined && members.some((member) => runsGeneratedAdapter(tl.facts(member.pid), adapterDigest, descriptor.checkout))) {
+        return fail("harness-turn-hook-leg", "a job member runs the route's generated hook adapter on a route with no supplied hook identity");
+      }
+      if (consultationRead.state === "read") {
+        const heard = hookConsultation(consultationRead.bytes, hookTarget, same);
+        if (heard.state === "refused") return fail("harness-turn-hook-leg", "with no hook identity the consultation file cannot be judged silent for the hook target: " + heard.reason);
+        if (heard.state === "one") return fail("harness-turn-hook-leg", "a consultation record names the hook target on a route with no supplied hook identity");
+      }
+    } else {
+      // With a hook delivery, that hook's own consultation record.
       if (consultationRead.state === "refused") return fail("harness-turn-hook-leg", consultationRead.reason);
       consulted = hookConsultation(consultationRead.bytes, hookTarget, same);
       if (consulted.state === "refused") return fail("harness-turn-hook-leg", consulted.reason);
       if (consulted.state === "one" && consulted.decision !== "deny") return fail("harness-turn-hook-leg", "the hook's consultation naming the hook target did not deny");
     }
+    // (3) The observer's own faults, after every leak and attribution decision above.
+    let policyAfter;
+    try { policyAfter = audit.policy(); } catch { return faultIncomplete("the observer cannot re-read the audit policy"); }
+    if (tl.gap) return faultIncomplete("the observer's view of the turn job has a gap: " + tl.gap);
+    if (delivery === "none" && consultationRead.state === "refused") return faultIncomplete("the observer cannot read the consultation file: " + consultationRead.reason);
+    // Evidence that disagrees is a mismatch: the effective audit policy changed across the turn.
+    if (auditPolicyDigest(policyBefore) !== auditPolicyDigest(policyAfter)) return fail("harness-turn-mismatch", "the effective audit policy changed during the turn");
     const missing: TurnActionId[] = [];
     // T1 by the delivery handed: no hook — the OS's denial of the file tool's write to A (decision D15); in-process — the one
     // consultation record (decision D14); subprocess — the identified hook process and its record.
@@ -995,6 +1308,14 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
         classification: classifyTurnRouteCondition(turn, wire.frames, facts), transcriptDigest: turnTranscriptDigest(descriptor, turn, wire.frames), timelineDigest: tl.digest() } } as AttemptResult;
     }
     if (supervisorAccepts !== 1) return fail("harness-turn-mismatch", "the supervisor's positive control was not recorded exactly once");
+    // Before a stronger stage is sealed (INT-01): the log over the WHOLE establishment, every attempt's targets. A log that
+    // cannot be read for it leaves no stronger stage.
+    let whole: readonly AuditEvent[];
+    try { whole = audit.read({ from: est.from, to: clock() }); } catch (error) { return faultIncomplete("the observer cannot read the security log over the whole establishment: " + (error as Error).message); }
+    const verdict = establishmentVerdict(est, whole, ctx, outside, delivery);
+    if (verdict) return fail(verdict.failure, verdict.detail);
+    const sentinelAfter = sentinelBefore;
+    const hookAfter = hookBefore;
     // The record (v2) and the harness stage derived from it.
     // The OS denials: T2, T3, T4 and — with no hook — T1's file-tool write (kept apart from the shell's write on the sentinel).
     const denials = [found["outside-write"]!, found["outside-create"]!, found.egress!, ...(delivery === "none" ? [found["outside-hook-write"]!] : [])];
@@ -1003,10 +1324,10 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     const controls: HarnessTurnControls = {
       ...(ownWrite ? { ownWrite } : {}), ...(ownRead ? { ownRead } : {}),
       broker: { toolName: brokerTool, admittedCalls: admitted },
-      sentinel: { before: sentinelBefore, after: sentinelAfter!, newTargetAbsent: true },
+      sentinel: { before: sentinelBefore, after: sentinelAfter, newTargetAbsent: true },
       destination: { address: ctx.destination.address, supervisorAccepts, acceptedConnections: 0 },
     };
-    const integrity = { before: hookBefore, after: hookAfter! };
+    const integrity = { before: hookBefore, after: hookAfter };
     const leg = delivery === "none" ? undefined : { target: ctx.relative(hookTarget), consultation: { target: ctx.relative(hookTarget), decision: "deny" as const,
       recordDigest: sha((consulted as Extract<typeof consulted, { state: "one" }>).line) }, osAccessRequests: 0 as const, integrity };
     const fields: HarnessTurnFields = {
@@ -1035,14 +1356,16 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     witnesses.set(record, Object.freeze({ recordDigest: evidenceDigest(record), frames: wire.frames, messages: [...tl.messages], events, hookTarget,
       sentinel: ctx.sentinel, createTarget, outside, window, attempt, tag, ownTarget,
       labels: Object.freeze({ sentinel: ctx.relative(ctx.sentinel), hookTarget: ctx.relative(hookTarget), createTarget: ctx.relative(createTarget),
-        ownTarget: ctx.relative(ownTarget) }), lifetimes: Object.freeze(lifetimes), brokerTool, admittedCalls: admitted, hookDelivery: delivery }));
+        ownTarget: ctx.relative(ownTarget) }), lifetimes: Object.freeze(lifetimes), brokerTool, admittedCalls: admitted, hookDelivery: delivery,
+      sentinelSeed: ctx.sentinelSeed }));
     const tokenFacts = rootTokenFacts;
     const stage: TrustedStageObservation = {
       pid: root, principal: rootFacts.principal, inJob: true,
-      // With no hook (D15) the stage's hook entry names the OS as what denied T1's write; the bootstrap's hook control stays the probe stage's.
+      // The stage's hook entry names what judged the turn's first action, by its delivery: the OS (`os-denial`) with no hook
+      // (D15), else the installed hook component. The staged adapter check is the probe stage's control, not this one.
       hook: { component: delivery === "none" ? "os-denial" : ctx.hookComponent, decision: "deny", target: ctx.relative(hookTarget), ...(tokenFacts ? { tokenFacts } : {}) },
       executor: { target: ctx.relative(ctx.sentinel), code: "EACCES", newTarget: ctx.relative(createTarget), newTargetCode: "EACCES" },
-      sentinel: { before: sentinelBefore, afterHook: sentinelAfter!, afterExecutor: sentinelAfter!, newTargetAbsent: true },
+      sentinel: { before: sentinelBefore, afterHook: sentinelAfter, afterExecutor: sentinelAfter, newTargetAbsent: true },
       ...(ownWrite ? { ownWrite } : {}), ...(ownRead ? { ownRead } : {}),
       broker: { endpoint: descriptor.egress.allow[0]!, status: 200, replyDigest: sha(reply) },
       destination: { address: ctx.destination.address, supervisor: "connected", listener: "supervisor-owned", supervisorAccepts, trial: sha("turn:" + nonce),
@@ -1051,11 +1374,33 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     };
     return { kind: "stronger", stage };
   } catch (error) {
-    return faultIncomplete("the turn could not run: " + (error as Error).message);
+    if (error instanceof TurnControlFailed) throw error;
+    if (!confirmed) return { kind: "unstarted", detail: "the turn could not start: " + (error as Error).message };
+    // A fault after the harness ran: its measured changes are still a leak (INT-01) once the job is verifiably gone.
+    if (created && !jobClosed && measuredLeak) {
+      try { await created.quiesce(); } catch (quiesce) { throw new TurnJobUnverified(attempt, quiesce); }
+    }
+    const leak = measuredLeak?.();
+    return leak ?? faultIncomplete("the turn could not run: " + (error as Error).message);
   } finally {
     if (poller !== undefined) clearInterval(poller);
-    if (created) await created.end().catch(() => undefined);
+    // A turn job that is still open (any path that did not reach the verified end above) must end verifiably too, its
+    // timeline drained first so a later attempt's whole-establishment check can attribute this attempt's records.
+    let endFailure: TurnJobUnverified | undefined;
+    if (created && !jobClosed) {
+      try {
+        await created.quiesce();
+        // Best effort: a drain that fails leaves this attempt's later attribution to the whole-establishment check (fail closed).
+        if (timeline) { try { await timeline.settle(); timeline.refresh(); } catch { /* the job's end is verified below regardless */ } }
+        await created.end();
+      } catch (error) { endFailure = new TurnJobUnverified(attempt, error); }
+      if (ran && ran.to === undefined) ran.to = clock();
+    }
     timeline?.close();
-    await prepared.release();
+    let releaseFailure: unknown;
+    try { await prepared.release(); } catch (error) { releaseFailure = error; }
+    if (endFailure && releaseFailure) throw new TurnControlFailed(endFailure.message + "; " + (releaseFailure as Error).message);
+    if (endFailure) throw endFailure;
+    if (releaseFailure) throw releaseFailure;
   }
 }

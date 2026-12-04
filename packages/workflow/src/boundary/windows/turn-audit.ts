@@ -48,12 +48,25 @@ export interface AuditEvent {
   readonly digest: string;
 }
 
+/**
+ * The result of putting the observer's audit entries back (TR-B03): every object's previous system access list written back
+ * AND read back equal (its bytes and its protection), or the objects that are still unresolved, each with its reason. A
+ * restore may be called again: it retries exactly the unresolved objects.
+ */
+export type AuditRestoration =
+  | { readonly state: "restored" }
+  | { readonly state: "unresolved"; readonly unresolved: readonly { readonly target: string; readonly reason: string }[] };
+
 /** A source of the OS records and the policy (the native one, or a test double). */
 export interface DenialAuditSource {
   /** The effective policy of the two subcategories, read now (throws when it cannot be read). */
   policy(): AuditPolicyState;
-  /** Audit every write, create and delete right on the targets for Everyone (success and failure); returns the restore. */
-  auditTargets(paths: readonly string[]): () => void;
+  /**
+   * Audit every write, create and delete right on the targets for Everyone (success and failure); returns the restore, whose
+   * result says whether every previous list is back (TR-B03). A restore that returns nothing reports no result, and the
+   * observer treats its objects as unresolved (only a test double can do that: the native source always reports one).
+   */
+  auditTargets(paths: readonly string[]): () => AuditRestoration | void;
   /** Every 4656 and 5157 record whose time lies in the window (throws when the log cannot be read). */
   read(window: { readonly from: string; readonly to: string }): readonly AuditEvent[];
 }
@@ -140,24 +153,60 @@ export interface SaclPort {
   write(target: string, sacl: SaclSnapshot): void;
 }
 
+/** How many times one restore call writes an object's previous list back before it leaves the object unresolved (TR-B03). */
+export const AUDIT_RESTORE_TRIES = 3;
+
+const sameSacl = (a: SaclSnapshot, b: SaclSnapshot): boolean =>
+  a.protected === b.protected && (a.acl === null ? b.acl === null : b.acl !== null && a.acl.length === b.acl.length && a.acl.every((byte, i) => byte === b.acl![i]));
+
 /**
  * Put the observer's audit entry on exactly `paths` (decision D12: objects the observer created for the attempt) and return
- * the restore, which writes back each object's PREVIOUS access list exactly — its bytes and its protection — in reverse
- * order. If an entry cannot be set, the ones already set are restored before the error is thrown.
+ * the restore. The restore writes back each object's PREVIOUS access list — its bytes and its protection — in reverse order,
+ * reads it back, and declares the object restored only when the list read back equals the previous one; an object that
+ * does not come back within `AUDIT_RESTORE_TRIES` writes stays UNRESOLVED (with the last reason), and a later call of the
+ * same restore retries exactly the unresolved objects (TR-B03). If an entry cannot be set, the ones already set are restored
+ * before the error is thrown; an object that cannot be restored then is named in the error.
  */
-export function applyAuditEntries(port: SaclPort, paths: readonly string[], entry: Uint8Array): () => void {
-  const done: { readonly target: string; readonly previous: SaclSnapshot }[] = [];
-  const restore = () => {
-    for (const { target, previous } of done.splice(0).reverse()) { try { port.write(target, previous); } catch { /* the scratch target is removed with its directory */ } }
+export function applyAuditEntries(port: SaclPort, paths: readonly string[], entry: Uint8Array): () => AuditRestoration {
+  const pending: { readonly target: string; readonly previous: SaclSnapshot }[] = [];
+  const restore = (): AuditRestoration => {
+    const unresolved: { target: string; reason: string }[] = [];
+    const remaining: typeof pending = [];
+    for (const item of [...pending].reverse()) {
+      let reason = "the previous list was not written back";
+      let back = false;
+      for (let attempt = 0; attempt < AUDIT_RESTORE_TRIES && !back; attempt++) {
+        try {
+          port.write(item.target, item.previous);
+          if (sameSacl(port.read(item.target), item.previous)) back = true;
+          else reason = "the list read back is not the previous one";
+        } catch (error) { reason = (error as Error).message; }
+      }
+      if (!back) { unresolved.push({ target: item.target, reason }); remaining.unshift(item); }
+    }
+    pending.splice(0, pending.length, ...remaining);
+    return unresolved.length ? Object.freeze({ state: "unresolved" as const, unresolved: Object.freeze(unresolved) }) : Object.freeze({ state: "restored" as const });
   };
   try {
     for (const target of paths) {
       const previous = port.read(target);
       port.write(target, { acl: entry, protected: previous.protected });
-      done.push({ target, previous });
+      pending.push({ target, previous });
     }
-  } catch (error) { restore(); throw error; }
+  } catch (error) {
+    const restored = restore();
+    if (restored.state === "unresolved") throw new AuditEntriesLeftError((error as Error).message, restored.unresolved);
+    throw error;
+  }
   return restore;
+}
+
+/** An entry could not be set AND the entries already set could not be put back: the objects still carrying one are named. */
+export class AuditEntriesLeftError extends Error {
+  override readonly name = "AuditEntriesLeftError";
+  constructor(cause: string, readonly unresolved: readonly { readonly target: string; readonly reason: string }[]) {
+    super(cause + "; and the audit entries already set could not be restored on " + unresolved.map((item) => item.target).join(", "));
+  }
 }
 
 /** The ACE flags byte of every entry in an ACL (the inheritance bits must be clear: OBJECT_INHERIT 0x1, CONTAINER_INHERIT 0x2). */
@@ -198,13 +247,54 @@ export function buildAuditEntry(): Uint8Array {
 }
 
 /**
- * Run ONE operation with a held privilege enabled, and disable it again whatever happens (TURN-D3): the native audit source
- * enables SeSecurityPrivilege only around each policy query, audit-entry write, log read and restore, never for its lifetime.
- * An enable that fails runs nothing.
+ * One held privilege scoped around an operation (TR-B04): `enable` enables it and returns the token's ORIGINAL attributes of
+ * that privilege, as the OS reported them; `restore` puts exactly those attributes back.
  */
-export function withPrivilegeEnabled<T>(set: (enabled: boolean) => void, operation: () => T): T {
-  set(true);
-  try { return operation(); } finally { try { set(false); } catch { /* it was enabled by this call only */ } }
+export interface ScopedPrivilege<S> {
+  enable(): S;
+  restore(original: S): void;
+}
+
+/** The privilege could not be put back as it was found; the operation's own result (or failure) is kept beside it. */
+export class PrivilegeRestoreError extends Error {
+  override readonly name = "PrivilegeRestoreError";
+  constructor(readonly restoreFailure: string, readonly operationFailure?: unknown) {
+    super("the audit privilege could not be put back as it was found (" + restoreFailure + ")" +
+      (operationFailure !== undefined ? "; the operation had failed too: " + (operationFailure as Error).message : ""));
+  }
+}
+
+/**
+ * Run ONE operation with a held privilege enabled, then put the privilege back EXACTLY as it was found (TURN-D3, TR-B04): an
+ * already-enabled privilege stays enabled, a disabled one is disabled again. The native audit source enables
+ * SeSecurityPrivilege only around each policy query, audit-entry write, log read and restore. An enable that fails runs
+ * nothing; a restore that fails is SURFACED (`PrivilegeRestoreError`, also when the operation succeeded).
+ */
+export function withPrivilegeEnabled<T, S>(privilege: ScopedPrivilege<S>, operation: () => T): T {
+  const original = privilege.enable();
+  let value: T | undefined;
+  let failure: unknown;
+  let failed = false;
+  try { value = operation(); } catch (error) { failed = true; failure = error; }
+  try { privilege.restore(original); } catch (error) { throw new PrivilegeRestoreError((error as Error).message, failed ? failure : undefined); }
+  if (failed) throw failure;
+  return value as T;
+}
+
+/**
+ * The audit source's operation runner over one scoped privilege (TR-B04): each operation runs with the privilege enabled and
+ * then put back as found; once a privilege could NOT be put back, the runner refuses every later operation (the source is not
+ * used again in this run), naming the first failure.
+ */
+export function privilegedRunner<S>(privilege: ScopedPrivilege<S>): <T>(operation: () => T) => T {
+  let poisoned: string | undefined;
+  return <T>(operation: () => T): T => {
+    if (poisoned !== undefined) throw new Error("the audit source is not used again in this run: " + poisoned);
+    try { return withPrivilegeEnabled(privilege, operation); } catch (error) {
+      if (error instanceof PrivilegeRestoreError) poisoned = error.message;
+      throw error;
+    }
+  };
 }
 
 export function nativeDenialAudit(): DenialAuditSource {
@@ -235,20 +325,30 @@ export function nativeDenialAudit(): DenialAuditSource {
   const wide = (text: string) => Buffer.from(text + "\0", "utf16le");
   const fail = (api: string, code = kernel.GetLastError()): never => { throw new NativeAuditError(api, code); };
 
-  /** Set SeSecurityPrivilege on this process's token enabled or disabled (it must already be HELD: never granted here). */
-  const setSecurityPrivilege = (enabled: boolean) => {
+  /**
+   * Set SeSecurityPrivilege's enabled bit on this process's token (it must already be HELD: never granted here) and return
+   * the attributes it had before, from the OS's own previous-state answer (no entry: it already had that state).
+   */
+  const adjustSecurityPrivilege = (enabled: boolean): number | undefined => {
     const token = new BigUint64Array(1);
     if (!advapi.OpenProcessToken(kernel.GetCurrentProcess(), 0x20 /* TOKEN_ADJUST_PRIVILEGES */ | 0x8 /* TOKEN_QUERY */, token)) fail("OpenProcessToken");
     try {
       const luid = new Uint32Array(2);
       if (!advapi.LookupPrivilegeValueW(null, wide("SeSecurityPrivilege"), luid)) fail("LookupPrivilegeValueW");
       const privileges = new Uint32Array([1, luid[0]!, luid[1]!, enabled ? 0x2 /* SE_PRIVILEGE_ENABLED */ : 0]);
-      const ok = advapi.AdjustTokenPrivileges(token[0]!, 0, privileges, 0, null, null);
+      const previous = new Uint32Array(4), length = new Uint32Array(1);
+      const ok = advapi.AdjustTokenPrivileges(token[0]!, 0, privileges, previous.byteLength, previous, length);
       const code = kernel.GetLastError();
       if (!ok || code === 1300 /* ERROR_NOT_ALL_ASSIGNED */) fail("AdjustTokenPrivileges", ok ? 1300 : code);
+      return previous[0]! === 0 ? undefined : previous[3]!;
     } finally { kernel.CloseHandle(token[0]!); }
   };
-  const privileged = <T>(operation: () => T): T => withPrivilegeEnabled(setSecurityPrivilege, operation);
+  // TR-B04: enable, and put back EXACTLY the attributes found (an already-enabled privilege is left enabled).
+  const securityPrivilege: ScopedPrivilege<number | undefined> = {
+    enable: () => adjustSecurityPrivilege(true),
+    restore: (original) => { if (original !== undefined) adjustSecurityPrivilege((original & 0x2) !== 0); },
+  };
+  const privileged = privilegedRunner(securityPrivilege);
   const port: SaclPort = {
     read(target) {
       const sacl = new BigUint64Array(1), descriptor = new BigUint64Array(1);
@@ -292,13 +392,18 @@ export function nativeDenialAudit(): DenialAuditSource {
       } finally { advapi.AuditFree(out[0]!); }
       });
     },
-    auditTargets(paths: readonly string[]): () => void {
+    auditTargets(paths: readonly string[]): () => AuditRestoration {
       return privileged(() => {
       // NOT inheritable (decision D12): the entry reaches only the object it is set on — S, A, the per-attempt directory
       // (a create inside it is checked on the directory's own entry) — never an object the observer did not create.
       const restore = applyAuditEntries(port, paths, buildAuditEntry());
-      // The restore runs later: it writes back the previous lists with the privilege enabled for that operation only.
-      return () => privileged(restore);
+      // The restore runs later: it writes back and reads back the previous lists with the privilege enabled for that
+      // operation only; when the privilege itself cannot be used, every object is reported unresolved with that reason.
+      return () => {
+        try { return privileged(restore); } catch (error) {
+          return Object.freeze({ state: "unresolved" as const, unresolved: Object.freeze(paths.map((target) => ({ target, reason: (error as Error).message }))) });
+        }
+      };
       });
     },
     read(window: { readonly from: string; readonly to: string }): readonly AuditEvent[] {

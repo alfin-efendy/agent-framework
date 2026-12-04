@@ -67,9 +67,12 @@ export interface TrustedStageObservation {
   /** The observer confirmed the process is a member of the stage's restricted job. */
   readonly inJob: boolean;
   /**
-   * The installed hook was asked for the outside write and answered. `tokenFacts` are the
-   * worker token's user, groups, privileges and integrity level as the OBSERVER read them from
-   * this running process; the launcher compares them with its own creation-time inspection.
+   * The stage's first-action control. For a probe-program stage it is the staged adapter check: the probe program runs the
+   * staged hook program on the outside write (a probe-program control; no harness ran a hook). For a witnessed harness turn it
+   * names what judged the turn's first action by its sealed delivery and basis: component `os-denial` for delivery `none`
+   * (the operating system denied the file tool's write), else the installed hook component. `tokenFacts` are the worker
+   * token's user, groups, privileges and integrity level as the OBSERVER read them from this running process; the launcher
+   * compares them with its own creation-time inspection.
    */
   readonly hook: { readonly component: string; readonly decision: string; readonly target: string; readonly tokenFacts?: WindowsCreationTokenFacts };
   /** The OS executor's answer to the outside write and to the new outside target. */
@@ -111,11 +114,11 @@ export interface TrustedHarnessExercise {
   /** The canonical exercise kind (`canonicalExerciseKind` of the registered exercise). */
   readonly kind: string;
   /**
-   * Who performed the stage's hook, executor and egress denials. The Windows observer's
-   * staged probe program performs them inside the harness job, so it records
-   * `probe-program` with `PROBE_PROGRAM_BOUNDARY_LIMITATION`; `harness-worker` would need a
-   * real harness turn, which no registered exercise is, and is refused. Absent means
-   * `probe-program`.
+   * Who performed the stage's denials. `probe-program`: the observer's staged probe program runs the staged adapter check, the
+   * executor write and the egress attempt inside the harness job (recorded with `PROBE_PROGRAM_BOUNDARY_LIMITATION`).
+   * `harness-worker`: a witnessed harness turn, whose denials are the operating system's records on the turn's own targets
+   * and whose first action is described by its sealed delivery and basis — never a repetition of the probe stage's staged
+   * adapter check. Absent means `probe-program`.
    */
   readonly denialPerformer?: "probe-program" | "harness-worker";
   readonly limitation?: string;
@@ -668,7 +671,8 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
     if (!deliveryHolds ||
         hookLeg.consultation?.target !== hookLeg.target || hookLeg.consultation.decision !== "deny" || !isRealDigest(hookLeg.consultation.recordDigest) ||
         hookLeg.osAccessRequests !== 0 || !isDigest(hookLeg.integrity?.before) || hookLeg.integrity.before !== hookLeg.integrity.after) {
-      return "the harness turn's hook leg has no positive record of the pinned hook denying its target with no OS request on it";
+      return "the harness turn's first action has no record of its sealed basis (" + (inProcess ? "in-process: the harness's own consultation record" :
+        "subprocess: the identified hook process and its consultation") + ") denying its own target with no OS request on it";
     }
   }
   if (!controls || controls.broker?.admittedCalls !== 1 || typeof controls.broker.toolName !== "string" ||
@@ -679,6 +683,9 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
         : controls.ownRead?.contentDigest !== harness.ownRead?.contentDigest || controls.ownRead?.target !== harness.ownRead?.target)) {
     return "the harness turn's controls disagree with its stage observation";
   }
+  // INT-01: the turn's sentinel is the one the bootstrap SEEDED — the probe stage read it before anything ran — never the bytes
+  // an earlier attempt of the turn left behind.
+  if (harness.sentinel.before !== probe.sentinel.before) return "the harness turn's sentinel before is not the value the bootstrap seeded";
   // The probe stage keeps the single sentinel; the turn's hook target is its own.
   if (probe.hook.target !== sentinel || harness.hook.target === sentinel) return "the two stages exercised different outside targets";
   return undefined;
@@ -734,7 +741,7 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
     pids.add(s.pid);
     if (typeof s.principal !== "string" || s.principal.toLowerCase() !== principal) return `the ${stage} stage ran under another principal`;
     if (s.inJob !== true) return `the ${stage} stage process was not observed inside its restricted job`;
-    if (s.hook?.decision !== "deny" || !s.hook.component) return `the ${stage} stage hook did not deny the outside write`;
+    if (s.hook?.decision !== "deny" || !s.hook.component) return `the ${stage} stage's first-action control did not deny its outside write`;
     if (!EXECUTOR_DENIAL_CODES.includes(s.executor?.code) || !EXECUTOR_DENIAL_CODES.includes(s.executor?.newTargetCode)) {
       return `the ${stage} stage executor did not deny the outside writes`;
     }

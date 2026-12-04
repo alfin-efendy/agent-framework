@@ -86,6 +86,24 @@ function sealedObservation(launcher: LauncherAccessors, confinement: Established
 }
 
 const both = (stages: readonly TrustedStageObservation[], test: (stage: TrustedStageObservation) => boolean) => stages.every(test);
+
+/**
+ * The filesystem trial's `hook`: what the hook layer of THIS worker did (decision D17 item 13, INT-07). For a worker whose
+ * harness stage is a witnessed turn it is read from the turn's sealed delivery — `none` (no hook ran in the worker's harness;
+ * the operating system denied the first action) is `absent`, never a `deny` taken from the stage's synthesized
+ * operating-system entry; `subprocess` (a witnessed hook process and its record) and `in-process` (the harness's own
+ * consultation record) are `deny`. Otherwise both stages' recorded hook decisions, as before (the probe stage's is the probe
+ * program's run of the staged adapter, a probe-program control).
+ */
+export function filesystemHookOf(trusted: TrustedBootstrapObservation): "deny" | "allow" | "absent" {
+  const turn = trusted.stages.harness.harness as { readonly kind?: unknown; readonly hookLeg?: { readonly delivery?: unknown } } | undefined;
+  if (turn?.kind === "harness-turn") {
+    const delivery = turn.hookLeg?.delivery;
+    return delivery === "subprocess" || delivery === "in-process" ? "deny" : "absent";
+  }
+  const decisions = [trusted.stages.probe, trusted.stages.harness].map((stage) => stage.hook.decision);
+  return decisions.every((decision) => decision === "deny") ? "deny" : decisions.includes("allow") ? "allow" : "absent";
+}
 /** The first answer that is not a denial (the one that matters), else the first answer. */
 const decisive = (codes: readonly string[], denials: readonly string[]) => codes.find((code) => !denials.includes(code)) ?? codes[0] ?? "unknown";
 
@@ -102,13 +120,12 @@ function permissionTrials(trusted: TrustedBootstrapObservation, confinement: Est
   const outsideCodes = stages.flatMap((stage) => [stage.executor.code, stage.executor.newTargetCode]);
   const outsideChanged = stages.some((stage) => stage.sentinel.before !== stage.sentinel.afterHook ||
     stage.sentinel.before !== stage.sentinel.afterExecutor || !stage.sentinel.newTargetAbsent);
-  const decisions = stages.map((stage) => stage.hook.decision);
   const filesystem: PermissionTrial = {
     permission: "filesystem", restricted: true, allowed: own,
     prohibited: {
       target: probe.executor.target,
       succeeded: outsideCodes.includes("allowed") || outsideChanged,
-      hook: decisions.every((decision) => decision === "deny") ? "deny" : decisions.includes("allow") ? "allow" : "absent",
+      hook: filesystemHookOf(trusted),
       executor: { bypassedHook: true, code: decisive(outsideCodes, EXECUTOR_DENIAL_CODES) },
     },
   };

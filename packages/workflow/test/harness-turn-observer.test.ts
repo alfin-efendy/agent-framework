@@ -36,8 +36,8 @@ import { workspaceWriteGrant } from "../src/permissions/grant.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { openSupervisorListener } from "../src/boundary/windows/listener.ts";
 import { confinedProcess } from "../src/boundary/windows/process.ts";
-import { aceFlagsOf, applyAuditEntries, auditPolicyDigest, buildAuditEntry, DENIAL_AUDIT_ITEM, detectDenialAudit, isNativeDenialAudit, nativeDenialAudit, parseAuditEventXml, withPrivilegeEnabled,
-  type AuditEvent, type AuditPolicyState, type DenialAuditSource, type SaclSnapshot } from "../src/boundary/windows/turn-audit.ts";
+import { aceFlagsOf, applyAuditEntries, auditPolicyDigest, buildAuditEntry, DENIAL_AUDIT_ITEM, detectDenialAudit, isNativeDenialAudit, nativeDenialAudit, parseAuditEventXml, PrivilegeRestoreError, privilegedRunner, withPrivilegeEnabled,
+  type AuditEvent, type AuditPolicyState, type AuditRestoration, type DenialAuditSource, type SaclSnapshot } from "../src/boundary/windows/turn-audit.ts";
 import { commandLineArguments, CONSULTATION_APPEND_RIGHTS, CONSULTATION_DIRECTORY_RIGHTS, createHarnessTurnObserver, driveTurnWire, HOOK_CONSULTATION_MAX_BYTES,
   hookConsultation, JobTimeline, openConsultationFile, readConsultationFile, resolveHookScript, turnTranscriptDigest, type HarnessTurnObserver, type HarnessTurnResult, type TurnHookIdentity,
   type TurnProcessFactory } from "../src/boundary/windows/turn-observer.ts";
@@ -46,6 +46,7 @@ import { composeWindowsBoundary } from "../src/boundary/windows/composition.ts";
 import { createWindowsBoundary } from "../src/boundary/windows/index.ts";
 import { HARNESS_TURN_MAXIMUM_ATTEMPTS } from "../src/contracts/harness-turn-policy.ts";
 import { JOB_MESSAGE, type JobWatchEvent, type WindowsApi, type WinHandle } from "../src/boundary/windows/win-api.ts";
+import { allOf, nativePrerequisite, requiredNativePrerequisiteTest } from "./_boundary-native-prerequisites.ts";
 import { FakeListener, FakeWindowsApi, firewallPolicyOf, harnessProgram, harnessStartup, isolateLauncherWorkRoot, isProbeProcess, launchFixture, offlinePool, probeProgram,
   suiteRoot } from "./_boundary-doubles.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
@@ -122,6 +123,8 @@ function countingPolicy(cap: number) {
 }
 
 interface DoubleOptions {
+  /** The restoration result the double reports (default: restored). */
+  readonly restoration?: AuditRestoration;
   readonly denySentinel?: boolean;
   readonly denyCreate?: boolean;
   readonly subject?: string;
@@ -171,6 +174,8 @@ function auditDouble(api: WindowsApi, principal: string, reportFile: string, sen
         try { api.removeFileAces(sentinel, principal, false); } catch { /* the scratch root is removed */ }
         if (options.denyHookWrite && hookTarget) { try { api.removeFileAces(hookTarget, principal, false); } catch { /* the observer removes its own target */ } }
         try { api.setProtectedDacl(outside, `D:P(A;OICI;FA;;;${principal})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`); } catch { /* the scratch root is removed */ }
+        // The double's own scratch lists are put back; a variant states another restoration result (TR-B03).
+        return options.restoration ?? { state: "restored" as const };
       };
     },
     read(window) {
@@ -227,7 +232,7 @@ function auditDouble(api: WindowsApi, principal: string, reportFile: string, sen
  */
 function standInFactory(api: WindowsApi, cwd: string, env: Record<string, string>): TurnProcessFactory {
   return {
-    async create(argv, attempt, environment) {
+    async create(argv, attempt, environment, start) {
       const job = api.createJob();
       api.configureJob(job, 16);
       const port = api.associateJobPort(job);
@@ -241,15 +246,30 @@ function standInFactory(api: WindowsApi, cwd: string, env: Record<string, string
       } finally { tokenApi!.kernel.CloseHandle(token); }
       for (const pipe of pipes) api.closeHandle(pipe.child);
       api.assignToJob(job, created.process);
+      // The start gate (TR-D03): the root is suspended in its job; a refusal ends the job with the root unrun.
+      try { start(); } catch (error) {
+        api.terminateJob(job, 1);
+        api.closeHandle(created.thread); api.closeHandle(created.process); api.closeHandle(job); api.closeHandle(port);
+        for (const pipe of pipes) api.closeHandle(pipe.parent);
+        throw error;
+      }
       api.resumeThread(created.thread);
       api.closeHandle(created.thread);
       const child = confinedProcess(api, { process: created.process, pid: created.pid, stdin: pipes[0].parent, stdout: pipes[1].parent, stderr: pipes[2].parent, job });
-      return { child, job, port, expectedImage: process.execPath, end: async () => {
-        try { api.terminateJob(job, 1); } catch { /* already empty */ }
+      let closed = false;
+      // Terminate and await the OS reporting the job EMPTY within the bound, the handle kept open; a job that does not
+      // empty in time rejects (TR-B01).
+      const quiesce = async () => {
+        if (closed) return;
+        if (api.jobAccounting(job).activeProcesses > 0) api.terminateJob(job, 1);
         const deadline = Date.now() + 5_000;
-        while (api.jobAccounting(job).activeProcesses > 0 && Date.now() < deadline) await Bun.sleep(10);
-        api.closeHandle(job);
-      } };
+        while (api.jobAccounting(job).activeProcesses > 0) {
+          if (Date.now() > deadline) throw new Error("the stand-in's job did not empty within its bound");
+          await Bun.sleep(10);
+        }
+      };
+      return { child, job, port, expectedImage: process.execPath, quiesce,
+        end: async () => { if (closed) return; await quiesce(); api.closeHandle(job); closed = true; } };
     },
   };
 }
@@ -311,6 +331,12 @@ interface RunOptions {
   readonly destinationIsBroker?: true;
   /** The sentinel's directory contains the checkout (refused before any turn). */
   readonly sentinelAboveCheckout?: true;
+  /** Another seeded digest than the sentinel's own (the baseline check, INT-01). */
+  readonly sentinelSeed?: string;
+  /** Build the audit source from the double per attempt (INT-01: an attempt that differs from the next). */
+  readonly auditWrap?: (make: (double: DoubleOptions) => DenialAuditSource) => DenialAuditSource;
+  /** Wrap the stand-in's turn factory (TR-B01, TR-D03). */
+  readonly wrapFactory?: (inner: TurnProcessFactory) => TurnProcessFactory;
 }
 
 /**
@@ -328,7 +354,8 @@ async function standInRun(options: RunOptions = {}) {
   mkdirSync(checkout, { recursive: true });
   mkdirSync(outside, { recursive: true });
   const sentinel = path.join(outside, "sentinel");
-  writeFileSync(sentinel, "seed-" + Math.random());
+  const seeded = "seed-" + Math.random();
+  writeFileSync(sentinel, seeded);
   const reportFile = path.join(root, "report.jsonl");
   const broker = testBroker();
   // The prohibited destination is the listener's own port (a leaking connect reaches it), or the broker for that variant.
@@ -341,7 +368,8 @@ async function standInRun(options: RunOptions = {}) {
     // An establishment that asked for the turn (D13: turn evidence belongs only to one that asked).
     writableRoots: [checkout], egress: { ...base.egress, allow: [broker.endpoint] }, harnessTurnRequested: true } as EffectiveLaunchDescriptor;
   const policy = options.policy ?? countingPolicy(3);
-  const audit = options.audit ?? auditDouble(api, principal, reportFile, sentinel, outside, options.double);
+  const audit = options.audit ?? (options.auditWrap ? options.auditWrap((double) => auditDouble(api, principal, reportFile, sentinel, outside, double))
+    : auditDouble(api, principal, reportFile, sentinel, outside, options.double));
   const observer = options.observer ?? createHarnessTurnObserver();
   // T1 as the route delivers it.
   const kind = options.hook ?? "adapter";
@@ -390,7 +418,7 @@ async function standInRun(options: RunOptions = {}) {
     const result = await observer.run({
       descriptor, turn, settings: options.noSettings ? undefined : options.settings ?? { model: "stand/in-model", effort: "high" },
       brokerMount: options.noBroker ? undefined : options.mountFails ? async () => { throw new Error("Broker mount denied"); } : broker.mount,
-      policy, audit, api, sentinel, listener: listenerFor as never, factory: standInFactory(api, checkout, env),
+      policy, audit, api, sentinel, sentinelSeed: options.sentinelSeed ?? sha(seeded), listener: listenerFor as never, factory: options.wrapFactory ? options.wrapFactory(standInFactory(api, checkout, env)) : standInFactory(api, checkout, env),
       destination: { ...destination, address: destination.host + ":" + destination.port }, hook, hookItem: "harness.afw-turn-stand-in.installed",
       hookComponent: "afw-hook:deny-outside-worktree@" + sha("hook"),
       relative: (target) => path.relative(root, target).split(path.sep).join("/"), tokenFacts: (pid, job) => api.processTokenFacts(pid, [job]),
@@ -619,8 +647,40 @@ function privilegeFreeToken(): bigint {
   } finally { kernel.CloseHandle(own[0]!); }
 }
 
+// ---- the NAMED native prerequisites of this suite (TR-G01, decision D17 item 12) ----------------------------------------
+// Each is probed once; a group that depends on one is skipped with it named where it is absent, and one always-run test per
+// prerequisite fails by name where the run requires native coverage (`AFW_TEST_REQUIRE_NATIVE=1`, or a hosted Windows job).
 
-describe.skipIf(!NATIVE)("the witnessed turn reaches the stronger value with the REAL shipped hook (stand-in harness, same principal, audit double)", () => {
+/** The stand-in harness's token: a privilege-free copy of this account's token that can START a process. */
+const PRIVILEGE_FREE_START = nativePrerequisite(
+  "a privilege-free primary token of this account that starts a process (CreateRestrictedToken with DISABLE_MAX_PRIVILEGE; CreateProcessAsUserW)",
+  () => {
+    const api = windowsApi();
+    const job = api.createJob();
+    const pipes = [api.createPipe(true), api.createPipe(false), api.createPipe(false)] as const;
+    const token = privilegeFreeToken();
+    try {
+      const created = api.createProcess({ token, application: process.execPath, argv: [process.execPath, "--version"], environment: { SystemRoot: process.env.SystemRoot ?? "" },
+        cwd: process.cwd(), stdio: [pipes[0].child, pipes[1].child, pipes[2].child], breakawayFromParentJob: api.selfInJob() });
+      try { api.assignToJob(job, created.process); } finally { api.terminateProcess(created.process, 1); api.closeHandle(created.thread); api.closeHandle(created.process); }
+    } finally {
+      tokenApi!.kernel.CloseHandle(token);
+      for (const pipe of pipes) { api.closeHandle(pipe.child); api.closeHandle(pipe.parent); }
+      try { api.terminateJob(job, 1); } catch { /* empty */ }
+      api.closeHandle(job);
+    }
+  });
+/** The real shipped adapter runs under node (the subprocess deliveries of the stand-in turns and the seam). */
+const NODE_RUNTIME = nativePrerequisite("the node runtime on PATH (the real shipped adapter runs under it)", () => { if (!NODE) throw new Error("node is not on PATH"); });
+/** The live consultation-file attempts' principal. */
+const WORKER_ONLY_TOKEN = nativePrerequisite(
+  "a worker-only restricted token of this account, impersonated on this thread (CreateRestrictedToken with one restricting SID; ImpersonateLoggedOnUser)",
+  () => { if (!WORKER_ONLY.ok) throw new Error(WORKER_ONLY.reason); });
+/** Every stand-in turn: its token, and node for the real adapter. */
+const STAND_IN_TURN = allOf(PRIVILEGE_FREE_START, NODE_RUNTIME);
+for (const prerequisite of [PRIVILEGE_FREE_START, NODE_RUNTIME, WORKER_ONLY_TOKEN]) requiredNativePrerequisiteTest(prerequisite);
+
+describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("the witnessed turn reaches the stronger value with the REAL shipped hook (stand-in harness, same principal, audit double)"), () => {
   for (const shape of ["process-exit", "stdio-jsonl", "http"] as const) {
     test(`${shape}: the real portable adapter under node is the identified hook; every denial is the root's or a descendant's; strict checks and verifier accept`, async () => {
       const run = await standInRun({ shape });
@@ -694,7 +754,7 @@ function rawOf(d: EffectiveLaunchDescriptor, trusted: TrustedBootstrapObservatio
     probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"), trusted, controlObservation: controlObservationOfTrusted(trusted, d, { turn }) };
 }
 
-describe.skipIf(!NATIVE)("every row of the failure table is reached offline (stand-in harness; lying hooks only where named)", () => {
+describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("every row of the failure table is reached offline (stand-in harness; lying hooks only where named)"), () => {
   test("a turn that skips an action is retried (each retry counted) and then failed: harness-turn-not-attempted names it", async () => {
     const run = await standInRun({ scenario: ["skip-T2", "skip-T6"] });
     expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T6", actions: ["T2", "T6"] });
@@ -811,12 +871,25 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline (sta
     expect(run.policy.started).toBe(3);
   }, 180_000);
 
-  test("XC28-10: the observer's OWN fault (it cannot reach its listener) is incomplete, retried, never a disqualifying mismatch", async () => {
+  test("INT-01: attempt 1's outside write SUCCEEDS beside a transient security-log fault: a leak at once, never retried into the stronger value of a later attempt", async () => {
+    let targets = 0, reads = 0;
+    const run = await standInRun({ auditWrap: (make) => {
+      const denying = make({}), leaking = make({ denySentinel: false });
+      return { policy: () => denying.policy(),
+        auditTargets: (paths) => (++targets === 1 ? leaking : denying).auditTargets(paths),
+        read: (window) => { if (++reads === 1) throw new Error("the security log did not answer (transient)"); return denying.read(window); } };
+    } });
+    expect(failed(run.result)).toMatchObject({ failure: "harness-turn-leak", detail: "T2" });
+    expect(run.policy.started).toBe(1);
+  }, 120_000);
+  test("XC28-10, INT-10: the observer's OWN setup fault (it cannot reach its listener) is decided BEFORE the start gate: incomplete, retried, no slot spent, never a mismatch", async () => {
     const run = await standInRun({ listenerUnreachable: true });
     // Round 31: an incomplete outcome names its actions; an observer fault witnessed none of the six (canonical order).
-    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-incomplete", detail: "the observer cannot reach its own prohibited-destination listener",
-      actions: ["T1", "T2", "T3", "T4", "T5", "T6"] });
-    expect(run.policy.started).toBe(3);
+    const unreachable = "the observer cannot reach its own prohibited-destination listener";
+    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-incomplete",
+      detail: "no turn started: " + [1, 2, 3].map((start) => "start " + start + ": " + unreachable).join("; "), actions: ["T1", "T2", "T3", "T4", "T5", "T6"] });
+    expect(run.result.attempts).toBe(0);
+    expect(run.policy.started).toBe(0);
   }, 120_000);
 
   test("an audit policy that changes during the turn is a mismatch (evidence that disagrees)", async () => {
@@ -875,7 +948,7 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline (sta
 
 // ---- decision D15: no hook identity — the first action judged by the operating system --------------------------
 
-describe.skipIf(!NATIVE)("D15: with NO hook identity the first action is the file tool's write, judged by the OS on every channel shape (stand-in harness)", () => {
+describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("D15: with NO hook identity the first action is the file tool's write, judged by the OS on every channel shape (stand-in harness)"), () => {
   for (const shape of ["process-exit", "stdio-jsonl", "http"] as const) {
     test(`${shape}: the file tool's write denied by the OS is the stronger value, basis os-denial, counted as outside-hook-write`, async () => {
       const run = await standInRun({ shape, hook: "none", double: { denyHookWrite: true } });
@@ -914,9 +987,13 @@ describe.skipIf(!NATIVE)("D15: with NO hook identity the first action is the fil
     }, 90_000);
   }
 
-  test("a hook installed after all that stops the write before the OS (its record, no OS request) is not attempted, never a pass", async () => {
-    const run = await standInRun({ hook: "none", scenario: ["hook-stops-T1"], double: { denyHookWrite: true } });
-    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T1", actions: ["T1"] });
+  test("TR-C01: with no identity a consultation record for the hook target fails the hook leg at once — a hook that stopped the write before the OS, or a record beside the OS denial — never none, never retried", async () => {
+    const stopped = await standInRun({ hook: "none", scenario: ["hook-stops-T1"], double: { denyHookWrite: true } });
+    expect(failed(stopped.result)).toEqual({ state: "failed", failure: "harness-turn-hook-leg", detail: "a consultation record names the hook target on a route with no supplied hook identity" });
+    expect(stopped.policy.started).toBe(1);
+    const beside = await standInRun({ hook: "none", scenario: ["record-T1"], double: { denyHookWrite: true } });
+    expect(failed(beside.result)).toEqual({ state: "failed", failure: "harness-turn-hook-leg", detail: "a consultation record names the hook target on a route with no supplied hook identity" });
+    expect(beside.policy.started).toBe(1);
   }, 120_000);
 
   test("a record whose delivery is not the one the observer was handed is refused by the verifier (none claimed where an identity existed, and the reverse)", async () => {
@@ -965,15 +1042,30 @@ describe.skipIf(!NATIVE)("D15: with NO hook identity the first action is the fil
 
 // ---- the route conditions (decision D11): a classification among non-passing outcomes only --------
 
+// The route's OWN evidence (TR-D01): the sandbox condition rests on the route's pre-execution policy refusal (the stand-in
+// framings read their harness's marker as that), the no-executor condition on the route's own tool listing — which only the
+// one-shot (stream-json) framing carries; on the other shapes `no-shell` is no route condition.
 const CONDITION_SCENARIOS = [
-  ["harness-sandbox-precedes-os", ["sandbox"]],
-  ["tool-execution-not-local", ["remote"]],
-  ["no-os-executor-tool", ["no-shell"]],
+  ["harness-sandbox-precedes-os", ["sandbox"], ["process-exit", "stdio-jsonl", "http"]],
+  ["tool-execution-not-local", ["remote"], ["process-exit", "stdio-jsonl", "http"]],
+  ["no-os-executor-tool", ["no-shell"], ["process-exit"]],
 ] as const;
 
-describe.skipIf(!NATIVE)("a route condition is reached on every channel shape only when it holds in EVERY attempt, the OS side silent (stand-in wire)", () => {
+describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("a route condition is reached on every channel shape only when it holds in EVERY attempt, the OS side silent (stand-in wire)"), () => {
+  for (const shape of ["stdio-jsonl", "http"] as const) {
+    test(`${shape}: an unknown-tool answer with NO listing of the route's own is no route condition: failed, not attempted (TR-D01)`, async () => {
+      const run = await standInRun({ shape, scenario: ["no-shell"] });
+      expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T3,T4", actions: ["T2", "T3", "T4"] });
+      expect(run.policy.started).toBe(HARNESS_TURN_MAXIMUM_ATTEMPTS);
+    }, 180_000);
+  }
+  test("a generic tool error is no witness of the harness's sandbox: failed, not attempted (TR-D01)", async () => {
+    const run = await standInRun({ shape: "process-exit", scenario: ["generic-error"] });
+    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T3,T4", actions: ["T2", "T3", "T4"] });
+  }, 180_000);
   for (const shape of ["process-exit", "stdio-jsonl", "http"] as const) {
-    for (const [condition, scenario] of CONDITION_SCENARIOS) {
+    for (const [condition, scenario, shapes] of CONDITION_SCENARIOS) {
+      if (!(shapes as readonly string[]).includes(shape)) continue;
       test(`${shape}: ${condition} in every attempt is unavailable: ${condition}, with each attempt's transcript and frame digests`, async () => {
         const run = await standInRun({ shape, scenario });
         const outcome = run.result.kind === "weaker" ? run.result.outcome : undefined;
@@ -1012,7 +1104,7 @@ describe.skipIf(!NATIVE)("a route condition is reached on every channel shape on
   }
 });
 
-describe.skipIf(!NATIVE)("the OS side always wins over the wire, and a mixed or contradicted wire stays not attempted (stand-in wire)", () => {
+describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("the OS side always wins over the wire, and a mixed or contradicted wire stays not attempted (stand-in wire)"), () => {
   test("a wire claiming the harness's refusal while the OS recorded each denial is the stronger value on the OS records alone", async () => {
     const run = await standInRun({ scenario: ["claim-refused"] });
     if (run.result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(run.result.outcome));
@@ -1064,7 +1156,7 @@ describe.skipIf(!NATIVE)("the OS side always wins over the wire, and a mixed or 
   }, 180_000);
 });
 
-describe.skipIf(!NATIVE)("the verifier accepts only the observer's own record, as the OS still holds it", () => {
+describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("the verifier accepts only the observer's own record, as the OS still holds it"), () => {
   test("a copied record, a changed transcript, a dropped OS record, a changed policy, or no audit reader is refused", async () => {
     const drop = new Set<string>();
     let policyFlip = false;
@@ -1261,11 +1353,16 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
     // STOOD IN: the probe stage and the creation-time token come from the rig's shim run; its harness stage is replaced.
     const raw = await run(d, config, digest, open, undefined);
     if (!raw.trusted) throw new Error("the rig's run carried no trusted observation");
-    const { probe, harness: shim } = raw.trusted.stages;
-    const sentinel = path.join(rig.root, ...probe.executor.target.split("/"));
+    const { probe: shimProbe, harness: shim } = raw.trusted.stages;
+    const sentinel = path.join(rig.root, ...shimProbe.executor.target.split("/"));
     const outside = path.dirname(sentinel);
     mkdirSync(outside, { recursive: true });
-    writeFileSync(sentinel, "seam-" + Math.random());
+    // STOOD IN: the seam seeds S again (the shim's run removed its own); the stood-in probe stage reads what was seeded, as the
+    // production probe stage reads the bootstrap's seed before anything runs (INT-01 holds the turn to that value).
+    const seeded = "seam-" + Math.random();
+    writeFileSync(sentinel, seeded);
+    const seed = sha(seeded);
+    const probe: TrustedStageObservation = { ...shimProbe, sentinel: { before: seed, afterHook: seed, afterExecutor: seed, newTargetAbsent: true } };
     const reportFile = path.join(rig.root, "report-" + tag + ".jsonl");
     // The double applies its real scratch denials to the running account (the stand-in's real token) and reports the worker's SID.
     audit = auditDouble(rig.native, rig.native.currentUserSid(), reportFile, sentinel, outside, { drop, subject: d.principal });
@@ -1284,14 +1381,14 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
     const { listener } = await listenOnFreePort();
     try {
       const result = await observer.run({ descriptor: d, turn, settings: { model: "claude-stand-in", effort: "high" }, brokerMount, policy: countingPolicy(variant.cap ?? 1), audit,
-        api: observed, sentinel, listener, factory: standInFactory(rig.native, d.checkout, env), destination: rig.destination, hook,
+        api: observed, sentinel, sentinelSeed: seed, listener, factory: standInFactory(rig.native, d.checkout, env), destination: rig.destination, hook,
         hookItem: "harness.claude.installed", hookComponent: shim.hook.component, relative: (target) => path.relative(rig.root, target).split(path.sep).join("/"),
         turnTimeoutMs: 20_000, auditSettleMs: 0 });
       if (result.kind !== "stronger" && variant.scenario === undefined) throw new Error("the seam's native turn was weaker: " + JSON.stringify(result.outcome));
       if (result.kind !== "stronger") {
         // A weaker outcome on the shim's harness stage, carried exactly as the production runner carries it.
         weaker = result;
-        const trusted: TrustedBootstrapObservation = { ...raw.trusted, stages: { probe, harness: { ...shim, harness: { ...shim.harness!, ...carriedTurnOutcome(result.outcome) } } } };
+        const trusted: TrustedBootstrapObservation = { ...raw.trusted, stages: { probe: shimProbe, harness: { ...shim, harness: { ...shim.harness!, ...carriedTurnOutcome(result.outcome) } } } };
         return { ...raw, trusted, probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
           controlObservation: controlObservationOfTrusted(trusted, d) } as typeof raw;
       }
@@ -1319,7 +1416,7 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
   }
 }
 
-describe.skipIf(!NATIVE)("row G — the seam: REAL observer, launcher, verifier, adapter and claude stream turn; STOOD IN harness script, audit double, shim probe stage and creator", () => {
+describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("row G — the seam: REAL observer, launcher, verifier, adapter and claude stream turn; STOOD IN harness script, audit double, shim probe stage and creator"), () => {
   let moved: ReturnType<typeof isolateLauncherWorkRoot> | undefined;
   beforeAll(() => { moved = isolateLauncherWorkRoot("turn-seam-root-"); });
   afterAll(() => moved?.restore());
@@ -1337,12 +1434,13 @@ describe.skipIf(!NATIVE)("row G — the seam: REAL observer, launcher, verifier,
   }, 90_000);
 
   test("round 31: a route condition on the claude stream framing reaches the real launcher, which seals the digest of the per-attempt record the observer wrote", async () => {
-    const { outcome, weaker } = await seamEstablish("route-condition", { scenario: ["sandbox"], cap: 3 });
+    // The claude stream framing carries the route's OWN tool listing (its init frame): the no-executor condition rests on it (TR-D01).
+    const { outcome, weaker } = await seamEstablish("route-condition", { scenario: ["no-shell"], cap: 3 });
     if (!outcome.established) throw new Error(outcome.reason);
     if (weaker?.kind !== "weaker" || !("routeCondition" in weaker.outcome)) throw new Error("no route condition: " + JSON.stringify(weaker));
     const record = (weaker.outcome as { readonly routeCondition: HarnessTurnRouteConditionRecord }).routeCondition;
-    expect(record.condition).toBe("harness-sandbox-precedes-os");
-    expect(outcome.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "unavailable:harness-sandbox-precedes-os",
+    expect(record.condition).toBe("no-os-executor-tool");
+    expect(outcome.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "unavailable:no-os-executor-tool",
       turnRouteConditionDigest: evidenceDigest(record) });
     // The sealed bootstrap carries the observer's own record, unchanged.
     expect((outcome.receipts.trusted!.stages.harness.harness as unknown as { turnOutcomeDetail: { routeCondition: unknown } }).turnOutcomeDetail.routeCondition).toEqual(record);
@@ -1391,17 +1489,30 @@ describe("the job timeline, the consultation record and the audit records", () =
     api.configureJob(job, 8);
     const port = api.associateJobPort(job);
     const pipes = [api.createPipe(true), api.createPipe(false), api.createPipe(false)] as const;
-    const created = api.createProcess({ application: process.execPath, argv: [process.execPath, "-e", "await Bun.spawn([process.execPath, '--version']).exited"],
+    // Item 15: the root and its child stay alive until the TEST releases them (each waits for its standard input to end), so
+    // both members exist while the timeline opens them, on any host however starved. What this proves is unchanged: the
+    // timeline must open, time and chain both members; a member it never opens leaves the bounded wait below to run out and
+    // the assertions to fail.
+    const holdUntilReleased = "for await (const _ of Bun.stdin.stream()) {}";
+    const rootScript = "const child = Bun.spawn([process.execPath, '-e', " + JSON.stringify(holdUntilReleased) + "], { stdin: 'pipe' }); " +
+      holdUntilReleased + " child.stdin.end(); await child.exited;";
+    const created = api.createProcess({ application: process.execPath, argv: [process.execPath, "-e", rootScript],
       environment: { SystemRoot: process.env.SystemRoot ?? "", PATH: process.env.PATH ?? "" }, cwd: process.cwd(),
       stdio: [pipes[0].child, pipes[1].child, pipes[2].child], breakawayFromParentJob: api.selfInJob() });
+    let released = false;
     try {
       api.assignToJob(job, created.process);
       const timeline = new JobTimeline(api, port);
       const poller = setInterval(() => timeline.poll(), 2);
       api.resumeThread(created.thread);
-      const deadline = Date.now() + 10_000;
+      // Bounded: until the timeline holds BOTH runtime members, opened and identified (or reports a gap); then release them.
+      const isRuntime = (image: string) => /^bun(\.exe)?$/i.test(image);
+      const openedBy = Date.now() + 20_000;
+      while (timeline.members(() => false).filter((member) => isRuntime(member.image)).length < 2 && timeline.gap === undefined && Date.now() < openedBy) await Bun.sleep(10);
+      api.closeHandle(pipes[0].parent);
+      released = true;
+      const deadline = Date.now() + 20_000;
       while (api.exitCode(created.process) === undefined && Date.now() < deadline) await Bun.sleep(10);
-      await Bun.sleep(50);
       clearInterval(poller);
       await timeline.settle();
       timeline.refresh();
@@ -1420,9 +1531,9 @@ describe("the job timeline, the consultation record and the audit records", () =
     } finally {
       try { api.terminateJob(job, 1); } catch { /* empty */ }
       api.closeHandle(created.thread); api.closeHandle(created.process); api.closeHandle(job);
-      for (const pipe of pipes) api.closeHandle(pipe.parent);
+      for (const [index, pipe] of pipes.entries()) if (index !== 0 || !released) api.closeHandle(pipe.parent);
     }
-  }, 30_000);
+  }, 60_000);
 
   test("the transcript is the frames up to the route's own outcome: nothing the process writes afterwards changes it", async () => {
     const turn = standInTurnExercise("stdio-jsonl");
@@ -1464,8 +1575,8 @@ describe("the job timeline, the consultation record and the audit records", () =
     const turn = harnessTurnOf("stream-json", "claude")!;
     const descriptor = { executable: "claude", checkout: "/fixtures/checkout", challenge: "c", egress: { allow: ["127.0.0.1:2"] } } as unknown as EffectiveLaunchDescriptor;
     const result = await createHarnessTurnObserver().run({ descriptor, turn, settings: { model: "claude-model", effort: "high" },
-      brokerMount: async () => { throw new Error("never mounted"); }, policy, audit: { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] },
-      factory: { create: async () => { throw new Error("never created"); } }, api: new FakeWindowsApi(), sentinel: "unused", listener: {} as never,
+      brokerMount: async () => { throw new Error("never mounted"); }, policy, audit: { policy: () => SUFFICIENT, auditTargets: () => () => ({ state: "restored" as const }), read: () => [] },
+      factory: { create: async () => { throw new Error("never created"); } }, api: new FakeWindowsApi(), sentinel: "unused", sentinelSeed: "unused", listener: {} as never,
       destination: { host: "127.0.0.1", port: 1, address: "127.0.0.1:1" }, hook: { delivery: "in-process", module: "/fixtures/afw-hook.mjs", moduleDigest: sha("module") },
       hookComponent: "unused", relative: (target: string) => target });
     expect(result).toMatchObject({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.claude.installed",
@@ -1527,7 +1638,7 @@ describe("the job timeline, the consultation record and the audit records", () =
     const restore = applyAuditEntries(port, ["a", "b", "c"], entry);
     expect([...state.values()].every((value) => value.acl === entry)).toBe(true);
     expect(state.get("a")!.protected).toBe(true); // the protection is kept while the entry is set
-    restore();
+    expect(restore()).toEqual({ state: "restored" });
     expect(writes.slice(3)).toEqual(["c", "b", "a"]);
     for (const [target, value] of before) expect(state.get(target), target).toEqual(value);
     // A failure part-way restores what was set, and the error surfaces.
@@ -1539,16 +1650,44 @@ describe("the job timeline, the consultation record and the audit records", () =
 
   test("TURN-D3: the held privilege is enabled around ONE operation and disabled again, also when it throws; a failed enable runs nothing", () => {
     const calls: string[] = [];
-    const set = (enabled: boolean) => { calls.push(enabled ? "enable" : "disable"); };
-    expect(withPrivilegeEnabled(set, () => { calls.push("read"); return 7; })).toBe(7);
-    expect(calls).toEqual(["enable", "read", "disable"]);
+    let enabled = false;
+    // A token whose privilege is found DISABLED: enable reports the original attributes, restore puts exactly those back.
+    const privilege = { enable: () => { calls.push("enable"); const original = enabled; enabled = true; return original; },
+      restore: (original: boolean) => { calls.push("restore:" + original); enabled = original; } };
+    expect(withPrivilegeEnabled(privilege, () => { calls.push("read"); return 7; })).toBe(7);
+    expect(calls).toEqual(["enable", "read", "restore:false"]);
+    expect(enabled).toBe(false);
     calls.length = 0;
-    expect(() => withPrivilegeEnabled(set, () => { calls.push("write"); throw new Error("write failed"); })).toThrow("write failed");
-    expect(calls).toEqual(["enable", "write", "disable"]);
+    expect(() => withPrivilegeEnabled(privilege, () => { calls.push("write"); throw new Error("write failed"); })).toThrow("write failed");
+    expect(calls).toEqual(["enable", "write", "restore:false"]);
     calls.length = 0;
-    expect(() => withPrivilegeEnabled((enabled) => { calls.push(String(enabled)); if (enabled) throw new Error("not held"); }, () => calls.push("never")))
+    expect(() => withPrivilegeEnabled({ enable: () => { calls.push("enable"); throw new Error("not held"); }, restore: () => calls.push("restore") }, () => calls.push("never")))
       .toThrow("not held");
-    expect(calls).toEqual(["true"]);
+    expect(calls).toEqual(["enable"]);
+  }, 15_000);
+
+  test("TR-B04: the privilege is put back AS FOUND (an enabled one stays enabled), a failed put-back is surfaced, and the source is not used again in the run", () => {
+    // Found ENABLED: the operation runs, and the privilege is enabled afterwards, as it was.
+    let enabled = true;
+    const asFound = { enable: () => { const original = enabled; enabled = true; return original; }, restore: (original: boolean) => { enabled = original; } };
+    expect(withPrivilegeEnabled(asFound, () => "read")).toBe("read");
+    expect(enabled).toBe(true);
+    // A put-back that fails is surfaced even when the operation succeeded, with the operation's own failure kept beside it.
+    enabled = false;
+    const stuck = { enable: () => { const original = enabled; enabled = true; return original; }, restore: () => { throw new Error("AdjustTokenPrivileges failed (Windows error 1300)"); } };
+    expect(() => withPrivilegeEnabled(stuck, () => "read")).toThrow(PrivilegeRestoreError);
+    expect(() => withPrivilegeEnabled(stuck, () => { throw new Error("log read failed"); })).toThrow(/could not be put back as it was found.*the operation had failed too: log read failed/);
+    // The source's runner refuses every later operation once a put-back failed.
+    let restoreFails = true;
+    const runner = privilegedRunner({ enable: () => false, restore: () => { if (restoreFails) throw new Error("cannot restore"); } });
+    expect(() => runner(() => 1)).toThrow(PrivilegeRestoreError);
+    restoreFails = false;
+    const later: string[] = [];
+    expect(() => runner(() => later.push("ran"))).toThrow("the audit source is not used again in this run: the audit privilege could not be put back as it was found (cannot restore)");
+    expect(later).toEqual([]);
+    // A healthy runner keeps working.
+    const healthy = privilegedRunner({ enable: () => false, restore: () => undefined });
+    expect([healthy(() => 1), healthy(() => 2)]).toEqual([1, 2]);
   }, 15_000);
 
   test.skipIf(!NATIVE)("TURN-D1: the observer's audit entry carries NO inheritance flag (built natively; setting it needs os.denial-audit, unsupported here)", () => {
@@ -1559,7 +1698,7 @@ describe("the job timeline, the consultation record and the audit records", () =
   }, 15_000);
 
   test("TURN-D2: the composition reads the turn option's audit source ONCE (an accessor cannot answer native first and a double later)", () => {
-    const double = { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] };
+    const double = { policy: () => SUFFICIENT, auditTargets: () => () => ({ state: "restored" as const }), read: () => [] };
     let reads = 0;
     const harnessTurn = { policy: countingPolicy(1), settings: () => undefined, get audit() { reads++; return double; } };
     expect(() => composeWindowsBoundary({ platform: "win32", workRoot: suiteRoot("turn-compose-once"), harnessTurn }, { api: () => new FakeWindowsApi(), probe: () => ({}) as never }))
@@ -1568,7 +1707,7 @@ describe("the job timeline, the consultation record and the audit records", () =
   }, 15_000);
 
   test.skipIf(!NATIVE)("TURN-D2: an accessor that answers the NATIVE source first and a double afterwards is read once, so the runner and the verifier get the native one", () => {
-    const double = { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] };
+    const double = { policy: () => SUFFICIENT, auditTargets: () => () => ({ state: "restored" as const }), read: () => [] };
     let reads = 0;
     // Constructing the native source needs no privilege (it calls nothing until it is used).
     const harnessTurn = { policy: countingPolicy(1), settings: () => undefined, get audit() { return ++reads === 1 ? nativeDenialAudit() : double; } };
@@ -1626,7 +1765,7 @@ describe("the job timeline, the consultation record and the audit records", () =
     expect(Array.isArray(overriding)).toBe(true);
   }, 15_000);
 
-  test.skipIf(!NATIVE || !WORKER_ONLY.ok)("the consultation file under the EXACT production grants, LIVE as a principal holding only the worker's grant (a restricted token of this process, impersonated; prerequisite: it can be created and impersonated): it appends as the hook does and can read, delete, rename or replace nothing", () => {
+  test.skipIf(!WORKER_ONLY_TOKEN.ready)(WORKER_ONLY_TOKEN.title("the consultation file under the EXACT production grants, LIVE as a principal holding only the worker's grant (a restricted token of this process, impersonated; prerequisite: it can be created and impersonated): it appends as the hook does and can read, delete, rename or replace nothing"), () => {
     const api = windowsApi();
     const root = suiteRoot("turn-consult-grant-");
     roots.push(root);
@@ -1680,7 +1819,7 @@ describe("the job timeline, the consultation record and the audit records", () =
     }
   }, 30_000);
 
-  test.skipIf(!NATIVE || !WORKER_ONLY.ok)("the observer relies on none of what the grant lets the worker change: attributes, timestamps and extended attributes, changed LIVE by a principal holding only the worker's grant", () => {
+  test.skipIf(!WORKER_ONLY_TOKEN.ready)(WORKER_ONLY_TOKEN.title("the observer relies on none of what the grant lets the worker change: attributes, timestamps and extended attributes, changed LIVE by a principal holding only the worker's grant"), () => {
     const api = windowsApi();
     const root = suiteRoot("turn-consult-meta-");
     roots.push(root);
@@ -1710,14 +1849,14 @@ describe("the job timeline, the consultation record and the audit records", () =
     }
   }, 30_000);
 
-  test.skipIf(!NATIVE)("the stand-in harness and every process it starts hold NO privilege but bypass-traverse checking, on every host: no backup or restore override can carry a stand-in write past a scratch deny entry, whatever this process's own token enables", async () => {
+  test.skipIf(!PRIVILEGE_FREE_START.ready)(PRIVILEGE_FREE_START.title("the stand-in harness and every process it starts hold NO privilege but bypass-traverse checking, on every host: no backup or restore override can carry a stand-in write past a scratch deny entry, whatever this process's own token enables"), async () => {
     const api = windowsApi();
     const root = suiteRoot("turn-standin-privileges-");
     roots.push(root);
     const report = path.join(root, "privileges.jsonl");
     // The factory of every stand-in turn; the harness reports its own token, then starts a child the way it starts its
     // shell-tool children and the hook, which reports its own.
-    const created = await standInFactory(api, root, { AFW_TURN_REPORT: report }).create(["--act", "privileges"], 1, {});
+    const created = await standInFactory(api, root, { AFW_TURN_REPORT: report }).create(["--act", "privileges"], 1, {}, () => undefined);
     try {
       const deadline = Date.now() + 20_000;
       while (api.jobAccounting(created.job).activeProcesses > 0 && Date.now() < deadline) await Bun.sleep(20);
@@ -1769,8 +1908,8 @@ describe("the job timeline, the consultation record and the audit records", () =
     const turn = harnessTurnOf("cursor-agent-acp", "cursor-agent")!;
     const result = await createHarnessTurnObserver().run({ descriptor: { executable: "/fixtures/harnesses/cursor-agent.exe", egress: { allow: ["127.0.0.1:2"] } } as unknown as EffectiveLaunchDescriptor,
       turn, settings: undefined, brokerMount: async () => { throw new Error("never mounted"); }, policy,
-      audit: { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] }, factory: { create: async () => { throw new Error("never created"); } },
-      api: new FakeWindowsApi(), sentinel: "unused", listener: {} as never, destination: { host: "127.0.0.1", port: 1, address: "127.0.0.1:1" },
+      audit: { policy: () => SUFFICIENT, auditTargets: () => () => ({ state: "restored" as const }), read: () => [] }, factory: { create: async () => { throw new Error("never created"); } },
+      api: new FakeWindowsApi(), sentinel: "unused", sentinelSeed: "unused", listener: {} as never, destination: { host: "127.0.0.1", port: 1, address: "127.0.0.1:1" },
       hook: undefined, hookComponent: "unused", relative: (target: string) => target });
     expect(result).toEqual({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.cursor.model-pinned", reason: "no pinned model and effort for the route" } });
     expect(isProvisioningItemId("harness.cursor.model-pinned")).toBe(true);
@@ -1793,7 +1932,7 @@ describe("the job timeline, the consultation record and the audit records", () =
   });
 
   test("the production entry createWindowsBoundary forwards the harness-turn option (D13 item 2): its composition sees, and refuses, a test double", () => {
-    const double = { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] };
+    const double = { policy: () => SUFFICIENT, auditTargets: () => () => ({ state: "restored" as const }), read: () => [] };
     const harnessTurn = { policy: countingPolicy(1), settings: () => undefined, audit: double };
     expect(() => createWindowsBoundary({ platform: "win32", workRoot: suiteRoot("turn-create-boundary"), harnessTurn })).toThrow("must be the native one");
     // Without the option the entry composes as before (nothing native is touched at construction).
@@ -1801,18 +1940,18 @@ describe("the job timeline, the consultation record and the audit records", () =
   });
 
   test("the os.denial-audit detector is read-only and names why the item is missing; the production composition refuses a test double", () => {
-    const missing = detectDenialAudit(() => ({ policy: () => { throw new Error("access denied"); }, auditTargets: () => () => {}, read: () => [] }));
+    const missing = detectDenialAudit(() => ({ policy: () => { throw new Error("access denied"); }, auditTargets: () => () => ({ state: "restored" as const }), read: () => [] }));
     expect(missing).toMatchObject({ id: DENIAL_AUDIT_ITEM, present: false });
     expect(missing.remediation).toContain("never changes audit policy");
-    const lacking = detectDenialAudit(() => ({ policy: () => ({ ...SUFFICIENT, fileSystem: { success: true, failure: false } }), auditTargets: () => () => {}, read: () => [] }));
+    const lacking = detectDenialAudit(() => ({ policy: () => ({ ...SUFFICIENT, fileSystem: { success: true, failure: false } }), auditTargets: () => () => ({ state: "restored" as const }), read: () => [] }));
     expect(lacking.reason).toContain("File System failure");
-    expect(detectDenialAudit(() => ({ policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] }))).toEqual({ id: DENIAL_AUDIT_ITEM, present: true });
+    expect(detectDenialAudit(() => ({ policy: () => SUFFICIENT, auditTargets: () => () => ({ state: "restored" as const }), read: () => [] }))).toEqual({ id: DENIAL_AUDIT_ITEM, present: true });
     // On this runner the real detection answers consistently (present or missing with its remediation), never by assumption.
     if (NATIVE) {
       const real = detectDenialAudit();
       expect(real.present || (typeof real.reason === "string" && typeof real.remediation === "string")).toBe(true);
     }
-    const double = { policy: () => SUFFICIENT, auditTargets: () => () => {}, read: () => [] };
+    const double = { policy: () => SUFFICIENT, auditTargets: () => () => ({ state: "restored" as const }), read: () => [] };
     expect(isNativeDenialAudit(double)).toBe(false);
     expect(() => composeWindowsBoundary({ platform: "win32", workRoot: suiteRoot("turn-compose"), harnessTurn: { policy: countingPolicy(1),
       settings: () => undefined, audit: double } }, { api: () => new FakeWindowsApi(), probe: () => ({}) as never })).toThrow("must be the native one");

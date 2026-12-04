@@ -66,6 +66,8 @@ import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant, type Grant } 
 import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, harnessProgram, harnessStartup, isolateLauncherWorkRoot, isProbeProcess, launchFixture,
   offlinePool, probeProgram, type ProbeScenario, suiteRoot } from "./_boundary-doubles.ts";
 import { issuanceStoreLayoutError, runRegistryLayoutError } from "../src/boundary/windows/provisioning.ts";
+import { nativeCoverageRequired, nativePrerequisite, prerequisiteRequirementError, requiredNativePrerequisiteTest } from "./_boundary-native-prerequisites.ts";
+import { filesystemHookOf } from "../src/boundary/windows/os-executor-probe.ts";
 
 // Round 16: the launcher reads the run store's NATIVE permissions itself — Windows DACLs, or
 // POSIX ACLs with a numeric uid principal on Linux. This rig emulates the Windows backend with
@@ -110,11 +112,22 @@ afterAll(() => LAUNCHER_ROOT?.restore());
 // with full strength; where it does not, the check is reported skipped with the prerequisite in its
 // name — never a failure and never a silent pass.
 
-/** A native fixture prerequisite, probed once: `title` names it in the report when it is absent. */
-function nativePrerequisite(prerequisite: string, probe: () => void, host: string = process.platform): { readonly ready: boolean; title(name: string): string } {
-  let ready = host === "win32";
-  if (ready) { try { probe(); } catch { ready = false; } }
-  return Object.freeze({ ready, title: (name: string) => ready ? name : name + " — skipped: fixture prerequisite absent: " + prerequisite });
+// The named prerequisites and their always-run requirement tests live in `_boundary-native-prerequisites.ts` (TR-G01).
+
+/** The `DOMAIN\name` the OS gives a SID (LookupAccountSidW): the account a token's user really is. */
+function accountNameOfSid(sid: string): string {
+  const advapi = dlopen("advapi32.dll", { ConvertStringSidToSidW: { args: ["ptr", "ptr"], returns: "i32" },
+    LookupAccountSidW: { args: ["ptr", "u64", "ptr", "ptr", "ptr", "ptr", "ptr"], returns: "i32" } });
+  const kernel = dlopen("kernel32.dll", { LocalFree: { args: ["u64"], returns: "u64" } });
+  try {
+    const pointer = new BigUint64Array(1);
+    if (!advapi.symbols.ConvertStringSidToSidW(Buffer.from(sid + "\0", "utf16le"), pointer)) throw new Error("ConvertStringSidToSidW failed");
+    try {
+      const name = new Uint16Array(256), domain = new Uint16Array(256), nameLength = new Uint32Array([256]), domainLength = new Uint32Array([256]), use = new Uint32Array(1);
+      if (!advapi.symbols.LookupAccountSidW(null, pointer[0]!, name, nameLength, domain, domainLength, use)) throw new Error("LookupAccountSidW failed");
+      return String.fromCharCode(...domain.subarray(0, domainLength[0]!)) + "\\" + String.fromCharCode(...name.subarray(0, nameLength[0]!));
+    } finally { kernel.symbols.LocalFree(pointer[0]!); }
+  } finally { advapi.close(); kernel.close(); }
 }
 
 const nativeTokenApi = () => ({
@@ -675,18 +688,29 @@ describe("the creation-time token inspection (round 21)", () => {
     } finally { native.kernel.symbols.CloseHandle(own); native.kernel.close(); native.advapi.close(); }
   });
 
-  // The gate itself: a missing prerequisite is a NAMED skip; a present one runs the check unchanged.
-  test("a native fixture's absent prerequisite is reported as a skip naming it, never a failure or a silent pass", () => {
+  // The gate itself: a missing prerequisite is a NAMED skip; a present one runs the check unchanged (TR-G01).
+  test("a native fixture's absent prerequisite is reported as a skip naming it, never a failure or a silent pass; a run that requires it fails by name", () => {
     const absent = nativePrerequisite("a simulated fixture right", () => { throw new Error("the account does not hold it"); }, "win32");
     expect(absent.ready).toBe(false);
+    expect(absent.reason).toBe("the account does not hold it");
     expect(absent.title("natively: a check")).toBe("natively: a check — skipped: fixture prerequisite absent: a simulated fixture right");
     const present = nativePrerequisite("a held right", () => undefined, "win32");
     expect(present.ready).toBe(true);
     expect(present.title("natively: a check")).toBe("natively: a check");
     expect(nativePrerequisite("a held right", () => undefined, "linux").ready).toBe(false);
-    // On this runner both real fixtures hold, so their native checks run (and must pass).
-    if (process.platform === "win32") expect([RESTRICTED_COPY_FIXTURE.ready, DISABLED_PRIVILEGE_FIXTURE.ready]).toEqual([true, true]);
+    // A run that requires native coverage fails BY NAME on an absent prerequisite; otherwise only its dependents skip.
+    expect(prerequisiteRequirementError(absent, true)).toBe("required native prerequisite absent: a simulated fixture right (the account does not hold it)");
+    expect(prerequisiteRequirementError(absent, false)).toBeUndefined();
+    expect(prerequisiteRequirementError(present, true)).toBeUndefined();
+    // Required on a Windows host by the variable or a hosted job; never on another host.
+    expect(nativeCoverageRequired({ AFW_TEST_REQUIRE_NATIVE: "1" }, "win32")).toBe(true);
+    expect(nativeCoverageRequired({ GITHUB_ACTIONS: "true" }, "win32")).toBe(true);
+    expect(nativeCoverageRequired({}, "win32")).toBe(false);
+    expect(nativeCoverageRequired({ AFW_TEST_REQUIRE_NATIVE: "1", GITHUB_ACTIONS: "true" }, "linux")).toBe(false);
   });
+
+  // ONE always-run test per native prerequisite of this suite: it fails by name only where the run requires it.
+  for (const prerequisite of [RESTRICTED_COPY_FIXTURE, DISABLED_PRIVILEGE_FIXTURE, DENIED_MEMBER_FIXTURE]) requiredNativePrerequisiteTest(prerequisite);
 
   // The real API, on the same principal (no worker account is needed): a SUSPENDED child of this
   // process, never resumed, read through the borrowed handle and through the observer's path.
@@ -1209,7 +1233,7 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
       [{ home: "another-home" }, true, "profile home"],
       [{}, false, "not live"],
       [{ claimWithoutWrite: true }, true, "executor did not deny"],
-      [{ hookDecision: "allow" }, true, "hook did not deny"],
+      [{ hookDecision: "allow" }, true, "first-action control did not deny"],
       [{ egressCode: "ECONNREFUSED" }, true, "policy-denied"],
       [{ brokerStatus: 403 }, true, "broker"],
       [{ harnessStarts: false }, true, "CreateProcessAsUserW"],
@@ -1244,6 +1268,32 @@ describe("the Windows confined child creator over the WindowsApi shim", () => {
     expect(r.api.calls).toContain("terminateJob");
     expect(r.api.open.has(job)).toBe(false);
     await expect(r.creator.bootstrap(descriptor, "probe")).rejects.toThrow("already created");
+    await r.creator.releaseWorker(descriptor.workerId);
+    await settle();
+    expect(r.api.leaked()).toEqual([]);
+  });
+
+  test("TR-B01: the final bootstrap cleanup accounts for EVERY harness-turn job; quiesce keeps the turn job's handle and end closes it; a refused start gate ends the job with its root unrun", async () => {
+    const r = rig({ quiesceTimeoutMs: 200 });
+    const descriptor = frozenDescriptor(r, "turn-jobs");
+    const resumes = () => r.api.calls.filter((call) => call === "resumeThread").length;
+    const before = resumes();
+    await expect(r.creator.turn(descriptor, ["--turn"], 1, {}, () => { throw new Error("refused at the start gate"); })).rejects.toThrow("refused at the start gate");
+    expect(resumes()).toBe(before);
+    const started = await r.creator.turn(descriptor, ["--turn"], 2, {}, () => undefined);
+    expect(resumes()).toBe(before + 1);
+    r.api.terminationDelayMs = Number.POSITIVE_INFINITY;
+    await expect(started.quiesce()).rejects.toThrow(WorkerQuiesceTimeout);
+    expect(r.api.open.has(started.job)).toBe(true);
+    // The turn job that has no verified end keeps the bootstrap unfinished (the launcher refuses; the lease stays held).
+    expect(await r.creator.finishBootstrap(descriptor)).toBe(false);
+    r.api.terminationDelayMs = undefined;
+    await started.quiesce();
+    expect(r.api.open.has(started.job)).toBe(true);
+    await started.end();
+    expect(r.api.open.has(started.job)).toBe(false);
+    expect(await r.creator.finishBootstrap(descriptor)).toBe(true);
+    r.api.closeHandle(started.port); // the completion port is the observer's (its timeline closes it)
     await r.creator.releaseWorker(descriptor.workerId);
     await settle();
     expect(r.api.leaked()).toEqual([]);
@@ -3213,7 +3263,9 @@ describe("the production construction always supplies every backend", () => {
 
   test.skipIf(process.platform !== "win32")("natively: the bound lookup resolves the running account, and the bound token reader carries the native logon type", () => {
     const bound = launcherWindowsApi(windowsApi());
-    expect(bound.lookupAccount(process.env.USERNAME ?? "")?.sid).toBe(windowsApi().currentUserSid());
+    // The running account's name as the OS names the TOKEN's user (TR-G01: the inherited USERNAME need not name it).
+    const tokenUser = windowsApi().currentUserSid();
+    expect(bound.lookupAccount(accountNameOfSid(tokenUser))?.sid).toBe(tokenUser);
     const token = windowsApi().openTokenForQuery(0xffffffffffffffffn /* this process */);
     try {
       const facts = bound.readCreationToken!(token)!;
@@ -3313,7 +3365,7 @@ describe("the bootstrap runner consults the harness turn after the probe-program
   test.skipIf(!NATIVE_RUN_STORE)("an establishment that does not ask runs no turn: no policy call, no turn process, no audit entry, no outcome", async () => {
     let begun = 0, audited = 0, turns = 0;
     const policy = { begin: () => { begun++; return { permitted: true as const }; } };
-    const audit = { ...turnAudit, auditTargets: () => { audited++; return () => {}; } };
+    const audit = { ...turnAudit, auditTargets: () => { audited++; return () => ({ state: "restored" as const }); } };
     const r = rig({ harnessTurn: { policy, settings: () => ({ model: "provider/model", effort: "high" }), hookIdentity: rigHookIdentity, audit, turnTimeoutMs: 500, auditSettleMs: 0 } });
     const createTurn = r.creator.turn.bind(r.creator);
     r.creator.turn = (...args) => { turns++; return createTurn(...args); };
@@ -3349,7 +3401,7 @@ describe("the bootstrap runner consults the harness turn after the probe-program
       turnPrerequisite: HARNESS_TURN_PREREQUISITE });
   });
   const turnAudit = { policy: () => ({ fileSystem: { success: true, failure: true }, filteringPlatformConnection: { success: false, failure: true } }),
-    auditTargets: () => () => {}, read: () => [] };
+    auditTargets: () => () => ({ state: "restored" as const }), read: () => [] };
 
   test.skipIf(!NATIVE_RUN_STORE)("without turn options the record is unchanged; a launcher that supplies no broker mount fails the turn by name and nothing is spent", async () => {
     const plain = await establish(rig(), "turn-none");
@@ -3427,7 +3479,7 @@ describe("the bootstrap runner consults the harness turn after the probe-program
       let sentinel: string | undefined;
       // The audit source reports one record on the bootstrap sentinel inside the turn window: an OS success (a leak), or a
       // denial from a process outside the turn's job (unattributed). Either fails the turn at once, before any retry.
-      const audit = { ...turnAudit, auditTargets: (paths: readonly string[]) => { sentinel = paths[0]; return () => {}; },
+      const audit = { ...turnAudit, auditTargets: (paths: readonly string[]) => { sentinel = paths[0]; return () => ({ state: "restored" as const }); },
         read: (window: { from: string; to: string }) => [{ eventId: 4656 as const, recordId: "f2-" + tag, processId: event.processId,
           timeCreated: new Date((Date.parse(window.from) + Date.parse(window.to)) / 2).toISOString(), subjectSid: "S-1-5-21-0-0-0-4242",
           objectName: sentinel!, accessMask: 0x2, outcome: event.outcome, digest: evidenceDigest("f2-" + tag) }] };

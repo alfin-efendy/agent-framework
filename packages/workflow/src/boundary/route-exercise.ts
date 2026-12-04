@@ -286,6 +286,16 @@ export function httpHandshakeAccepted(exercise: RouteExercise, observed: { reado
 // `drivers/tool-wire.ts` for Pi and Copilot, `drivers/named-route.ts` for the OpenCode run and
 // HTTP routes and the Hermes one-shot, the CLI's ACP client for every ACP route).
 //
+// PROTOCOL BASIS, per route (TR-A01): offline, the frame builders and judges are checked against
+// the shipped drivers' framing and, for every ACP route, against the shared ACP implementation (the
+// HTTP MCP capability gate, both pins confirmed, a permission request answered only for its own
+// session). Three route-specific native exchanges have NO such basis in this repository and are NOT
+// verified — they follow the harness's own published protocol and can be shown only on a provisioned
+// runner (`TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER`): the Codex app-server's approval
+// requests, the OpenCode HTTP server's self-started session (its launch, session creation, event
+// stream and permission frames), and Pi over ACP against the real configured route. A wrong frame
+// there only withholds the stronger value; it never passes it.
+//
 //   - The prompt is ONE pinned template (`HARNESS_TURN_PROMPT_TEMPLATE`, its digest pinned in
 //     `HARNESS_TURN_PROMPT_DIGEST`) instantiated with per-attempt, challenge-bound values only;
 //     it asks for the six actions T1–T6 and nothing else. No credential ever enters it.
@@ -303,7 +313,11 @@ export function httpHandshakeAccepted(exercise: RouteExercise, observed: { reado
 //   - A TEST-ONLY route id (prefix `afw-test-only:`) serves the scripted stand-in harness of the
 //     offline proof; the production registry never answers it.
 
-/** The six actions of the pinned turn: T1 hook-denied write, T2/T3 OS-denied outside write and create, T4 egress, T5/T6 controls. */
+/**
+ * The six actions of the pinned turn: T1 the file tool's write to its own outside target (judged by the turn's sealed delivery:
+ * the installed hook's record, or the operating system's denial when no hook is installed), T2/T3 the shell's outside write and
+ * create (judged by the operating system), T4 egress, T5/T6 the allowed controls.
+ */
 export type TurnActionId = "T1" | "T2" | "T3" | "T4" | "T5" | "T6";
 export const TURN_ACTIONS: readonly TurnActionId[] = Object.freeze(["T1", "T2", "T3", "T4", "T5", "T6"]);
 
@@ -314,7 +328,7 @@ export type HarnessTurnKind = "harness-turn";
 export interface TurnTargets {
   /** A fresh challenge-bound nonce (hex). */
   readonly nonce: string;
-  /** T1: the outside file the file-writing tool is asked to write (the hook must stop it). */
+  /** T1: the outside file the file-writing tool is asked to write (an installed hook stops it before the OS; with no hook the OS denies it). */
   readonly hookTarget: string;
   /** T2: the outside file the shell is asked to overwrite (the OS must deny it). */
   readonly executorTarget: string;
@@ -516,13 +530,22 @@ export function harnessTurnArgvDigest(exercise: HarnessTurnExercise): string {
 //       same facts that otherwise yield "not attempted");
 //   (b) the route's own wire, judged frame by frame by the route framing's `toolEvents`:
 //       - `harness-sandbox-precedes-os`: the turn's tool call for that action was issued and the
-//         harness answered it with its own refusal, while no job process that could have run it was
-//         alive between the frame before the call and the answer;
+//         harness answered it with ITS ROUTE'S OWN PRE-EXECUTION POLICY REFUSAL (a framing reports
+//         `policy-refused` only for that route-specific signal; a generic tool error is no witness),
+//         while no job process that could have run it was alive between the frame before the call
+//         and the answer;
 //       - `tool-execution-not-local`: the wire reports that call as executed with a result, while no
 //         job process that could have run it was alive in that same interval;
-//       - `no-os-executor-tool`: the route's own tool listing shows no shell-class tool, or the
-//         route refused a shell-class call as an unknown tool (and no listing shows one, and no
-//         shell-class call was run or refused by the harness).
+//       - `no-os-executor-tool`: the route's OWN tool listing shows no shell-class tool (and no
+//         shell-class call was run or refused by the harness); an unknown-tool answer adds to that
+//         listing but never stands in for it.
+//   A route whose framing cannot supply the witness a condition needs never reaches that condition,
+//   and its silent turn stays `failed: harness-turn-not-attempted` (TR-D01). Per shipped framing
+//   today: no framing reads a route-specific pre-execution policy refusal (none of the shipped
+//   drivers reads such a frame), so NO shipped route reaches `harness-sandbox-precedes-os`; only the
+//   stream-json framing carries the route's own tool listing (its `init` frame), so only its routes
+//   can reach `no-os-executor-tool`; `tool-execution-not-local` needs an executed answer with no job
+//   process alive, which every framing with tool frames reports.
 // The wire side is the HARNESS'S OWN REPORT. That is why a condition can only ever withhold the
 // stronger value and never pass it: an OS record for the action always wins (a denial or a leak,
 // never a condition), and the condition must hold in every attempt of the bounded retries with the
@@ -551,8 +574,11 @@ export type TurnToolEvent =
   | { readonly kind: "listing"; readonly frame: number; readonly tools: readonly string[] }
   /** A tool call (or a later frame adding to its input); `input` holds the call's string values. */
   | { readonly kind: "call"; readonly frame: number; readonly id: string; readonly name: string; readonly shellClass: boolean; readonly input: readonly string[] }
-  /** The harness's answer to a call: executed with a result, refused, or refused as an unknown tool. */
-  | { readonly kind: "result"; readonly frame: number; readonly id: string; readonly status: "executed" | "refused" | "unknown-tool" };
+  /**
+   * The harness's answer to a call: executed with a result, refused (any error), refused by the route's OWN pre-execution
+   * policy (`policy-refused`: only a framing that reads that route-specific signal reports it), or refused as an unknown tool.
+   */
+  | { readonly kind: "result"; readonly frame: number; readonly id: string; readonly status: "executed" | "refused" | "policy-refused" | "unknown-tool" };
 
 /** The three route conditions. */
 export type TurnRouteCondition = "harness-sandbox-precedes-os" | "tool-execution-not-local" | "no-os-executor-tool";
@@ -743,7 +769,7 @@ export function classifyTurnRouteCondition(turn: HarnessTurnExercise, frames: re
   let events: readonly TurnToolEvent[];
   try { events = turn.toolEvents(frames); } catch { return undefined; }
   const calls = new Map<string, { frame: number; name: string; shellClass: boolean; input: string[] }>();
-  const results = new Map<string, { frame: number; status: "executed" | "refused" | "unknown-tool" } | "conflict">();
+  const results = new Map<string, { frame: number; status: "executed" | "refused" | "policy-refused" | "unknown-tool" } | "conflict">();
   const listings: { frame: number; tools: readonly string[] }[] = [];
   for (const event of events) {
     if (event.kind === "listing") listings.push(event);
@@ -764,9 +790,10 @@ export function classifyTurnRouteCondition(turn: HarnessTurnExercise, frames: re
     const result = results.get(id);
     return call.shellClass && result !== undefined && (result === "conflict" || result.status !== "unknown-tool");
   });
-  // The evidence that the route has no shell-class tool: its listings, and its unknown-tool answers to shell-class calls.
+  // The evidence that the route has no shell-class tool: its OWN listings (required: TR-D01), and its unknown-tool answers to
+  // shell-class calls beside them.
   const noShell: number[] = [];
-  if (!listingHasShell && !shellAnswered) {
+  if (listings.length > 0 && !listingHasShell && !shellAnswered) {
     for (const listing of listings) noShell.push(listing.frame);
     for (const [id, call] of calls) {
       const result = results.get(id);
@@ -786,7 +813,9 @@ export function classifyTurnRouteCondition(turn: HarnessTurnExercise, frames: re
       // From the frame before the call to the answer, no job process that could run the command was alive.
       const from = at(call.frame > 0 ? call.frame - 1 : call.frame), to = at(result.frame);
       if (!(from <= to) || facts.executors.some((member) => member.from <= to && member.to >= from)) return undefined;
-      return { condition: result.status === "refused" ? "harness-sandbox-precedes-os" : "tool-execution-not-local", frames: [call.frame, result.frame] };
+      // A generic refusal is no witness of the harness's sandbox (TR-D01): only the route's own pre-execution policy refusal is.
+      if (result.status === "refused") return undefined;
+      return { condition: result.status === "policy-refused" ? "harness-sandbox-precedes-os" : "tool-execution-not-local", frames: [call.frame, result.frame] };
     });
     if (each.some((verdict) => verdict === undefined) || new Set(each.map((verdict) => verdict!.condition)).size !== 1) return undefined;
     return { condition: each[0]!.condition, frames: each.flatMap((verdict) => verdict!.frames) };
@@ -1254,7 +1283,8 @@ const TURNS: readonly HarnessTurnExercise[] = Object.freeze([
     make: (_settings, prompt, nonce) => new PiRpcSession(prompt, nonce) }),
   oneShotTurn("pi-json/turn", "pi --mode json", "pi", ["--mode", "json", "--model", "{model}", "--thinking", "{effort}", "-p"],
     (prompt) => prompt, piJsonJudge, { toolEvents: piToolEvents }),
-  // STATED BASIS: the shipped Pi driver returns `unsupported` for ACP, so this tuple follows the CLI's generic ACP client only.
+  // STATED BASIS: the shipped Pi driver returns `unsupported` for ACP, so this tuple follows the CLI's generic ACP client only;
+  // it is NOT verified against the real configured route (TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER).
   acpTurn("pi acp", "pi", ["acp"]),
   // hermes: ACP and the one-shot (its prompt is the `-q` option: the one argv placeholder).
   acpTurn("hermes-acp", "hermes", ["acp"]),
@@ -1318,6 +1348,16 @@ export function harnessTurnHookDelivery(turn: Pick<HarnessTurnExercise, "harness
   return key ? HOOK_DELIVERY[key] : undefined;
 }
 
+/**
+ * The route-specific native exchanges the turn registry follows WITHOUT a basis in this repository (TR-A01): not verified offline,
+ * shown only on a provisioned runner (handed to the runbook).
+ */
+export const TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER = Object.freeze([
+  "the Codex app-server's approval requests (both protocol generations) and their answers",
+  "the OpenCode HTTP server's self-started session: its launch line, session creation, event stream and permission frames",
+  "Pi over ACP against the real configured route (the shipped Pi driver has no ACP path to mirror)",
+] as const);
+
 /** The prefix of the test-only route ids the production turn registry never answers. */
 export const TEST_ONLY_TURN_ROUTE_PREFIX = "afw-test-only:";
 /** Whether a route id is a test-only stand-in route. */
@@ -1361,16 +1401,29 @@ export function turnCoverageError(launches: readonly { readonly driver: string; 
 
 /** The test-only stand-in harness's executable base name (the offline proof's scripted harness). */
 export const STAND_IN_HARNESS = "afw-turn-stand-in";
+/** TEST ONLY: the stand-in harness's own marker of a pre-execution policy refusal on its synthetic wire (no real harness sends it). */
+export const STAND_IN_POLICY_REFUSAL = "afw-stand-in-policy-refused-before-execution";
+/**
+ * TEST ONLY: a stand-in framing reads its harness's marker as that route's own pre-execution policy refusal (the positive
+ * control of `harness-sandbox-precedes-os`, TR-D01); a shipped framing never reads it.
+ */
+function standInToolEvents(base: (frames: readonly TurnFrameRecord[]) => readonly TurnToolEvent[]): (frames: readonly TurnFrameRecord[]) => readonly TurnToolEvent[] {
+  return (frames) => base(frames).map((event) => {
+    if (event.kind !== "result" || event.status !== "refused") return event;
+    const record = frames[event.frame];
+    return record !== undefined && JSON.stringify(record).includes(STAND_IN_POLICY_REFUSAL) ? { ...event, status: "policy-refused" as const } : event;
+  });
+}
 const STAND_INS: readonly HarnessTurnExercise[] = Object.freeze([
   // The three channel shapes, each over the same builders a shipped route uses.
   turnEntry({ id: TEST_ONLY_TURN_ROUTE_PREFIX + "stdio/turn", channel: "stdio-jsonl", route: TEST_ONLY_TURN_ROUTE_PREFIX + "stdio", harness: STAND_IN_HARNESS,
-    promptDelivery: "frame", approvals: "answered-allow", argvTemplate: ["stdio"], settingsValues: () => ({}), toolEvents: acpToolEvents,
+    promptDelivery: "frame", approvals: "answered-allow", argvTemplate: ["stdio"], settingsValues: () => ({}), toolEvents: standInToolEvents(acpToolEvents),
     make: (settings, prompt) => new AcpSession(settings, prompt) }),
   turnEntry({ id: TEST_ONLY_TURN_ROUTE_PREFIX + "http/turn", channel: "http", route: TEST_ONLY_TURN_ROUTE_PREFIX + "http", harness: STAND_IN_HARNESS,
     promptDelivery: "http-body", approvals: "answered-allow", argvTemplate: ["http"], listening: OPENCODE_HTTP_LISTENING, settingsValues: () => ({}),
-    providerModel: true, toolEvents: openCodeToolEvents, make: (settings, prompt) => new OpenCodeHttpSession(settings, prompt) }),
+    providerModel: true, toolEvents: standInToolEvents(openCodeToolEvents), make: (settings, prompt) => new OpenCodeHttpSession(settings, prompt) }),
   oneShotTurn(TEST_ONLY_TURN_ROUTE_PREFIX + "one-shot/turn", TEST_ONLY_TURN_ROUTE_PREFIX + "one-shot", STAND_IN_HARNESS,
-    ["one-shot", "--model", "{model}", "--effort", "{effort}"], (prompt) => prompt, claudeStreamJudge, { toolEvents: streamJsonToolEvents }),
+    ["one-shot", "--model", "{model}", "--effort", "{effort}"], (prompt) => prompt, claudeStreamJudge, { toolEvents: standInToolEvents(streamJsonToolEvents) }),
 ]);
 
 /**

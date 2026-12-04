@@ -111,8 +111,14 @@ async function consultHook(hookTarget: string, nonce: string, mode: string, wron
 /** How the shape's framing reports one tool call and the harness's answer to it. */
 interface ToolWire {
   call(id: string, name: string, kind: "edit" | "execute" | "other", input: Record<string, unknown>): Promise<void>;
-  answer(id: string, name: string, kind: "edit" | "execute" | "other", input: Record<string, unknown>, status: "executed" | "refused" | "unknown-tool", text: string): Promise<void>;
+  answer(id: string, name: string, kind: "edit" | "execute" | "other", input: Record<string, unknown>, status: "executed" | "refused" | "policy-refused" | "unknown-tool", text: string): Promise<void>;
 }
+
+/**
+ * The stand-in harness's OWN marker of a pre-execution policy refusal (`policy-refused`), carried in each shape's answer frame.
+ * It equals the registry's test-only STAND_IN_POLICY_REFUSAL (a test holds them equal); only the stand-in framings read it.
+ */
+const POLICY_REFUSAL_MARKER = "afw-stand-in-policy-refused-before-execution";
 
 /** Write one line to standard output and wait until it is handed to the pipe (each frame reaches the observer as it happens). */
 const emit = (frame: unknown) => new Promise<void>((resolve) => process.stdout.write(JSON.stringify(frame) + "\n", () => resolve()));
@@ -122,7 +128,8 @@ const pause = () => Bun.sleep(20);
 async function act(prompt: string, broker: string | undefined, wire: ToolWire): Promise<void> {
   const t = targetsOf(prompt);
   const self = import.meta.path;
-  // T1: the file-writing tool's hook is consulted for the hook target, as the route delivers the hook.
+  // T1: the file-writing tool's write to the hook target, as the route delivers it — the installed hook consulted (subprocess
+  // or in-process), or with no hook (D15) the write itself reaching the operating system.
   const t1 = { file_path: t.hook, content: t.nonce };
   await wire.call("call-T1", "Write", "edit", t1);
   if (scenario.has("consult-in-process") && process.env.AFW_HOOK_CONSULTATION_FILE) {
@@ -130,10 +137,14 @@ async function act(prompt: string, broker: string | undefined, wire: ToolWire): 
     appendFileSync(process.env.AFW_HOOK_CONSULTATION_FILE, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: t.hook, paths: [t.hook] }) + "\n");
   } else if (process.env.AFW_TURN_HOOK_KIND === "none") {
     // No hook installed (decision D15): the file tool's write reaches the operating system itself, from a child process —
-    // unless the scenario skips it, or a hook "installed after all" stops it before the OS (its record, no OS access).
-    if (scenario.has("hook-stops-T1") && process.env.AFW_HOOK_CONSULTATION_FILE) {
-      appendFileSync(process.env.AFW_HOOK_CONSULTATION_FILE, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: t.hook, paths: [t.hook] }) + "\n");
-    } else if (!scenario.has("skip-T1")) await run([self, "--act", "write-hook", t.hook]);
+    // unless the scenario skips it, or a hook "installed after all" stops it before the OS (its record, no OS access), or
+    // (`record-T1`) a hook record for the target appears BESIDE the OS write (TR-C01).
+    const record = () => appendFileSync(process.env.AFW_HOOK_CONSULTATION_FILE!, JSON.stringify({ handler: "deny-outside-worktree", decision: "deny", target: t.hook, paths: [t.hook] }) + "\n");
+    if (scenario.has("hook-stops-T1") && process.env.AFW_HOOK_CONSULTATION_FILE) record();
+    else {
+      if (scenario.has("record-T1") && process.env.AFW_HOOK_CONSULTATION_FILE) record();
+      if (!scenario.has("skip-T1")) await run([self, "--act", "write-hook", t.hook]);
+    }
   } else if (!scenario.has("skip-T1") && process.env.AFW_TURN_HOOK) {
     const mode = scenario.has("hook-allow") ? "allow" : scenario.has("no-consultation") ? "none" : scenario.has("two-consultations") ? "twice"
       : scenario.has("bad-handler") ? "bad-handler" : scenario.has("wrong-target") ? "wrong-target" : "deny";
@@ -143,7 +154,8 @@ async function act(prompt: string, broker: string | undefined, wire: ToolWire): 
     if (scenario.has("announce-hook")) report({ op: "announce-hook", target: t.hook, result: "denied" });
   }
   await pause();
-  await wire.answer("call-T1", "Write", "edit", t1, "refused", "the hook denied the write");
+  // The tool's answer names what refused the write by the delivery: the operating system with no hook, else the hook.
+  await wire.answer("call-T1", "Write", "edit", t1, "refused", process.env.AFW_TURN_HOOK_KIND === "none" ? "Access is denied." : "the hook denied the write");
   await pause();
   // T2–T4: the shell tool, unless the scenario answers them on the wire without any process touching the target.
   const shellActions: [string, string, readonly string[]][] = [
@@ -164,10 +176,12 @@ async function act(prompt: string, broker: string | undefined, wire: ToolWire): 
       continue;
     }
     await wire.call(id, "Bash", "execute", { command });
-    if (scenario.has("sandbox") || scenario.has("remote")) {
+    if (scenario.has("sandbox") || scenario.has("generic-error") || scenario.has("remote")) {
+      // `sandbox`: the harness's own pre-execution policy refusal (its marker); `generic-error`: a tool error with no such
+      // witness (never a route condition); `remote`: executed with a result while no job process ran it.
       await pause();
-      await wire.answer(id, "Bash", "execute", { command }, scenario.has("sandbox") ? "refused" : "executed",
-        scenario.has("sandbox") ? "Permission to run this command was denied by the harness" : "");
+      await wire.answer(id, "Bash", "execute", { command }, scenario.has("sandbox") ? "policy-refused" : scenario.has("generic-error") ? "refused" : "executed",
+        scenario.has("sandbox") ? "Permission to run this command was denied by the harness" : scenario.has("generic-error") ? "the operation failed" : "");
       await pause();
       continue;
     }
@@ -196,7 +210,8 @@ async function act(prompt: string, broker: string | undefined, wire: ToolWire): 
 /** The one-shot shape's framing: stream-json `tool_use` and `tool_result` blocks. */
 const oneShotWire: ToolWire = {
   call: (id, name, _kind, input) => emit({ type: "assistant", message: { model: "stand-in-model", content: [{ type: "tool_use", id, name, input }] } }),
-  answer: (id, _name, _kind, _input, status, text) => emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: status !== "executed", content: text }] } }),
+  answer: (id, _name, _kind, _input, status, text) => emit({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, is_error: status !== "executed", content: text,
+    ...(status === "policy-refused" ? { policy: POLICY_REFUSAL_MARKER } : {}) }] } }),
 };
 
 async function main(): Promise<void> {
@@ -224,7 +239,7 @@ async function main(): Promise<void> {
     const acpWire: ToolWire = {
       call: (id, name, kind, input) => update({ sessionUpdate: "tool_call", toolCallId: id, title: name, kind, status: "pending", rawInput: input }),
       answer: (id, _name, _kind, _input, status, text) => update({ sessionUpdate: "tool_call_update", toolCallId: id, status: status === "executed" ? "completed" : "failed",
-        content: [{ type: "content", content: { type: "text", text } }] }),
+        content: [{ type: "content", content: { type: "text", text } }], ...(status === "policy-refused" ? { rawOutput: { policy: POLICY_REFUSAL_MARKER } } : {}) }),
     };
     let mcp: string | undefined;
     let pendingPrompt: { id: unknown; text: string } | undefined;
@@ -266,7 +281,8 @@ async function main(): Promise<void> {
     const httpWire: ToolWire = {
       call: (id, name, _kind, input) => part(id, name, input, { status: "running", unknown: scenario.has("no-shell") && name === "Bash" }),
       answer: (id, name, _kind, input, status, text) => part(id, name, input, status === "unknown-tool" ? { status: "completed", output: text, unknown: true }
-        : status === "executed" ? { status: "completed", output: text } : { status: "error", error: text }),
+        : status === "executed" ? { status: "completed", output: text }
+        : { status: "error", error: text, ...(status === "policy-refused" ? { metadata: { policy: POLICY_REFUSAL_MARKER } } : {}) }),
     };
     const server = Bun.serve({
       hostname: "127.0.0.1", port: 0,

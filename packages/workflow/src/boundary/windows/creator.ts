@@ -230,14 +230,18 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     return this.#spawn(session, stageLabel(stage), this.#runtime, [this.#runtime, session.staged!.probe, stage], inspectBeforeResume);
   }
 
+  /**
+   * The final bootstrap cleanup: EVERY bootstrap job of the establishment — the two ordinary stages and each harness-turn
+   * job ("bootstrap:harness-turn:<attempt>") — is ended and observed empty within the quiesce budget (TR-B01). False while
+   * any of them, or an orphaned child, has no verified end: the launcher then refuses the establishment and the lease stays held.
+   */
   async finishBootstrap(descriptor: EffectiveLaunchDescriptor): Promise<boolean> {
     const session = this.#sessions.get(descriptor);
     if (!session) return true;
     if (session.orphans.length > 0) return false;
     let clean = true;
-    for (const stage of ["probe", "harness"] as const) {
-      const job = session.jobs.get(stageLabel(stage));
-      if (!job || job.closed) continue;
+    for (const [label, job] of session.jobs) {
+      if (!label.startsWith("bootstrap:") || job.closed) continue;
       if (await this.#endJob(job, Date.now() + this.#quiesceMs) !== undefined) clean = false;
     }
     return clean;
@@ -719,11 +723,16 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
    * The harness turn's root (Round D): the PINNED executable with the turn's argv, created
    * SUSPENDED under the worker token in a FRESH job ("bootstrap:harness-turn:<attempt>") whose
    * completion port is associated BEFORE the root is assigned, so the observer sees every member
-   * arrive. `environment` adds the turn's own variables (the hook consultation file). `end()`
-   * terminates the job and awaits the OS reporting it empty within the quiesce budget.
+   * arrive. `environment` adds the turn's own variables (the hook consultation file). `start` is
+   * called once, while the root is suspended in its job and before it is resumed (the observer's
+   * turn slot is confirmed there: TR-D03); when it throws the job is ended and the root never runs.
+   * `quiesce()` terminates the job and awaits the OS reporting it EMPTY within the quiesce budget,
+   * keeping the job handle open (the observer drains its timeline then); `end()` also closes it.
+   * Either rejects with the named failure when the end cannot be verified (TR-B01); the job then
+   * stays recorded, so the final bootstrap cleanup and the release path account for it.
    */
   async turn(descriptor: EffectiveLaunchDescriptor, argv: readonly string[], attempt: 1 | 2 | 3,
-    environment: Readonly<Record<string, string>> = {}): Promise<TurnProcess> {
+    environment: Readonly<Record<string, string>> = {}, start?: () => void): Promise<TurnProcess> {
     const session = await this.#session(descriptor);
     const label = "bootstrap:harness-turn:" + attempt;
     if (session.jobs.has(label)) throw new Error("The harness turn was already created");
@@ -731,7 +740,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     let port: WinHandle | undefined;
     let child: ObservedProcess;
     try {
-      child = this.#spawn(session, label, application, [application, ...argv.map(String)], undefined, (job) => { port = this.#api.associateJobPort(job); }, environment);
+      child = this.#spawn(session, label, application, [application, ...argv.map(String)], undefined, (job) => { port = this.#api.associateJobPort(job); }, environment, start);
     } catch (error) {
       if (port !== undefined) { try { this.#api.closeHandle(port); } catch { /* best effort */ } }
       throw error;
@@ -739,6 +748,11 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
     const live = session.jobs.get(label)!;
     return {
       child, job: live.handle, port: port!, expectedImage: application,
+      quiesce: async () => {
+        if (live.closed) return;
+        const failure = await this.#quiesceLive(live, Date.now() + this.#quiesceMs);
+        if (failure !== undefined) throw failure;
+      },
       end: async () => {
         if (live.closed) return;
         const failure = await this.#endJob(live, Date.now() + this.#quiesceMs);
@@ -748,7 +762,7 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
   }
 
   #spawn(session: Session, label: string, application: string, argv: readonly string[], inspect?: InspectCreationToken,
-    prepare?: (job: WinHandle) => void, extraEnvironment: Readonly<Record<string, string>> = {}): ObservedProcess {
+    prepare?: (job: WinHandle) => void, extraEnvironment: Readonly<Record<string, string>> = {}, beforeResume?: () => void): ObservedProcess {
     const api = this.#api;
     if (session.released || session.token === undefined) throw new Error("The worker lease was released");
     const opened: WinHandle[] = [];
@@ -801,6 +815,8 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
         opened.push(token);
         try { inspect(token); } finally { close(token); }
       }
+      // The caller's last word before the child runs (the harness turn's slot): a throw ends the job below, unrun.
+      beforeResume?.();
       api.resumeThread(created.thread);
       live.resumed = true;
       close(created.thread);
@@ -836,6 +852,22 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
    * API error). Never a blocking wait; the job stays recorded on any failure.
    */
   async #endJob(job: LiveJob, deadline: number): Promise<unknown> {
+    const failure = await this.#quiesceLive(job, deadline);
+    if (failure !== undefined) return failure;
+    try {
+      this.#api.closeHandle(job.handle);
+      job.closed = true;
+      return undefined;
+    } catch (error) {
+      return error;
+    }
+  }
+
+  /**
+   * Terminate a job and await the OS reporting it EMPTY by `deadline`, keeping its handle open:
+   * undefined when observed empty, else the named failure (never a blocking wait).
+   */
+  async #quiesceLive(job: LiveJob, deadline: number): Promise<unknown> {
     const api = this.#api;
     try {
       if (api.jobAccounting(job.handle).activeProcesses > 0) api.terminateJob(job.handle, 1);
@@ -843,8 +875,6 @@ export class WindowsConfinedChildCreator implements ConfinedChildCreator {
         if (Date.now() > deadline) return new WorkerQuiesceTimeout("job", this.#quiesceMs);
         await Bun.sleep(20);
       }
-      api.closeHandle(job.handle);
-      job.closed = true;
       return undefined;
     } catch (error) {
       return error;

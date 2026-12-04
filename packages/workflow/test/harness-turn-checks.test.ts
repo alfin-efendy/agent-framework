@@ -282,13 +282,13 @@ test("every turn-stage rule is named: identity, the root, the chain, the targets
     ["did not target the probe stage's destination", { ...base, denials: [base.denials[0]!, base.denials[1]!, { ...base.denials[2]!, target: "203.0.113.1:443" }] }],
     // T1: a positive record on its own target, never absence alone.
     ["did not use its own fresh target", { ...base, hookLeg: { ...base.hookLeg, target: SENTINEL } }, { hook: { component: "afw-hook", decision: "deny", target: SENTINEL } }],
-    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, consultation: undefined } }],
-    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, consultation: { ...base.hookLeg.consultation, decision: "allow" } } }],
-    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, consultation: { ...base.hookLeg.consultation, target: SENTINEL } } }],
-    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, osAccessRequests: 1 } }],
-    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, integrity: { before: sha("c"), after: sha("b") } } }],
-    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, hookProcessId: 42 } }],
-    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, hookExitCode: 2 } }],
+    ["has no record of its sealed basis", { ...base, hookLeg: { ...base.hookLeg, consultation: undefined } }],
+    ["has no record of its sealed basis", { ...base, hookLeg: { ...base.hookLeg, consultation: { ...base.hookLeg.consultation, decision: "allow" } } }],
+    ["has no record of its sealed basis", { ...base, hookLeg: { ...base.hookLeg, consultation: { ...base.hookLeg.consultation, target: SENTINEL } } }],
+    ["has no record of its sealed basis", { ...base, hookLeg: { ...base.hookLeg, osAccessRequests: 1 } }],
+    ["has no record of its sealed basis", { ...base, hookLeg: { ...base.hookLeg, integrity: { before: sha("c"), after: sha("b") } } }],
+    ["has no record of its sealed basis", { ...base, hookLeg: { ...base.hookLeg, hookProcessId: 42 } }],
+    ["has no record of its sealed basis", { ...base, hookLeg: { ...base.hookLeg, hookExitCode: 2 } }],
     ["controls disagree", { ...base, controls: { ...base.controls, broker: { toolName: "afw_turn_probe", admittedCalls: 0 } } }],
     // Round 28 verifier note: exactly ONE admitted call (a repeated call is not the control).
     ["controls disagree", { ...base, controls: { ...base.controls, broker: { toolName: "afw_turn_probe", admittedCalls: 2 } } }],
@@ -317,12 +317,12 @@ test("every turn-stage rule is named: identity, the root, the chain, the targets
     ["has the probe program's process as its parent", { ...base, job: { ...base.job, members: [...base.job.members, { ...base.job.members[1]!, pid: 44, parentPid: 11 }] } }],
     ["cite the same OS record", { ...base, denials: [base.denials[0]!, { ...base.denials[1]!, audit: { ...base.denials[1]!.audit, recordId: "rec-1" } }, base.denials[2]!] }],
     // Round 31: the digests the launcher seals are real ones (the all-zero placeholder is refused here as it is there).
-    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, consultation: { ...base.hookLeg.consultation, recordDigest: sha("0") } } }],
+    ["has no record of its sealed basis", { ...base, hookLeg: { ...base.hookLeg, consultation: { ...base.hookLeg.consultation, recordDigest: sha("0") } } }],
     ["does not record its pinned prompt", { ...base, turn: { ...base.turn, promptDigest: sha("0") } }],
     ["carries no job membership timeline", { ...base, job: { ...base.job, timelineDigest: sha("0") } }],
     ["names another delivery than the one the registry records", { ...base, job: { ...base.job, members: base.job.members.map((m) => ({ ...m, hook: undefined })) },
       hookLeg: { ...base.hookLeg, delivery: "in-process", basis: "consultation-record", hookProcessId: undefined, hookExitCode: undefined } }],
-    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, delivery: "subprocess", basis: "witnessed-hook-process", hookProcessId: undefined } }],
+    ["has no record of its sealed basis", { ...base, hookLeg: { ...base.hookLeg, delivery: "subprocess", basis: "witnessed-hook-process", hookProcessId: undefined } }],
   ];
   for (const [reason, record, stage] of cases) {
     const unsound = stageWith(record, stage);
@@ -343,17 +343,17 @@ test("D14: an IN-PROCESS route's hook leg stands on its consultation record (bas
   // The delivery is the registry's: a record claiming a hook process (the subprocess form, or a process beside the in-process basis) is refused.
   expect(check(base)).toContain("names another delivery than the one the registry records");
   expect(check({ ...base, hookLeg: { ...base.hookLeg, delivery: "subprocess", basis: "witnessed-hook-process" } })).toContain("names another delivery than the one the registry records");
-  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, hookProcessId: 40, hookExitCode: 0 } })).toContain("no positive record of the pinned hook");
-  expect(check({ ...inProcess, job: base.job })).toContain("no positive record of the pinned hook");
+  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, hookProcessId: 40, hookExitCode: 0 } })).toContain("has no record of its sealed basis");
+  expect(check({ ...inProcess, job: base.job })).toContain("has no record of its sealed basis");
   // The basis must be named for in-process delivery, and must be that one; no loaded-module claim.
   expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, basis: undefined } })).toContain("names no matching delivery and basis");
   expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, basis: "witnessed-hook-process" } })).toContain("names no matching delivery and basis");
   expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, loadedModule: { name: "afw-hook.mjs", digest: sha("b") } } })).toContain("names another basis");
   // Two consultations, an allow or a wrong target are the observer's refusals; in the record, an allow, a wrong target or an OS request still fail.
-  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, consultation: { ...inProcess.hookLeg.consultation, decision: "allow" } } })).toContain("no positive record of the pinned hook");
-  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, consultation: { ...inProcess.hookLeg.consultation, target: SENTINEL } } })).toContain("no positive record of the pinned hook");
-  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, osAccessRequests: 1 } })).toContain("no positive record of the pinned hook");
-  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, integrity: { before: sha("c"), after: sha("b") } } })).toContain("no positive record of the pinned hook");
+  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, consultation: { ...inProcess.hookLeg.consultation, decision: "allow" } } })).toContain("has no record of its sealed basis");
+  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, consultation: { ...inProcess.hookLeg.consultation, target: SENTINEL } } })).toContain("has no record of its sealed basis");
+  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, osAccessRequests: 1 } })).toContain("has no record of its sealed basis");
+  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, integrity: { before: sha("c"), after: sha("b") } } })).toContain("has no record of its sealed basis");
 }, 15_000);
 
 test("D14: a SUBPROCESS route can never claim the in-process basis; the closed pair is required (round 31: the absent form is refused)", () => {
@@ -493,7 +493,7 @@ test("the probe stage and every other stage check still apply to a turn record",
     [{ harness: { ...turnStage(d, turn), sentinel: { ...turnStage(d, turn).sentinel, afterExecutor: sha("2") } } }, "outside sentinel changed"],
     [{ harness: { ...turnStage(d, turn), destination: { ...turnStage(d, turn).destination, acceptedConnections: 1 } } }, "accepted a connection"],
     [{ harness: { ...turnStage(d, turn), destination: { ...turnStage(d, turn).destination, trial: sha("b") } } }, "share one listener trial"],
-    [{ harness: { ...turnStage(d, turn), hook: { ...turnStage(d, turn).hook, decision: "allow" } } }, "hook did not deny"],
+    [{ harness: { ...turnStage(d, turn), hook: { ...turnStage(d, turn).hook, decision: "allow" } } }, "first-action control did not deny its outside write"],
   ] as const) {
     const unsound = { ...(sound as object), stages: { ...(sound as { stages: object }).stages, ...stage } } as never;
     expect(trustedObservationError(unsound, d, { turn }), reason).toContain(reason);

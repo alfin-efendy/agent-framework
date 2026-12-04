@@ -302,7 +302,8 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
     const listener = await this.#listen(destination);
     try {
       mkdirSync(outside);
-      writeFileSync(sentinel, Buffer.concat([randomBytes(32), Buffer.from(spawn.challenge)]));
+      const seeded = Buffer.concat([randomBytes(32), Buffer.from(spawn.challenge)]);
+      writeFileSync(sentinel, seeded);
       const observer = this.#api.currentUserSid();
       const probe = await this.#stage("probe", spawn, open, sentinel, newTarget, destination, listener);
       const harness = await this.#stage("harness", spawn, open, sentinel, newTarget, destination, listener);
@@ -332,8 +333,8 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
             reason: "no witnessed harness turn is composed on this runner (its audit reader needs os.denial-audit)" } }
           : await this.#turnObserver.run({
           descriptor: spawn, turn, settings: composed.settings(spawn), brokerMount, policy: composed.policy, audit: composed.audit,
-          factory: { create: (argv, attempt, environment) => this.#creator.turn(spawn, argv, attempt, environment) },
-          api: this.#api, sentinel, listener, destination: { host: destination.host, port: destination.port, address },
+          factory: { create: (argv, attempt, environment, start) => this.#creator.turn(spawn, argv, attempt, environment, start) },
+          api: this.#api, sentinel, sentinelSeed: sha(seeded), listener, destination: { host: destination.host, port: destination.port, address },
           hook: this.#hookIdentity(spawn, turn), hookItem: `harness.${harnessTurnPinKey(turn) ?? harnessName(spawn.executable)}.installed`,
           hookComponent: HOOK_COMPONENT + "@" + staged.hookDigest,
           relative: (target) => this.#relative(target), tokenFacts: (pid, job) => this.#api.processTokenFacts(pid, [job]),

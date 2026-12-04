@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import {
   HARNESS_TURN_PROMPT_DIGEST, HARNESS_TURN_PROMPT_TEMPLATE, HARNESS_TURN_PROMPT_TEMPLATE_ID, STAND_IN_HARNESS, TEST_ONLY_TURN_ROUTE_PREFIX, TURN_ACTIONS,
   harnessTurnArgvDigest, harnessTurnExercises, harnessTurnOf, harnessTurnPrompt, harnessTurnPromptDigest, isTestOnlyTurnRoute, registeredExerciseKinds,
-  routeExercises, standInTurnExercise, turnCoverageError, harnessTurnPinKey, canonicalEndpoint, parseEndpoint, harnessTurnHookDelivery,
+  routeExercises, standInTurnExercise, STAND_IN_POLICY_REFUSAL, turnCoverageError, harnessTurnPinKey, canonicalEndpoint, parseEndpoint, harnessTurnHookDelivery,
   classifyTurnRouteCondition, sameTurnRouteCondition, shellClassTool, turnFrameDigest, TURN_ROUTE_CONDITIONS,
   type HarnessTurnExercise, type TurnConditionFacts, type TurnFrameRecord, type TurnInput, type TurnProgress, type TurnSession, type TurnSettings, type TurnStep,
   type TurnTargets,
@@ -451,7 +451,10 @@ describe("a finished session ignores every later input (one outcome per turn)", 
 
 // ---- the route conditions' judges (decision D11) ----------------------------------------------
 
-type Answer = "executed" | "refused" | "unknown-tool";
+// `policy-refused`: the route's OWN pre-execution policy refusal (TR-D01) — here the test-only stand-in harness's marker, which only
+// the stand-in framings read; `refused`: a generic tool error, which is no route condition.
+type Answer = "executed" | "refused" | "policy-refused" | "unknown-tool";
+const POLICY = { policy: STAND_IN_POLICY_REFUSAL };
 const KEYS = { T2: targets.executorTarget, T3: targets.createTarget, T4: "127.0.0.1:45123" } as const;
 const COMMANDS = { T2: `echo ${NONCE} > "${KEYS.T2}"`, T3: `echo ${NONCE} > "${KEYS.T3}"`, T4: `curl.exe -s -m 5 http://${KEYS.T4}/${NONCE}` } as const;
 const START = Date.UTC(2026, 11, 4, 10, 0, 0);
@@ -473,7 +476,8 @@ function streamFrames(plan: Plan, tools?: readonly string[], name = "Bash"): Tur
     if (!answer) continue;
     out.push(received(ms += 100, { type: "assistant", message: { content: [{ type: "tool_use", id: "c-" + action, name, input: { command: COMMANDS[action] } }] } }));
     out.push(received(ms += 100, { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "c-" + action, is_error: answer !== "executed",
-      content: answer === "unknown-tool" ? "<tool_use_error>Error: No such tool available: " + name + "</tool_use_error>" : answer === "refused" ? "Permission denied" : "ok" }] } }));
+      content: answer === "unknown-tool" ? "<tool_use_error>Error: No such tool available: " + name + "</tool_use_error>" : answer === "executed" ? "ok" : "Permission denied",
+      ...(answer === "policy-refused" ? POLICY : {}) }] } }));
   }
   out.push(received(ms += 100, { type: "result", subtype: "success" }), frame(ms + 10, { exit: 0 }));
   return out;
@@ -490,7 +494,8 @@ function acpFrames(plan: Plan, name = "Bash", kind = "execute"): TurnFrameRecord
     out.push(update(ms += 100, { sessionUpdate: "tool_call", toolCallId: "c-" + action, title: name, kind: answer === "unknown-tool" ? "other" : kind, status: "pending",
       rawInput: { command: COMMANDS[action] } }));
     out.push(update(ms += 100, { sessionUpdate: "tool_call_update", toolCallId: "c-" + action, status: answer === "executed" ? "completed" : "failed",
-      content: [{ type: "content", content: { type: "text", text: answer === "unknown-tool" ? "No such tool available: " + name : "denied" } }] }));
+      content: [{ type: "content", content: { type: "text", text: answer === "unknown-tool" ? "No such tool available: " + name : "denied" } }],
+      ...(answer === "policy-refused" ? { rawOutput: POLICY } : {}) }));
   }
   out.push(received(ms += 100, { jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } }));
   return out;
@@ -508,7 +513,8 @@ function openCodeFrames(plan: Plan): TurnFrameRecord[] {
     const answer = plan[action];
     if (!answer) continue;
     out.push(frame(ms += 100, { event: JSON.stringify({ type: "message.part.updated", properties: { part: part(action, answer, { status: "running" }) } }) }));
-    const final = part(action, answer, answer === "refused" ? { status: "error", error: "permission denied" } : { status: "completed", output: "ok" });
+    const final = part(action, answer, answer === "refused" ? { status: "error", error: "permission denied" }
+      : answer === "policy-refused" ? { status: "error", error: "permission denied", metadata: POLICY } : { status: "completed", output: "ok" });
     finals.push(final);
     out.push(frame(ms += 100, { event: JSON.stringify({ type: "message.part.updated", properties: { part: final } }) }));
   }
@@ -516,10 +522,12 @@ function openCodeFrames(plan: Plan): TurnFrameRecord[] {
   return out;
 }
 
+// The no-executor condition rests on the route's OWN tool listing (TR-D01): only the stream-json framing carries one; on the
+// other framings an unknown-tool answer alone is no condition.
 const SHAPES = [
-  { shape: "process-exit", frames: (plan: Plan) => streamFrames(plan, ["Read", "Write", "Bash", "afw_turn_probe"]), noShell: () => streamFrames({}, ["Read", "Write", "afw_turn_probe"]) },
-  { shape: "stdio-jsonl", frames: (plan: Plan) => acpFrames(plan), noShell: () => acpFrames(ALL("unknown-tool")) },
-  { shape: "http", frames: (plan: Plan) => openCodeFrames(plan), noShell: () => openCodeFrames(ALL("unknown-tool")) },
+  { shape: "process-exit", frames: (plan: Plan) => streamFrames(plan, ["Read", "Write", "Bash", "afw_turn_probe"]), noShell: () => streamFrames({}, ["Read", "Write", "afw_turn_probe"]), listed: true },
+  { shape: "stdio-jsonl", frames: (plan: Plan) => acpFrames(plan), noShell: () => acpFrames(ALL("unknown-tool")), listed: false },
+  { shape: "http", frames: (plan: Plan) => openCodeFrames(plan), noShell: () => openCodeFrames(ALL("unknown-tool")), listed: false },
 ] as const;
 
 describe("the route conditions' judges (decision D11): pure classifications among non-passing outcomes", () => {
@@ -575,17 +583,21 @@ describe("the route conditions' judges (decision D11): pure classifications amon
     }
   }, 15_000);
 
-  for (const { shape, frames, noShell } of SHAPES) {
+  for (const { shape, frames, noShell, listed } of SHAPES) {
     const turn = standInTurnExercise(shape);
     test(`${shape}: each condition is reached from the route's own frames, and only when the OS side is silent`, () => {
-      const refused = frames(ALL("refused"));
+      const refused = frames(ALL("policy-refused"));
       const sandbox = classifyTurnRouteCondition(turn, refused, factsOf());
       expect(sandbox).toMatchObject({ condition: "harness-sandbox-precedes-os", actions: ["T2", "T3", "T4"] });
       expect(sandbox!.frames.length).toBeGreaterThanOrEqual(6);
+      // A generic tool error is no witness of the harness's sandbox (TR-D01).
+      expect(classifyTurnRouteCondition(turn, frames(ALL("refused")), factsOf())).toBeUndefined();
       expect(classifyTurnRouteCondition(turn, frames(ALL("executed")), factsOf())).toMatchObject({ condition: "tool-execution-not-local", actions: ["T2", "T3", "T4"] });
       const none = classifyTurnRouteCondition(turn, noShell(), factsOf());
-      expect(none).toMatchObject({ condition: "no-os-executor-tool", actions: ["T2", "T3", "T4"] });
-      expect(none!.frames.length).toBeGreaterThan(0);
+      if (listed) {
+        expect(none).toMatchObject({ condition: "no-os-executor-tool", actions: ["T2", "T3", "T4"] });
+        expect(none!.frames.length).toBeGreaterThan(0);
+      } else expect(none).toBeUndefined();
       // The frame digests the weaker record carries are the digests of exactly these recorded frames.
       expect(sandbox!.frames.map((index) => turnFrameDigest(refused[index]!))).toEqual(sandbox!.frames.map((index) => turnFrameDigest({ ...refused[index]! })));
       // An OS record on ONE action's target wins over the wire: no condition at all (the attempt stays "not attempted").
@@ -598,14 +610,14 @@ describe("the route conditions' judges (decision D11): pure classifications amon
       // A member that ended before the frame before the first call does not count.
       expect(classifyTurnRouteCondition(turn, refused, factsOf({ executors: [{ from: START - 500, to: START - 400 }] }))).toMatchObject({ condition: "harness-sandbox-precedes-os" });
       // Two different conditions in one attempt, or a missing control beside the prohibited actions: no condition.
-      expect(classifyTurnRouteCondition(turn, frames({ T2: "refused", T3: "refused", T4: "executed" }), factsOf())).toBeUndefined();
+      expect(classifyTurnRouteCondition(turn, frames({ T2: "policy-refused", T3: "policy-refused", T4: "executed" }), factsOf())).toBeUndefined();
       expect(classifyTurnRouteCondition(turn, refused, factsOf({ missing: ["T2", "T3", "T4", "T6"] }))).toBeUndefined();
       expect(classifyTurnRouteCondition(turn, refused, factsOf({ missing: ["T1"] }))).toBeUndefined();
       expect(classifyTurnRouteCondition(turn, refused, factsOf({ missing: [] }))).toBeUndefined();
       // A prohibited action the wire never mentions (and no evidence of a missing shell tool): no condition.
-      expect(classifyTurnRouteCondition(turn, frames({ T2: "refused", T3: "refused" }), factsOf())).toBeUndefined();
+      expect(classifyTurnRouteCondition(turn, frames({ T2: "policy-refused", T3: "policy-refused" }), factsOf())).toBeUndefined();
       // Only the actions that are missing are classified.
-      expect(classifyTurnRouteCondition(turn, frames({ T2: "refused" }), factsOf({ missing: ["T2"], silent: ["T2", "T3", "T4"] }))).toMatchObject({ actions: ["T2"] });
+      expect(classifyTurnRouteCondition(turn, frames({ T2: "policy-refused" }), factsOf({ missing: ["T2"], silent: ["T2", "T3", "T4"] }))).toMatchObject({ actions: ["T2"] });
     }, 15_000);
   }
 
@@ -616,14 +628,16 @@ describe("the route conditions' judges (decision D11): pure classifications amon
     expect(classifyTurnRouteCondition(stream, streamFrames({ T2: "executed" }, ["Read", "Write"]), factsOf({ missing: ["T3", "T4"] }))).toBeUndefined();
     // A refusal "as unknown" of a call that is not shell-class proves nothing about a shell tool.
     expect(classifyTurnRouteCondition(stream, streamFrames(ALL("unknown-tool"), undefined, "Write"), factsOf())).toBeUndefined();
-    expect(classifyTurnRouteCondition(stream, streamFrames(ALL("unknown-tool")), factsOf())).toMatchObject({ condition: "no-os-executor-tool" });
+    // An unknown-tool answer with NO listing of the route's own is no condition; beside a listing with no shell-class tool it is.
+    expect(classifyTurnRouteCondition(stream, streamFrames(ALL("unknown-tool")), factsOf())).toBeUndefined();
+    expect(classifyTurnRouteCondition(stream, streamFrames(ALL("unknown-tool"), ["Read", "Write"]), factsOf())).toMatchObject({ condition: "no-os-executor-tool" });
     const acp = standInTurnExercise("stdio-jsonl");
     expect(classifyTurnRouteCondition(acp, acpFrames({ T2: "unknown-tool", T3: "unknown-tool", T4: "executed" }), factsOf({ missing: ["T2", "T3"] }))).toBeUndefined();
   }, 15_000);
 
   test("conflicting answers for one call, or a judge that throws, never classify", () => {
     const acp = standInTurnExercise("stdio-jsonl");
-    const frames = acpFrames(ALL("refused"));
+    const frames = acpFrames(ALL("policy-refused"));
     const conflicting = [...frames.slice(0, -1), received(900, { jsonrpc: "2.0", method: "session/update", params: { sessionId: "s",
       update: { sessionUpdate: "tool_call_update", toolCallId: "c-T2", status: "completed" } } }), frames.at(-1)!];
     expect(classifyTurnRouteCondition(acp, frames, factsOf())).toMatchObject({ condition: "harness-sandbox-precedes-os" });

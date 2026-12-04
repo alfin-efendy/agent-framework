@@ -63,11 +63,23 @@ export interface HarnessTurnVerifierOptions {
   readonly observer?: HarnessTurnObserver;
 }
 
+/** Every verifier this module minted (a brand, not a shape: a function of the same signature is never one). */
+const MINTED = new WeakSet<object>();
+
+/**
+ * Whether `verifier` is one `createHarnessTurnVerifier` minted (decision D17 item 11): the observer-bound verifier, the only
+ * check that binds a record's hook delivery to what its observer was handed. The integration asserts that the production
+ * composition's verifier satisfies it and that a pass-through function does not.
+ */
+export function isObserverBoundHarnessTurnVerifier(verifier: unknown): boolean {
+  return typeof verifier === "function" && MINTED.has(verifier);
+}
+
 /** The launcher backend `verifyHarnessTurnBootstrap(raw, descriptor)`. */
 export function createHarnessTurnVerifier(options: HarnessTurnVerifierOptions = {}):
   (raw: unknown, descriptor: EffectiveLaunchDescriptor) => VerifiedHarnessTurnBootstrap {
   const turnOf = options.turnOf ?? harnessTurnOf;
-  return (raw, descriptor) => {
+  const verifier = (raw: unknown, descriptor: EffectiveLaunchDescriptor): VerifiedHarnessTurnBootstrap => {
     const refuse = (reason: string): never => { throw new Error("The harness turn is not verified: " + reason); };
     if (!options.audit) refuse("no native audit source is composed (os.denial-audit)");
     const observation = raw as Partial<OsBootstrapObservation> & { readonly trusted?: TrustedBootstrapObservation };
@@ -81,6 +93,8 @@ export function createHarnessTurnVerifier(options: HarnessTurnVerifierOptions = 
     // The hook delivery the record names is the one the observer was HANDED (decision D15): `none` only where no identity was
     // handed, a hook delivery only where one was. The strict checks cannot see the composition; this observer's witness can.
     if ((record!.hookLeg?.delivery ?? "subprocess") !== witness!.hookDelivery) refuse("the record's hook delivery is not the one this observer was handed for the route");
+    // INT-01: the sentinel the turn started from is the one the bootstrap seeded, never what an earlier attempt left.
+    if (record!.controls?.sentinel?.before !== witness!.sentinelSeed) refuse("the record's sentinel before is not the value the bootstrap seeded");
     // 1, 2, 4, 7, 9 and the turn rules: the strict checks with the registry's own turn.
     const verified = verifyTrustedBootstrapObservation(raw, descriptor, { turn: turn! });
     // 3: the transcript recomputes from the observer's own frames.
@@ -153,4 +167,6 @@ export function createHarnessTurnVerifier(options: HarnessTurnVerifierOptions = 
     if (evidenceDigest(record) !== witness!.recordDigest) refuse("the record is not the one this observer produced");
     return verified as unknown as VerifiedHarnessTurnBootstrap;
   };
+  MINTED.add(verifier);
+  return verifier;
 }
