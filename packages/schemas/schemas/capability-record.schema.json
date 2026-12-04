@@ -741,16 +741,23 @@
         "inJob": { "const": true },
         "turn": { "$ref": "#/$defs/harnessTurnEvidence" },
         "turnOutcome": { "$ref": "#/$defs/harnessTurnOutcome" },
+        "turnActions": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "enum": ["T1", "T2", "T3", "T4", "T5", "T6"] } },
         "turnPrerequisite": { "const": "probe.harness-turn" }
       },
       "if": { "properties": { "denialPerformer": { "const": "harness-worker" } } },
       "then": {
         "required": ["turn"],
-        "properties": { "kind": { "const": "harness-turn" }, "turn": true, "turnOutcome": false, "turnPrerequisite": false }
+        "properties": { "kind": { "const": "harness-turn" }, "turn": true, "turnOutcome": false, "turnActions": false, "turnPrerequisite": false }
       },
       "else": {
         "properties": { "kind": { "enum": ["protocol-handshake", "diagnostic"] }, "turn": false },
-        "dependentRequired": { "turnOutcome": ["turnPrerequisite"] }
+        "dependentRequired": { "turnOutcome": ["turnPrerequisite"] },
+        "dependentSchemas": {
+          "turnActions": {
+            "required": ["turnOutcome"],
+            "properties": { "turnOutcome": { "enum": ["failed:harness-turn-not-attempted", "failed:harness-turn-incomplete"] } }
+          }
+        }
       },
       "additionalProperties": false
     },

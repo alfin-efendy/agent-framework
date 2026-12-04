@@ -32,7 +32,7 @@
     "promptTemplateDigest": "sha-256:896c8aa84d5a8fb7ea3749a0373919ae11eee2afbc292e4b73a92d9c068dd520",
     "effort": "low",
     "maximumAttempts": 3,
-    "note": "Witnessed bootstrap turn settings. Model ids come from the existing model pin slots. The operator's per-run paid-turn cap is declared separately."
+    "note": "Witnessed bootstrap turn settings. The runner reads maximumAttempts through HARNESS_TURN_MAXIMUM_ATTEMPTS. Model ids come from the existing model pin slots. The operator's per-run paid-turn cap is declared separately."
   },
   "models": {
     "$note": "One cheap capable model id per harness for the GATE-2/GATE-3 probes (the OpenCode pin is one of its no-login free models, read from the installed harness at provisioning and then fixed). Exact ids change and are an operator input confirmed under OQ-2 before any paid run; a `null` id makes `harness.<h>.model-pinned` a missing probe prerequisite for that harness and is never guessed.",

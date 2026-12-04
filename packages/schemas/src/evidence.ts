@@ -8,7 +8,7 @@ import { isRunId } from "./ipc.ts";
 import {
   aggregateOutcome, canonicalPrerequisites, checkRouteList, CODEX_PORTABLE_INSTALL_ROUTE, codexDecisionRefOf, CONDITIONAL_INVENTORY, declaredItems,
   DEFERRED_INVENTORY, deriveDriverState, detectedMissing, disqualifiesHarnessTurnRoute, fixtureLeg, formatPrerequisiteReason, gate3EvidenceContextOf, gate3EvidenceErrors,
-  gate3PrerequisiteAdmissible, gate3TurnSpendWithheld, gate3TurnWithholdingError, HARNESS_TURN_PREREQUISITE, INVENTORY_LEG, isApplicablePrerequisite,
+  gate3PrerequisiteAdmissible, gate3TurnSpendWithheld, gate3TurnWithholdingError, HARNESS_TURN_PREREQUISITE, INVENTORY_LEG, isApplicablePrerequisite, isHarnessTurnActionList,
   isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isHarnessTurnOutcome, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf, osConfinementControlsOf, osControlChallengeOf,
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS, PHASE1_INVENTORY_ITEMS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
@@ -53,7 +53,7 @@ function checkHarnessStage(report: Exercised, boundary: Extract<Exercised["dimen
     check(stage.kind === "harness-turn" && boundary.limitation === undefined, "harness-worker denials require a completed harness-turn transcript");
     const turn = stage.turn;
     check(turn && [turn.promptDigest, turn.timelineDigest, turn.denialsDigest, turn.auditPolicyDigest].every(isRealDigest) &&
-      stage.turnOutcome === undefined && stage.turnPrerequisite === undefined, "harness-worker denials require the v2 turn summary");
+      stage.turnOutcome === undefined && stage.turnActions === undefined && stage.turnPrerequisite === undefined, "harness-worker denials require the v2 turn summary");
     check(turn.modelObserved === undefined || (typeof turn.modelObserved === "string" && turn.modelObserved.trim() !== ""),
       "the turn's wire-observed model must be a nonempty model id");
   } else {
@@ -65,6 +65,8 @@ function checkHarnessStage(report: Exercised, boundary: Extract<Exercised["dimen
       "probe-program denials may carry only a closed turn outcome with its turn prerequisite");
     check(stage.turnOutcome === undefined || !disqualifiesHarnessTurnRoute(stage.turnOutcome),
       "the observed harness turn failure disqualifies the route: " + stage.turnOutcome);
+    check(stage.turnActions === undefined || isHarnessTurnActionList(stage.turnActions, stage.turnOutcome),
+      "turn actions require distinct T1 through T6 ids and a compatible weaker turn outcome");
   }
 }
 
@@ -549,7 +551,8 @@ function checkGateLegs(report: Omit<Phase1Report, "independentVerification">, sn
         check(applicable, gate.id + " leg " + leg.name + " is withheld on " + id + ", which is not applicable to it" +
           (gate.id === "GATE-3" && isApplicablePrerequisite("GATE-3", leg.name, id) ? " (its declared, exercised selection is available)" : ""));
         const capped = gate.id === "GATE-3" && requiresHarnessTurn(leg.name) && id === "operator.live-spend-consent" &&
-          (structuralOnly ? leg.prerequisites?.includes(HARNESS_TURN_PREREQUISITE) === true : gate3TurnSpendWithheld(leg.name, context));
+          (structuralOnly ? !missing.has(id) && leg.prerequisites?.includes(HARNESS_TURN_PREREQUISITE) === true
+            : gate3TurnSpendWithheld(leg.name, context));
         check(capped || missing.has(id), gate.id + " leg " + leg.name + " is withheld on " + id + ", which detection did not find missing");
         check(capped || !declared.has(id), gate.id + " leg " + leg.name + " is withheld on the declared item " + id + " (a regression is a failure)");
       }

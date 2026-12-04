@@ -122,7 +122,7 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
   private readonly discovery = new Map<string, { listed:boolean; notify(value:boolean):void }>();
   private readonly allowed: ReadonlySet<BrokeredCallbackKind>;
   readonly #refusals?: Map<string, Record<keyof BrokerRefusalLedger, number>>;
-  readonly #admittedCalls?: Map<string, number>;
+  readonly #admittedCalls = new Map<string, number>();
   #closed = false;
 
   constructor(readonly endpoint: string, owner: BrokerAuthority, callbacks: readonly BrokeredCallbackKind[],
@@ -134,11 +134,10 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
     this.allowed = new Set(callbacks);
     if (observeRefusals) {
       const refusals = this.#refusals = new Map();
-      const admittedCalls = this.#admittedCalls = new Map<string, number>();
       const observer = Object.freeze({
         workerId: this.workerId, attempt: Object.freeze({ ...this.scope }),
         read: (tool: string) => Object.freeze({ ...(refusals.get(tool) ?? { unmounted: 0, foreignAttempt: 0, foreignWorker: 0 }) }),
-        readMountedTools: () => Object.freeze([...admittedCalls].map(([toolName, count]) => Object.freeze({ toolName, admittedCalls: count }))),
+        readMountedTools: () => this.#readAdmittedToolCalls(),
       });
       observerBrokers.set(observer, this);
       observeRefusals(observer);
@@ -146,6 +145,15 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
   }
 
   permittedCallbacks() { return [...this.allowed]; }
+
+  /** The supervisor and launcher can snapshot cumulative counts across mount lifetimes. */
+  static readAdmittedToolCalls(broker: WorkerBroker<unknown>): readonly BrokerToolCallRecord[] {
+    return broker.#readAdmittedToolCalls();
+  }
+
+  #readAdmittedToolCalls(): readonly BrokerToolCallRecord[] {
+    return Object.freeze([...this.#admittedCalls].map(([toolName, admittedCalls]) => Object.freeze({ toolName, admittedCalls })));
+  }
 
   get isClosed(): boolean { return this.#closed; }
 
@@ -155,7 +163,7 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
     const name = descriptor.name;
     const mounted = { ...descriptor, invoke: descriptor.invoke.bind(descriptor) };
     this.tools.set(name, mounted);
-    if (this.#admittedCalls && !this.#admittedCalls.has(name)) this.#admittedCalls.set(name, 0);
+    if (!this.#admittedCalls.has(name)) this.#admittedCalls.set(name, 0);
     const waiters = new Set<(listed:boolean)=>void>();
     const discovery = { listed:false, notify(value:boolean) {
       this.listed = value;
@@ -217,7 +225,7 @@ export class WorkerBroker<Connection> implements McpBrokerTransport {
     const authority = this.authority(connection, name);
     const tool = this.tools.get(name);
     if (!tool) return this.deny("unmounted", name);
-    if (this.#admittedCalls) this.#admittedCalls.set(name, this.#admittedCalls.get(name)! + 1);
+    this.#admittedCalls.set(name, this.#admittedCalls.get(name)! + 1);
     return tool.invoke(input, authority);
   }
 

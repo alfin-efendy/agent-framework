@@ -55,6 +55,8 @@ import {
   type IssuanceView,
 } from "../src/index.ts";
 import { bootstrapConfigDigest } from "../src/boundary/bootstrap-probe.ts";
+import { bindVerifiedGate3 } from "../../../tests/acceptance/gate3/plan.ts";
+import turnPins from "../../../scripts/pins.json";
 import type {
   RunLifecycle, AgentDriver, MeteredRoute, RouteUsageReading, Settlement, IpcRequestChannel, IpcRequestHandler,
   ModelFamily, ModelFamilyResolver, IpcMergeParams, DispatchRequest, OperationAssignment, MergeJournal,
@@ -89,24 +91,34 @@ test("Round D the turn policy requires audit and explicit consent with a valid c
   const consent = "operator.live-spend-consent";
   const declaration = { harnesses: [], items: [consent] } as const;
   const create = workflow.createHarnessTurnPolicy;
-  expect(create(declaration, false).begin(free)).toMatchObject({ permitted: false, prerequisite: "os.denial-audit" });
-  expect(create({ ...declaration, items: [], harnessTurnCap: 2 }, true).begin(paid))
+  const detected = { denialAudit: true, liveSpend: true };
+  expect(create(declaration, { ...detected, denialAudit: false }).begin(free)).toMatchObject({ permitted: false, prerequisite: "os.denial-audit" });
+  expect(create({ ...declaration, items: [], harnessTurnCap: 2 }, detected).begin(paid))
     .toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("consent") });
+  for (const detection of [{ ...detected, liveSpend: false }, true]) {
+    const declaredOnly = create({ ...declaration, harnessTurnCap: 2 }, detection);
+    expect(declaredOnly.begin(paid)).toMatchObject({ permitted: false, prerequisite: consent });
+    expect(declaredOnly.turnsStarted).toBe(0);
+  }
   for (const cap of [undefined, -1, 0.5, Number.POSITIVE_INFINITY]) {
-    expect(create(cap === undefined ? declaration : { ...declaration, harnessTurnCap: cap }, true).begin(paid))
+    expect(create(cap === undefined ? declaration : { ...declaration, harnessTurnCap: cap }, detected).begin(paid))
       .toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("no harness-turn cap declared") });
   }
-  expect(create({ ...declaration, harnessTurnCap: 0 }, true).begin(paid))
+  expect(create({ ...declaration, harnessTurnCap: 0 }, detected).begin(paid))
     .toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("cap reached") });
   expect(create({ items: [], harnesses: [] }, true).begin(free)).toEqual({ permitted: true });
-  const budget = create({ ...declaration, harnessTurnCap: 2 }, true);
+  const budget = create({ ...declaration, harnessTurnCap: 2 }, detected);
   expect(budget.begin(free)).toEqual({ permitted: true });
   expect(budget.begin(paid)).toEqual({ permitted: true });
   expect(budget.begin(free)).toEqual({ permitted: true });
   expect(budget.begin(paid)).toEqual({ permitted: true });
   expect(budget.begin(paid)).toMatchObject({ permitted: false, prerequisite: consent, reason: expect.stringContaining("cap reached") });
   expect(budget.begin(free)).toEqual({ permitted: true });
-  expect(budget.begin({ ...free, executable: "codex" })).toMatchObject({ permitted: false, prerequisite: consent });
+  expect(budget.begin({ ...free, executable: "codex" })).toMatchObject({ permitted: false, reason: expect.stringContaining("no registered harness turn") });
+  expect(budget.turnsStarted).toBe(5);
+  expect(budget.paidTurnsStarted).toBe(2);
+  expect(create(declaration, detected).turnsStarted).toBe(0);
+  expect(workflow.HARNESS_TURN_MAXIMUM_ATTEMPTS).toBe(turnPins.harnessTurn.maximumAttempts);
 });
 
 test("the workflow barrel verifies broker observer provenance and refuses a lookalike or a sibling broker", () => {
@@ -1445,8 +1457,10 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     ["unavailable:operator.live-spend-consent", ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE], "unsupported"],
   ] as const)("Round D applies sealed outcome %s in aggregation, candidate verification, bundle verification and finalize",
     (turnOutcome, prerequisites, expected) => {
+      const base = structuredClone(PASS);
+      base.provisioning.declaration.items.push("operator.live-spend-consent");
       const { report, context, candidateEvidence, bundle, inventory, issuanceOf, runner } =
-        standaloneFixture({ staged: true, turnOutcome });
+        standaloneFixture({ base, staged: true, turnOutcome, ...(expected === "fail" && { turnActions: ["T6", "T1"] }) });
       const kind = "real";
       const legs = gate3Of(report).map<Phase1Leg>(leg => requiresHarnessTurn(leg.name)
         ? { name: leg.name, kind, outcome: "unsupported" as const, prerequisites: [...prerequisites], reason: formatPrerequisiteReason(prerequisites) }
@@ -1474,6 +1488,37 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
         expect(phase1GateExit(laundered, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
       }
     });
+  test("Round 29 provider collection withholds all seven capped legs only with verified sealed outcomes", async () => {
+    const base = structuredClone(PASS);
+    base.provisioning.declaration.items.push("operator.live-spend-consent");
+    const { report, summary, context, snapshot } = standaloneFixture({ base, staged: true, turnOutcome: "unavailable:operator.live-spend-consent" });
+    const prerequisites = ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE] as const;
+    const withheld = gate3Of(report).filter(leg => requiresHarnessTurn(leg.name)).map<Phase1Leg>(leg => ({
+      name: leg.name, kind: "real", outcome: "unsupported", prerequisites, reason: formatPrerequisiteReason(prerequisites),
+    }));
+    expect(withheld).toHaveLength(7);
+    const ctx = { workRoot: path.resolve("fixture"), revision: summary.revision, gate2: summary,
+      declaration: snapshot.declaration, provisioning: summary.provisioning } as unknown as Phase1Context;
+    const providers: LegProvider[] = [{ gate: "GATE-3", name: "fixture", kind: "real", provide: async () => withheld }];
+    const outcomes = async () => (await collectLegs("GATE-3", providers, ctx)).map(leg => leg.outcome);
+    expect(await outcomes()).toEqual(Array(7).fill("fail"));
+    bindVerifiedGate3(ctx, context.gate3, false);
+    expect(await outcomes()).toEqual(Array(7).fill("fail"));
+    bindVerifiedGate3(ctx, context.gate3, true);
+    expect(await outcomes()).toEqual(Array(7).fill("unsupported"));
+    expect(aggregatePhase1("GATE-3", [...await collectLegs("GATE-3", providers, ctx),
+      ...gate3Of(report).filter(leg => !requiresHarnessTurn(leg.name))], snapshot.declaration, context).outcome).toBe("unsupported");
+  });
+  test("Round 29 duplicate action details invalidate the verified selection and linked reports", () => {
+    const { report, context, candidateEvidence, bundle, inventory, issuanceOf, runner } =
+      standaloneFixture({ staged: true, turnOutcome: "failed:harness-turn-incomplete", turnActions: ["T1", "T1"] });
+    expect(aggregatePhase1("GATE-3", gate3Of(report), undefined, context).outcome).toBe("fail");
+    const { independentVerification: _review, ...candidate } = report;
+    expect(validateGateReportCandidate(candidate, candidateEvidence).ok).toBe(false);
+    expect(() => verifyLegEvidence(report as never, bundle, candidateEvidence.gate3Artifacts.verifiers,
+      issuanceOf, inventory, runner, candidateEvidence.provisioning)).toThrow();
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+  });
   test("standalone GATE-3 reads a detached artifact and rejects a recording body under a production reference", () => {
     const { report, context } = standaloneFixture();
     const legs = gate3Of(report);
@@ -1520,15 +1565,16 @@ describe("M4 the attempt-bound probe handoff (production side → exercising sid
   // launcher's records) is driven end to end in launcher-issuance.test.ts.
   const offline = new Map<object, IssuanceView>();
   const offlineIssuanceOf: IssuanceOf = (c) => offline.get(c as object);
-  const confinement = (n: string, account = `afw-worker-${n}`, attemptChallenge: string | null = challenge) => {
+  const confinement = (n: string, account = `afw-worker-${n}`, attemptChallenge: string | null = challenge, turn = false) => {
     const assignment = { runId: `run-${n}`, attemptId: `attempt-${n}`, opId: `op-${n}` };
     const workerChallenge = `worker-challenge-${n}-${account}`;
     const receipts = { source: "os-observer", challenge: workerChallenge, configDigest: "c", sessionId: "s", profileDir: "p", loadedComponents: [], probe: {}, harness: {} };
-    const spawn = { workerId: account, account, principal: account, assignment, challenge: workerChallenge, route: "stream", osEnforced: true, jobObject: "j", breakaway: "disabled", writableRoots: [], egress: { mode: "default-deny", allow: [] } };
+    const asked = turn ? { harnessTurnRequested: true as const } : {};
+    const spawn = { workerId: account, account, principal: account, assignment, challenge: workerChallenge, route: "stream", osEnforced: true, jobObject: "j", breakaway: "disabled", writableRoots: [], egress: { mode: "default-deny", allow: [] }, ...asked };
     const c = { established: true, boundary: {}, profile: {}, fenceSource: {}, identity: { workerId: account, account, principal: account, isolation: "low-privilege-account", profileDir: "p" }, receipts, spawn };
     const issuance = { launcherRevision: "afw-os-launcher/2", assignment, stepId: "s", route: "stream",
       account, principal: account, attemptChallenge, workerChallenge, configurationDigest: bootstrapConfigDigest(spawn as never), bootstrapDigest: evidenceDigest(receipts), controlObservationDigest: null, executableRevision: "x",
-      worktree: `worktrees/${n}`, brokerEndpoint: `127.0.0.1:70${n === "a" ? 1 : 2}`, grant: "workspace-write", grantDigest: `g-${n}` };
+      worktree: `worktrees/${n}`, brokerEndpoint: `127.0.0.1:70${n === "a" ? 1 : 2}`, grant: "workspace-write", grantDigest: `g-${n}`, ...asked };
     offline.set(c, { issuance: issuance as never, issuanceDigest: evidenceDigest(issuance) });
     return c as never;
   };
@@ -1572,6 +1618,20 @@ describe("M4 the attempt-bound probe handoff (production side → exercising sid
       .toThrow("at its attempt request's revision");
     expect(() => probeSessionFromAttempt(attemptOf(), { revision, liveSpend: false, signal: new AbortController().signal, daemon: {} as never, receiptId: (a) => a }))
       .toThrow("needs a verified production attempt");
+  });
+  test("Round 29 the handoff accepts a turn request only on the report worker's issued descriptor", () => {
+    const asks = { ...request, harnessTurn: "request" as const };
+    for (const [probeRequest, first, second, verified] of [
+      [request, true, false, false], [request, false, true, false], [asks, false, false, false],
+      [asks, false, true, false], [asks, true, true, false], [asks, true, false, true],
+    ] as const) {
+      const workers = [worker("a", { confinement: confinement("a", undefined, undefined, first) }),
+        worker("b", { confinement: confinement("b", undefined, undefined, second) })] as const;
+      const attempt = attemptOf({ request: probeRequest, workers }, false, true);
+      const verdict = verifyProbeAttempt(probeRequest, { opened: true, attempt }, offlineIssuanceOf);
+      expect(verdict.verified).toBe(verified);
+      if (!verdict.verified) expect(verdict.reason).toContain("report worker");
+    }
   });
   test("a missing or mismatched handoff FAILS (never unsupported)", () => {
     const failed = (outcome: Parameters<typeof verifyProbeAttempt>[1], reason: string, req = request) => {

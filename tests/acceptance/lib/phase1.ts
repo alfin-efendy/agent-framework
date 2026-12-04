@@ -393,6 +393,17 @@ export function normalizeLeg(leg: Phase1Leg, declaration?: ProvisioningDeclarati
   return { name: leg.name, kind: "real", outcome: "unsupported", reason: leg.reason?.trim() || formatPrerequisiteReason(ids), prerequisites: ids };
 }
 
+function normalizeGateLeg(leg: Phase1Leg, declaration?: ProvisioningDeclaration, verifiedGate3?: Gate3EvidenceContext): Phase1Leg {
+  if (leg.outcome === "unsupported" && verifiedGate3) {
+    const problem = gate3TurnWithholdingError(leg.name, leg.prerequisites ?? [], verifiedGate3);
+    if (problem) return failLeg(leg.name, leg.kind, problem);
+    if (declaration && gate3TurnSpendWithheld(leg.name, verifiedGate3)) {
+      declaration = { ...declaration, items: declaration.items.filter(item => item !== "operator.live-spend-consent") };
+    }
+  }
+  return normalizeLeg(leg, declaration);
+}
+
 function summarize(legs: readonly Phase1Leg[]): string | undefined {
   const failed = legs.filter((l) => l.outcome === "fail");
   if (failed.length > 0) return `failed leg(s): ${failed.map((l) => `${l.name} (${l.reason ?? "failed"})`).join("; ")}`;
@@ -444,13 +455,8 @@ export function aggregatePhase1(
   const missing = snapshot ? new Set<string>(detectedMissing(snapshot)) : undefined;
   for (const leg of legs) {
     const operator = verified?.snapshot.declaration ?? declaration;
-    const capped = id === "GATE-3" && verified && evidenceContext && gate3TurnSpendWithheld(leg.name, evidenceContext);
-    const turnProblem = id === "GATE-3" && verified && evidenceContext && leg.outcome === "unsupported"
-      ? gate3TurnWithholdingError(leg.name, leg.prerequisites ?? [], evidenceContext) : undefined;
-    let normalized = turnProblem ? failLeg(leg.name, leg.kind, turnProblem) :
-      normalizeLeg(leg, capped && operator
-        ? { ...operator, items: operator.items.filter(item => item !== "operator.live-spend-consent") }
-        : operator);
+    const capped = verified && gate3TurnSpendWithheld(leg.name, verified.context);
+    let normalized = normalizeGateLeg(leg, operator, verified?.context);
     if (leg.name.startsWith("inventory-conformance:")) {
       normalized = failLeg(leg.name, leg.kind, "the inventory conformance binding belongs in inventoryConformanceDigest");
     }
@@ -981,6 +987,15 @@ export interface LegProvider {
  */
 export async function collectLegs(gate: Phase1GateId, providers: readonly LegProvider[], ctx: Phase1Context): Promise<Phase1Leg[]> {
   const legs: Phase1Leg[] = [];
+  let verifiedGate3: Gate3EvidenceContext | undefined;
+  if (gate === "GATE-3" && ctx.gate2) {
+    // The evaluator has already bound its independently verified plan to this context.
+    const { gate3Plan } = await import("../gate3/plan.ts");
+    const plan = gate3Plan(ctx);
+    const verified = plan.verified && gate3Verified.get(plan.context);
+    if (verified && verified !== "invalid" && verified.context.revision === ctx.revision &&
+        canonicalJson(verified.snapshot) === canonicalJson(plan.snapshot)) verifiedGate3 = verified.context;
+  }
   for (const provider of providers.filter((p) => p.gate === gate)) {
     const fallbackName = LEG_NAME.test(provider.name) ? provider.name.replace(/[:/]+$/, "") || "provider" : "provider";
     let yielded: readonly Phase1Leg[];
@@ -1000,7 +1015,7 @@ export async function collectLegs(gate: Phase1GateId, providers: readonly LegPro
         legs.push(failLeg(leg.name, provider.kind, `a ${leg.kind} leg came from a ${provider.kind} provider`));
         continue;
       }
-      const normalized = normalizeLeg(leg, ctx.declaration);
+      const normalized = normalizeGateLeg(leg, ctx.declaration, verifiedGate3);
       legs.push(normalized.reason ? { ...normalized, reason: redactWorkRoot(normalized.reason, ctx.workRoot) } : normalized);
     }
   }

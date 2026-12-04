@@ -198,6 +198,10 @@ imageMatches: true
 inJob: true
 turn?: HarnessTurnEvidence
 turnOutcome?: HarnessTurnOutcome
+/**
+ * @minItems 1
+ */
+turnActions?: [("T1" | "T2" | "T3" | "T4" | "T5" | "T6"), ...(("T1" | "T2" | "T3" | "T4" | "T5" | "T6"))[]]
 turnPrerequisite?: "probe.harness-turn"
 }
 export interface HarnessTurnEvidence {

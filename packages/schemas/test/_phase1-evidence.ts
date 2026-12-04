@@ -63,7 +63,7 @@ interface Genuine { probe: ProbeReport; record: Report; issuances: Map<string, L
 export function genuinePair(
   driver: string, route: string, harness: string, mutate?: (probe: Report, record: Report) => void, subjectOverrides?: Partial<ProbeReport["subject"]>,
   issuanceChange?: { readonly change: (issued: LaunchIssuanceRecord) => LaunchIssuanceRecord; readonly rebindConfiguration?: boolean },
-  staged?: true | HarnessTurnOutcome,
+  staged?: true | HarnessTurnOutcome, turnActions?: readonly string[],
 ): Genuine {
   const revision = "r1";
   const subject = { ...probeGood.subject, driver, harness, mode: route, adapterVersion: "1.0.0",
@@ -86,6 +86,7 @@ export function genuinePair(
     if (staged !== true) harnessStage.turnOutcome = staged;
     boundary.limitation = PROBE_PROGRAM_BOUNDARY_LIMITATION;
   }
+  if (turnActions !== undefined) harnessStage.turnActions = turnActions;
   probe.bootstrap.harnessStage = harnessStage;
   boundary.harnessStage = harnessStage;
   const controlObservationDigest = controlObservationDigestOf(controlObservationOf(probe.bootstrap, probe.receipts));
@@ -177,7 +178,8 @@ export const fixtureInstallRun = (digest: string) =>
 
 export function fullBundle(options: { mutate?: Record<string, (probe: Report, record: Report) => void>;
   subjects?: Record<string, Partial<ProbeReport["subject"]>>; failed?: string[]; allRoutes?: boolean; base?: Report;
-  issuanceChange?: Parameters<typeof genuinePair>[5]; staged?: true | readonly string[]; turnOutcome?: HarnessTurnOutcome } = {}) {
+  issuanceChange?: Parameters<typeof genuinePair>[5]; staged?: true | readonly string[]; turnOutcome?: HarnessTurnOutcome;
+  turnActions?: readonly string[] } = {}) {
   const report = clone(options.base ?? PASS);
   const probeReports: ProbeReport[] = [];
   const records: Report[] = [];
@@ -201,7 +203,8 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
       } else {
         const staged = options.staged === true || options.staged?.includes(`${id}/${row.route}`);
         const pair = genuinePair(id, row.route, row.subject.harness, options.mutate?.[id],
-          options.subjects?.[`${id}/${row.route}`] ?? options.subjects?.[id], options.issuanceChange, staged ? options.turnOutcome ?? true : undefined);
+          options.subjects?.[`${id}/${row.route}`] ?? options.subjects?.[id], options.issuanceChange,
+          staged ? options.turnOutcome ?? true : undefined, staged ? options.turnActions : undefined);
         probe = pair.probe;
         records.push(pair.record);
         for (const [digest, issuance] of pair.issuances) issuances.set(digest, issuance);

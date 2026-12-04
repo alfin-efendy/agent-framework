@@ -178,6 +178,16 @@ export function isHarnessTurnOutcome(value: unknown): value is HarnessTurnOutcom
   return (state === "not-requested" || state === "unavailable") && isProvisioningItemId(detail) && !isGate3DerivedPrerequisite(detail);
 }
 
+const HARNESS_TURN_ACTION_IDS = ["T1", "T2", "T3", "T4", "T5", "T6"] as const;
+export type HarnessTurnActionId = typeof HARNESS_TURN_ACTION_IDS[number];
+
+/** Action details belong only to an incomplete or not-attempted turn. Preserve their observed order. */
+export function isHarnessTurnActionList(actions: unknown, outcome: unknown): actions is [HarnessTurnActionId, ...HarnessTurnActionId[]] {
+  return (outcome === "failed:harness-turn-not-attempted" || outcome === "failed:harness-turn-incomplete") &&
+    Array.isArray(actions) && actions.length > 0 && actions.length <= HARNESS_TURN_ACTION_IDS.length &&
+    new Set(actions).size === actions.length && Array.from(actions).every(id => HARNESS_TURN_ACTION_IDS.some(action => id === action));
+}
+
 /** These observed failures disqualify the entire route, including its probe-program result. */
 export function disqualifiesHarnessTurnRoute(outcome: HarnessTurnOutcome): boolean {
   return outcome === "failed:harness-turn-leak" || outcome === "failed:harness-turn-unattributed" ||
@@ -1381,16 +1391,19 @@ const TURN_SPEND_UNAVAILABLE = "unavailable:operator.live-spend-consent";
 
 /** The cap is per-run. A sealed policy refusal can withhold a turn even with consent detected. */
 export function gate3TurnSpendWithheld(legName: string, context: Gate3EvidenceContext): boolean {
-  return turnOutcomeSelection(legName, context)?.spendWithheld === true;
+  return context.detection?.get("operator.live-spend-consent") === true &&
+    turnOutcomeSelection(legName, context)?.spendWithheld === true;
 }
 
+/** Prefer a selection that provisioning can unlock, then one with an actionable item alongside a route condition.
+ * Within each class keep the fewest items. Route conditions never appear as prerequisites. */
 function turnOutcomeSelection(legName: string, context: Gate3EvidenceContext):
   { readonly items: readonly ProvisioningItemId[]; readonly spendWithheld: boolean } | undefined {
   if (!requiresHarnessTurn(legName) || selectionAvailable(legName, gate3SelectionOf(context))) return undefined;
   const itemsFor = (route: Gate3ExercisedRoute): ProvisioningItemId[] | undefined => {
     if (route.harnessWorkerDenials === true) return [];
     const outcome = route.turnOutcome;
-    if (!outcome || outcome.startsWith("failed:")) return undefined;
+    if (!isHarnessTurnOutcome(outcome) || outcome.startsWith("failed:")) return undefined;
     const item = outcome.slice(outcome.indexOf(":") + 1);
     if (!isProvisioningItemId(item)) return [];
     if (!isApplicablePrerequisite("GATE-2", "probe:" + route.route, item,
@@ -1398,10 +1411,14 @@ function turnOutcomeSelection(legName: string, context: Gate3EvidenceContext):
     return context.detection?.get(item) === false || outcome === TURN_SPEND_UNAVAILABLE ? [item] : undefined;
   };
   let best: ReturnType<typeof turnOutcomeSelection>;
+  let bestRank = Infinity;
   for (const selection of turnSelections(legName, context, route => itemsFor(route) !== undefined)) {
     const items = canonicalPrerequisites(selection.flatMap(route => itemsFor(route)!));
-    if (best === undefined || items.length < best.items.length) {
+    const hasCondition = selection.some(route => route.harnessWorkerDenials !== true && itemsFor(route)!.length === 0);
+    const rank = !hasCondition ? 0 : items.length > 0 ? 1 : 2;
+    if (best === undefined || rank < bestRank || (rank === bestRank && items.length < best.items.length)) {
       best = { items, spendWithheld: selection.some(route => route.turnOutcome === TURN_SPEND_UNAVAILABLE) };
+      bestRank = rank;
     }
   }
   return best;
@@ -1707,6 +1724,8 @@ export interface BrokerToolCallRecord {
 }
 
 export interface LaunchIssuanceRecord {
+  /** This establishment was asked to witness one harness turn before issuance. */
+  readonly harnessTurnRequested?: true;
   /** A protected launcher attachment captured from the issued broker's observer. */
   readonly brokerTools?: readonly BrokerToolCallRecord[];
   /** Absent on historical records. Only an independently inspected token is native evidence. */

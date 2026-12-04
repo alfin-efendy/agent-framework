@@ -24,12 +24,12 @@ import { bindLauncherCrossRunObservations, bindLauncherGitAdminObservations, con
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
   crossRunControlDigest, crossRunDenialDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest, probeCrossRunControlDenial, runStoreEntryDigest, TRUSTED_CROSS_RUN_FORMAT,
   type CrossRunTrustedObservation, type CrossRunWorker,
-  type ConfinedBootstrapRunner, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
+  type ConfinedBootstrapRunner, type TrustedBootstrapObservation, type TrustedHarnessExercise, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
 import { harnessName, harnessTurnArgvDigest, harnessTurnOf, routeArgvDigest, routeExerciseOf, standInTurnExercise } from "../src/boundary/route-exercise.ts";
 import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { FILE_ACCESS } from "../src/boundary/windows/win-api.ts";
 import { RunRegistry, registryRoot, runRegistryEntryPath } from "../src/contracts/run-registry.ts";
-import { WorkerBroker, type BrokeredMount, type BrokeredToolDescriptor, type BrokerRefusalObserver } from "../src/contracts/broker.ts";
+import { WorkerBroker, type BrokeredMount, type BrokeredToolDescriptor, type BrokerRefusalObserver, type BrokerToolObserver } from "../src/contracts/broker.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
 import type { DriverContext } from "../src/drivers/types.ts";
 import { CodexExecDriver } from "../src/drivers/codex-exec.ts";
@@ -416,7 +416,8 @@ function witnessedTurn(baseline: Awaited<ReturnType<typeof bootstrapRunner.runCo
     audit: { eventId: operation === "egress" ? 5157 as const : 4656 as const, subjectSid: d.principal,
       recordId: String(index), timeCreated: time, accessMaskOrFilter: "1", digest: sha(operation) },
   });
-  const { limitation: _limitation, turnPrerequisite: _prerequisite, ...process } = harness.harness!;
+  const weaker = harness.harness as TrustedHarnessExercise & { readonly turnActions?: unknown };
+  const { limitation: _limitation, turnPrerequisite: _prerequisite, turnOutcome: _outcome, turnActions: _actions, ...process } = weaker;
   const record = {
     ...process, kind: "harness-turn" as const, denialPerformer: "harness-worker" as const,
     exercise: turn.id, argvDigest: harnessTurnArgvDigest(turn), channel: turn.channel, denialProcessId: child,
@@ -439,6 +440,24 @@ function witnessedTurn(baseline: Awaited<ReturnType<typeof bootstrapRunner.runCo
   const trusted = { ...baseline.trusted, stages: { probe, harness: { ...harness, pid: root, harness: record,
     hook: { ...harness.hook, target: hookTarget }, executor: { ...harness.executor, newTarget } } } };
   return { ...baseline, trusted, probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness") };
+}
+
+const turnToolName = "fixture_turn_probe";
+function turnFixture<T extends ReturnType<typeof launchFixture>>(fixture: T) {
+  const scope = { workerId: fixture.workerId, stepId: fixture.stepId, runId: fixture.assignment.runId,
+    attemptId: fixture.assignment.attemptId, grant: fixture.config.grant };
+  let observer!: BrokerToolObserver;
+  fixture.broker.close();
+  // The fixture authenticates its local test call without opening any harness transport.
+  const endpoint = new PerWorkerBrokerEndpoint<string>({ authority: scope, callbacks: ["result-tool"],
+    observeRefusals: reader => { observer = reader; } }, () => scope);
+  const tool = (name = turnToolName): BrokeredToolDescriptor => ({ name, kind: "result-tool", scope, inputSchema: {}, invoke: () => "admitted" });
+  const call = (name = turnToolName) => endpoint.broker.invoke("fixture", name, null);
+  const request = { ...fixture, broker: endpoint, config: { ...fixture.config, brokerEndpoint: endpoint.endpoint }, harnessTurn: "request" as const };
+  return { request, endpoint, observer, tool, call, async admit(mount: Parameters<ConfinedBootstrapRunner["runConfinedBootstrap"]>[4]) {
+    await mount!(tool());
+    await call();
+  } };
 }
 const process_: ConfinedProcess = { stdout: (async function* () {})(), stdin: { async write() {}, async end() {} }, exited: Promise.resolve(0), async cancel() {} };
 
@@ -623,8 +642,9 @@ describe("launcher issuance regressions", () => {
 
   windowsTest.each(["released grant", "unknown grant", "extra inherited allow"] as const)(
     "RR15-02 refuses a census peer with %s beyond the measured sample", async variant => {
+      const [issuer, measured] = nativeFixtureAccounts(2);
       const runRegistryWorkRoot = freshDir("issuance-unsampled-peer");
-      const firstLauncher = launcherOf(1);
+      const firstLauncher = launcherOf(1, { fixtureAccounts: [issuer!] });
       const first = await firstLauncher.establish({ ...fixtureOf(), runRegistryWorkRoot });
       if (!first.established) throw new Error(first.reason);
       const root = first.spawn.registryDirectory;
@@ -632,7 +652,7 @@ describe("launcher issuance regressions", () => {
       const retained = path.join(root, first.spawn.assignment.runId);
       const sample = path.join(root, "aaa-inert");
       mkdirSync(sample);
-      const launcher = launcherOf(1, { measure(facts, targets) {
+      const launcher = launcherOf(1, { fixtureAccounts: [measured!], measure(facts, targets) {
         expect(targets.peerDirectory).toBe(sample);
         const actor = String(facts.principal);
         const supervisor = windowsApi().currentUserSid();
@@ -737,8 +757,9 @@ describe("launcher issuance regressions", () => {
     });
 
   windowsTest.each(["unresolvable", "group"] as const)("XC18-m2 refuses a durable peer record naming an %s account", async variant => {
+    const [issuing, measuring] = nativeFixtureAccounts(2);
     const runRegistryWorkRoot = freshDir("issuance-peer-account");
-    const issuer = launcherOf(1);
+    const issuer = launcherOf(1, { fixtureAccounts: [issuing!] });
     const peer = await issuer.establish({ ...fixtureOf(), runRegistryWorkRoot });
     if (!peer.established) throw new Error(peer.reason);
     const { issuance } = launcherIssuanceOf(peer)!;
@@ -754,7 +775,7 @@ describe("launcher issuance regressions", () => {
     writeFileSync(file, JSON.stringify(forged), { flag: "wx" });
     writeFileSync(reference, digest);
     try {
-      const bad = await launcherOf(1).establish({ ...fixtureOf(), runRegistryWorkRoot });
+      const bad = await launcherOf(1, { fixtureAccounts: [measuring!] }).establish({ ...fixtureOf(), runRegistryWorkRoot });
       expect(bad).toMatchObject({ established: false, reason: expect.stringContaining(
         variant === "group" ? "principal is not the resolved user account" : "account does not resolve"),
       });
@@ -796,6 +817,7 @@ describe("launcher issuance regressions", () => {
   // The round-20 measurement was 12.28 s across both rows. The loaded round-23 rows took 5.91 and 4.10 s.
   // The 45 s budget covers both measurements and Bun's 5 s default.
   windowsTest.each([true, false])("two launcher processes serialize the same protected registry (shared directory %s)", async shared => {
+    nativeFixtureAccounts(2, 0); // Refuse a shortage before starting any child fixture.
     const root = freshDir("issuance-process-lock");
     mkdirSync(path.join(root, "race"));
     const child = (label: string) => Bun.spawn([process.execPath, "test", import.meta.path, "--timeout", "30000",
@@ -872,8 +894,9 @@ describe("launcher issuance regressions", () => {
   });
   windowsTest.each([...peerGrantLayouts.map(([name]) => name), "missing issuance", "replaced directory"] as const)(
     "XC16-m1 issuance and dispatch refuse a peer with %s", async name => {
+      const [issuing, measuringAccount] = nativeFixtureAccounts(2);
       const runRegistryWorkRoot = freshDir("issuance-peer-owner");
-      const peerLauncher = launcherOf(1);
+      const peerLauncher = launcherOf(1, { fixtureAccounts: [issuing!] });
       const peer = await peerLauncher.establish({ ...fixtureOf(), runRegistryWorkRoot });
       if (!peer.established) throw new Error(peer.reason);
       const directory = path.join(peer.spawn.registryDirectory, peer.spawn.assignment.runId);
@@ -896,7 +919,7 @@ describe("launcher issuance regressions", () => {
         }
       };
       let duringIssuance = true;
-      const launcher = launcherOf(1, { measure(facts) {
+      const launcher = launcherOf(1, { fixtureAccounts: [measuringAccount!], measure(facts) {
         measuring = String(facts.principal);
         if (duringIssuance && name !== "replaced directory") tamper();
         return facts;
@@ -1743,12 +1766,13 @@ describe("launcher issuance regressions", () => {
   windowsTest.each(["released with deleted account", "released with absent record", "released with unheld lease file", "recreated without a grant",
     "live without a grant", "live with deleted account"] as const)(
     "the registry census classifies a peer %s before resolving its old record", async scenario => {
+      const [issuing, measuring] = nativeFixtureAccounts(2);
       const scope = freshDir("retired-peer");
       const accountApi = windowsApi();
       let removed: string | undefined;
       const lookup = { lookupAccount(account: string) { return account === removed ? undefined : accountApi.lookupAccount(account); } };
-      const earlier = launcherOf(1, { windowsApi: lookup });
-      const launcher = launcherOf(1, { windowsApi: lookup });
+      const earlier = launcherOf(1, { fixtureAccounts: [issuing!], windowsApi: lookup });
+      const launcher = launcherOf(1, { fixtureAccounts: [measuring!], windowsApi: lookup });
       const old = await earlier.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
       if (!old.established) throw new Error(old.reason);
       const oldIdentity = launcherIssuanceOf(old)!.issuance.runDirectoryIdentity;
@@ -2072,15 +2096,17 @@ describe("launcher issuance regressions", () => {
   });
 
   test("Round D the launcher seals a registered v2 turn with descendant denials", async () => {
+    const fixture = turnFixture(fixtureOf());
     const launcher = launcherOf(1, {
       runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+        await fixture.admit(args[4]);
         const raw = witnessedTurn(await bootstrapRunner.runConfinedBootstrap(...args), args[0]);
         expect(controlObservationOfHarnessTurn(raw.trusted, args[0])).toEqual(raw.controlObservation);
         return raw;
       } },
       verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap,
     });
-    const outcome = await launcher.establish(fixtureOf());
+    const outcome = await launcher.establish(fixture.request);
     if (!outcome.established) throw new Error(outcome.reason);
     expect(outcome.receipts.harnessStage).toMatchObject({
       kind: "harness-turn", denialPerformer: "harness-worker", transcriptDigest: sha("witnessed turn transcript"),
@@ -2089,9 +2115,81 @@ describe("launcher issuance regressions", () => {
     expect(outcome.receipts.harnessStage?.turn?.denialsDigest).toBe(evidenceDigest(
       (outcome.receipts.trusted!.stages.harness.harness as VerifiedHarnessTurnBootstrap["trusted"]["stages"]["harness"]["harness"]).denials));
     expect(outcome.receipts.controlObservation?.controls.harnessWrite.target).toBe("readonly/outside.txt");
-    expect(launcherIssuanceOf(outcome)?.issuance.controlObservationDigest).toBe(controlObservationDigestOf(outcome.receipts.controlObservation!));
+    const { issuance } = launcherIssuanceOf(outcome)!;
+    expect(issuance.controlObservationDigest).toBe(controlObservationDigestOf(outcome.receipts.controlObservation!));
+    expect(outcome.spawn.harnessTurnRequested).toBe(true);
+    expect(issuance.harnessTurnRequested).toBe(true);
+    const { harnessTurnRequested: _asked, ...ordinary } = outcome.spawn;
+    expect(issuance.configurationDigest).toBe(bootstrapConfigDigest(outcome.spawn));
+    expect(issuance.configurationDigest).not.toBe(bootstrapConfigDigest(ordinary));
+    expect(workflow.deriveSealedHarnessStage(outcome.receipts.trusted!, issuance)).toEqual(outcome.receipts.harnessStage!);
+    expect(() => workflow.deriveSealedHarnessStage(outcome.receipts.trusted!, {})).toThrow("was not requested");
     expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
   });
+
+  test.each(["plain", "turn", "summary", "outcome", "unanswered"] as const)("Round 29 launcher requires an explicit and answered turn request (%s)", async variant => {
+    const fixture = turnFixture(fixtureOf());
+    const { harnessTurn: ask, ...ordinary } = fixture.request;
+    const requested = variant === "unanswered";
+    const launcher = launcherOf(1, {
+      runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+        const raw = await bootstrapRunner.runConfinedBootstrap(...args);
+        if (variant === "plain") {
+          expect(args[4]).toBeUndefined();
+          expect(Object.hasOwn(args[0], "harnessTurnRequested")).toBe(false);
+        }
+        if (variant === "turn") return witnessedTurn(raw, args[0]);
+        if (variant === "summary") return { ...raw, harnessStage: { turn: {} } };
+        if (variant === "outcome") Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome: "failed:harness-turn-incomplete" });
+        return raw;
+      } },
+      verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap,
+    });
+    const result = await launcher.establish(requested ? { ...ordinary, harnessTurn: ask } : ordinary);
+    if (variant !== "plain") {
+      expect(result).toMatchObject({ established: false, reason: expect.stringContaining(requested ? "harness-turn request was not answered" : "harness turn was not requested") });
+    } else {
+      if (!result.established) throw new Error(result.reason);
+      expect(Object.hasOwn(launcherIssuanceOf(result)!.issuance, "harnessTurnRequested")).toBe(false);
+      expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
+    }
+  });
+
+  test.each(["zero", "two", "other tool", "wrong name", "same name outside mount", "probe member", "probe denier"] as const)(
+    "Round 29 refuses invalid turn controls before issuance (%s)", async variant => {
+      const fixture = turnFixture(fixtureOf());
+      const launcher = launcherOf(1, { runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+        if (variant === "same name outside mount") {
+          await (await args[4]!(fixture.tool())).unmount();
+          const outside = await fixture.endpoint.broker.mount(fixture.tool());
+          await fixture.call();
+          await outside.unmount();
+        } else if (variant === "zero") await args[4]!(fixture.tool());
+        else await fixture.admit(args[4]);
+        if (variant === "two") await fixture.call();
+        if (variant === "other tool") {
+          const mount = await fixture.endpoint.broker.mount(fixture.tool("other-tool"));
+          await fixture.call("other-tool");
+          await mount.unmount();
+        }
+        const raw = witnessedTurn(await bootstrapRunner.runConfinedBootstrap(...args), args[0]);
+        const { probe, harness } = raw.trusted.stages;
+        if (variant === "wrong name") harness.harness.controls.broker.toolName = "never-mounted";
+        if (variant === "probe member") {
+          harness.harness.job.members.push({ ...harness.harness.job.members[1]!, pid: probe.pid });
+        }
+        if (variant === "probe denier") {
+          harness.harness.job.members[1]!.pid = harness.harness.denialProcessId = probe.pid;
+          for (const denial of harness.harness.denials) {
+            denial.processId = probe.pid;
+            denial.chain[0] = probe.pid;
+          }
+        }
+        return raw;
+      } }, verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap });
+      const result = await launcher.establish(fixture.request);
+      expect(result).toMatchObject({ established: false, reason: expect.stringContaining(variant.startsWith("probe") ? "probe program's process" : "exactly one admitted bootstrap broker call") });
+    });
 
   test("Round D the bootstrap mount uses the leased broker and expires before issuance", async () => {
     const fixture = fixtureOf();
@@ -2111,9 +2209,11 @@ describe("launcher issuance regressions", () => {
       await expect(mount!({ ...mountedTool, scope: { ...owner, attemptId: "another-attempt" } })).rejects.toThrow("Broker mount denied");
       expect((await mount!(mountedTool)).endpoint).toBe(endpoint.endpoint);
       await expect(broker.invoke("fixture", mountedTool.name, null)).resolves.toBe("admitted");
-      return bootstrapRunner.runConfinedBootstrap(d, config, digest, open, mount);
+      const raw = await bootstrapRunner.runConfinedBootstrap(d, config, digest, open, mount);
+      Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome: "failed:harness-turn-incomplete" });
+      return raw;
     } } });
-    const outcome = await launcher.establish({ ...fixture, broker: endpoint, config: { ...fixture.config, brokerEndpoint: endpoint.endpoint } });
+    const outcome = await launcher.establish({ ...fixture, harnessTurn: "request", broker: endpoint, config: { ...fixture.config, brokerEndpoint: endpoint.endpoint } });
     if (!outcome.established) throw new Error(outcome.reason);
     expect(calls?.()).toEqual([{ toolName: mountedTool.name, admittedCalls: 1 }]);
     await expect(broker.invoke("fixture", mountedTool.name, null)).rejects.toThrow("Broker invocation denied");
@@ -2121,23 +2221,51 @@ describe("launcher issuance regressions", () => {
     expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
   });
 
+  test("Round 29 a bootstrap admission contributes zero worker calls even after a same-name remount", async () => {
+    const fixture = turnFixture(fixtureOf());
+    const launcher = launcherOf(1, { cancellable: true, runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+      await fixture.admit(args[4]);
+      return witnessedTurn(await bootstrapRunner.runConfinedBootstrap(...args), args[0]);
+    } }, verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap });
+    const worker = await launcher.establish(fixture.request);
+    if (!worker.established) throw new Error(worker.reason);
+    const child = await dispatchFixture(launcher, worker.spawn);
+    try {
+      expect(launcher.recordBrokerToolCalls(worker, fixture.observer)).toEqual([]);
+      const remount = await fixture.endpoint.broker.mount(fixture.tool());
+      await fixture.call();
+      await remount.unmount();
+      expect(launcher.recordBrokerToolCalls(worker, fixture.observer)).toEqual([{ toolName: turnToolName, admittedCalls: 1 }]);
+    } finally {
+      await child.cancel();
+      expect(await worker.fenceSource.observe(worker.spawn.assignment)).toMatchObject({ observation: "terminated" });
+    }
+  });
+
   test.each([
-    ["failed:harness-turn-incomplete", undefined],
-    ["failed:harness-turn-leak", "disqualifies the route"],
-    ["unavailable:invented-condition", "unknown harness-turn outcome"],
-  ] as const)("Round D launcher sealing handles the weaker stage outcome %s", async (turnOutcome, refusal) => {
+    ["failed:harness-turn-incomplete", ["T6", "T1"], undefined],
+    ["failed:harness-turn-not-attempted", ["T2"], undefined],
+    ["failed:harness-turn-leak", undefined, "disqualifies the route"],
+    ["unavailable:invented-condition", undefined, "unknown harness-turn outcome"],
+    [{ state: "unavailable", item: "os.denial-audit" }, undefined, "unknown harness-turn outcome"],
+    ["failed:harness-turn-incomplete", ["T1", "T1"], "turn actions"],
+    ["failed:harness-turn-incomplete", ["T7"], "turn actions"],
+    ["failed:harness-turn-incomplete", [], "turn actions"],
+    ["unavailable:os.denial-audit", ["T1"], "turn actions"],
+  ] as const)("Round D launcher sealing handles the weaker stage outcome %p and actions %p", async (turnOutcome, turnActions, refusal) => {
     const launcher = launcherOf(1, { runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
       const raw = await bootstrapRunner.runConfinedBootstrap(...args);
-      Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome });
+      Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome, ...(turnActions && { turnActions }) });
       return raw;
     } } });
-    const result = await launcher.establish(fixtureOf());
+    const result = await launcher.establish({ ...fixtureOf(), harnessTurn: "request" });
     if (refusal) {
       expect(result).toMatchObject({ established: false, reason: expect.stringContaining(refusal) });
       return;
     }
     if (!result.established) throw new Error(result.reason);
-    expect(result.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome, turnPrerequisite: "probe.harness-turn" });
+    expect(result.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome, turnActions, turnPrerequisite: "probe.harness-turn" });
+    expect(workflow.deriveSealedHarnessStage(result.receipts.trusted!, launcherIssuanceOf(result)!.issuance)).toEqual(result.receipts.harnessStage!);
     expect(result.receipts.harnessStage?.turn).toBeUndefined();
     expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
   });
@@ -2190,7 +2318,8 @@ describe("launcher issuance regressions", () => {
         },
       }),
     });
-    const fixture = { ...fixtureOf(), ...(substitution === "unregistered turn" && { route: standInTurnExercise("stdio-jsonl").route }) };
+    const fixture = { ...fixtureOf(), harnessTurn: "request" as const,
+      ...(substitution === "unregistered turn" && { route: standInTurnExercise("stdio-jsonl").route }) };
     const previous = new Set(issuanceFiles());
     expect(await launcher.establish(fixture)).toMatchObject({ established: false, reason: expect.stringContaining(reason) });
     expectNoDurableIssuance(fixture, previous);
@@ -2202,6 +2331,7 @@ describe("launcher issuance regressions", () => {
         const collision = substitution === "inherited name collision";
         const fixture = { ...fixtureOf(), inherited: collision
           ? { plugins: ["afw-probe", "bun"], hooks: ["afw-hook:deny-outside-worktree"] } : { plugins: ["outside-profile"] } };
+        const turn = branch === "harness-turn" ? turnFixture(fixture) : undefined;
         const launcher = launcherOf(1, {
           runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
             const baseline = await bootstrapRunner.runConfinedBootstrap(...args);
@@ -2212,12 +2342,13 @@ describe("launcher issuance regressions", () => {
             if (substitution === "extra component") loadedComponents.push({ name: "outside-profile", revision: "1.0.0" });
             if (substitution === "duplicate component") loadedComponents.push({ ...loadedComponents[0]! });
             if (branch === "protocol-handshake") return baseline;
+            await turn!.admit(args[4]);
             return witnessedTurn(baseline, args[0]);
           } },
           verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap,
         });
         const previous = new Set(issuanceFiles());
-        const outcome = await launcher.establish(fixture);
+        const outcome = await launcher.establish(turn ? { ...turn.request, inherited: fixture.inherited } : fixture);
         if (substitution !== "full set") {
           const reason = collision ? "Inherited configuration overlaps a framework bootstrap component"
             : "Launcher issuance requires the expected loaded component set";
@@ -2241,7 +2372,7 @@ describe("launcher issuance regressions", () => {
     ["unrelated control observation", "control observation is not derived"],
     ["unknown loaded component", "loaded components"],
   ] as const)("XC-M1 a witnessed harness turn refuses %s before issuance", async (substitution, reason) => {
-    const fixture = fixtureOf();
+    const fixture = { ...fixtureOf(), harnessTurn: "request" as const };
     const launcher = launcherOf(1, {
       runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
         const baseline = witnessedTurn(await bootstrapRunner.runConfinedBootstrap(...args), args[0]);

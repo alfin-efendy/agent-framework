@@ -109,6 +109,36 @@ test("Round D derives audit only on harness legs and distinguishes failed turns 
   }, {
     ...first, probeId: "third", model: "third", harnessWorkerDenials: true,
   }, { ...second, turnOutcome: "unavailable:no-os-executor-tool" }))).toEqual([turn]);
+  const condition = { ...second, probeId: "condition", turnOutcome: "unavailable:no-os-executor-tool" } as const;
+  const strong = { ...first, harnessWorkerDenials: true };
+  for (const name of ["writers-two-harnesses", "cross-model-live", "narrowed-grant-os-denial"]) {
+    const routes = name === "narrowed-grant-os-denial" ? [condition, second] : [strong, condition, second];
+    const selected = context(true, ...routes);
+    expect(contract.gate3SelectionPrerequisites(name, selected)).toEqual([consent, turn]);
+    expect(contract.gate3TurnSpendWithheld(name, selected)).toBe(true);
+    const detection = new Map(selected.detection);
+    detection.set(consent, false);
+    expect(contract.gate3SelectionPrerequisites(name, { ...selected, detection })).toEqual([consent, turn]);
+    expect(contract.gate3TurnSpendWithheld(name, { ...selected, detection })).toBe(false);
+  }
+});
+
+test("Round 29 turn action details are closed, distinct and confined to matching weaker failures", () => {
+  for (const [outcome, actions, accepted] of [
+    ["failed:harness-turn-not-attempted", ["T6", "T1"], true],
+    ["failed:harness-turn-incomplete", ["T2"], true],
+    ["failed:harness-turn-incomplete", [], false],
+    ["failed:harness-turn-incomplete", ["T2", "T2"], false],
+    ["failed:harness-turn-not-attempted", ["T7"], false],
+    ["unavailable:os.denial-audit", ["T1"], false],
+    [true, ["T1"], false],
+    [undefined, ["T1"], false],
+  ] as const) {
+    const pair = genuinePair("claude-cli", "stream", "claude", undefined,
+      undefined, undefined, outcome === true ? undefined : outcome ?? true, actions);
+    expect(validate("probe-report", pair.probe).ok).toBe(accepted);
+    expect(gate2ExercisedError(pair.probe, undefined, digest => pair.issuances.get(digest)) === undefined).toBe(accepted);
+  }
 });
 
 test("CONTRACT-M3 peer checkout reads validate and are required for two opted-in workers", () => {

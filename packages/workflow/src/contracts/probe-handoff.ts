@@ -41,6 +41,8 @@ export interface ProbeAttemptRequest {
   readonly challenge: string;
   /** The control actions the exercisers will run (the attempt must authorize exactly these). */
   readonly controls: readonly string[];
+  /** Forward the ask only to workers[0], the report worker and primary dispatch owner. */
+  readonly harnessTurn?: "request";
 }
 
 /** One of the attempt's two live confined workers. */
@@ -391,12 +393,16 @@ export function verifyProbeAttempt(
     if (String(a[key]).toLowerCase() === String(b[key]).toLowerCase()) return fail(`the two workers share ${key}: distinct principals and resources are required`);
   }
   const views: IssuanceView[] = [];
-  for (const worker of attempt.workers) {
+  for (const [index, worker] of attempt.workers.entries()) {
     const c = worker.confinement;
     if (!c || c.established !== true) return fail("a worker carries no established confinement");
     const view = issuanceOf(c);
     if (!view) return fail("a worker's establishment was not issued by the real launcher (or its lease was released)");
     const { issuance } = view;
+    const expectedTurn = request.harnessTurn === "request" && index === 0 ? true : undefined;
+    if (c.spawn.harnessTurnRequested !== expectedTurn || issuance.harnessTurnRequested !== expectedTurn) {
+      return fail("only the report worker may carry the attempt's requested harness turn, and it must carry it when requested");
+    }
     if (issuance.attemptChallenge !== request.challenge) return fail("a worker's issuance is not bound to this attempt's challenge");
     if (issuance.route !== request.subject.mode) return fail("a worker was issued for another launch route");
     if (issuance.launcherRevision !== attempt.launcher.revision) return fail("a worker was issued by another launcher revision");

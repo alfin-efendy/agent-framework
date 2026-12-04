@@ -28,7 +28,7 @@ export type {
   BrokerAuthority,
   BrokerAttemptCredential, BrokerRefusalLedger, BrokerRefusalObserver, BrokerToolObserver,
 } from "./broker.ts";
-export { createHarnessTurnPolicy, type HarnessTurnPolicy } from "./harness-turn-policy.ts";
+export { createHarnessTurnPolicy, HARNESS_TURN_MAXIMUM_ATTEMPTS, type HarnessTurnDetection, type HarnessTurnPolicy, type RunHarnessTurnPolicy } from "./harness-turn-policy.ts";
 
 // The journal-writer/reader seam.
 export type { GroupOutcome, JournalWriter, JournalReader, JournalEntry } from "./journal-writer.ts";
@@ -81,7 +81,7 @@ export { bindProbeAttemptDispatch, probeHandoffDigest, launcherIssuedSpawn, isVe
 export { confirmProbeDispatch, verifiesProbeConfirmation } from "./probe-handoff.ts";
 // The launcher-owned issuance check (the real launcher's records; finalize reads the durable ones).
 export { awaitLauncherCrossRunSeal, awaitLauncherGitAdminSeal, bindLauncherCrossRunObservations, bindLauncherGitAdminObservations,
-  controlObservationOfHarnessTurn, createTrustedRegistryRoot, launcherIssuanceOf, probeRunController, readLauncherControlObservation, readLauncherIssuance } from "../boundary/os-launcher.ts";
+  controlObservationOfHarnessTurn, createTrustedRegistryRoot, deriveSealedHarnessStage, launcherIssuanceOf, probeRunController, readLauncherControlObservation, readLauncherIssuance } from "../boundary/os-launcher.ts";
 export type { LauncherCrossRunControlEntry as CrossRunControlEntry } from "../boundary/os-launcher.ts";
 export type { CreationTokenHookReport, InspectCreationToken, LauncherIssuance, InstanceIssuanceView, IssuedFenceResult, GitAdminTrustedObservation, GitAdminTrialObservation, TrustedHarnessTurnExercise, TrustedProbeProgramHarnessExercise, VerifiedHarnessTurnBootstrap } from "../boundary/os-launcher.ts";
 export { observeIssuedFenceResult } from "../boundary/os-launcher.ts";
