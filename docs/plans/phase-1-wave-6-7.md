@@ -706,22 +706,76 @@ this section and a later section follows this section and raises the conflict.
    staging and parity run on Windows also runs with the native-account limit set to two; a contract pass that
    changes the launcher is run through the acceptance self-tests on Linux before it is committed; and before a
    push the hosted workflow's suite sequence is run on both hosts from a clean checkout.
-   The harness-turn round is in progress and NOT live. Landed, each verified on its own: the per-route
-   registry of turn exercises with a pinned prompt template; strict checks that can examine a turn as a turn;
-   the plugin hook's consultation record; and the boundary's observer — a job timeline, native audit readers,
-   a runner with a failure table, a verifier, and a read-only detector for the new provisioning item
-   `os.denial-audit`. Not landed: the contract pass that lets the launcher accept such a turn and hand the
-   runner a broker mount (held until every consumer has adopted its tightened evidence shapes), the
-   consumers' adoption, the integration's wiring, and the route conditions. An independent Anthropic review of
-   the landed boundary delivery returned needs-rework, and its majors are OPEN: as built, the hook leg
-   identifies the hook in a way no shipped route satisfies (the shipped targets run the hook as a plain
-   runtime process on the installed adapter, or in-process); a successful write to the hook target is not
-   classed as a leak; the observer would set an inheritable audit entry on a directory that contains worker
-   checkouts; and a failed turn does not yet prevent the weaker value from being issued, which only the held
-   contract pass closes. None of this is reachable at this HEAD: without the contract pass every turn ends
-   before any audit entry is set, the integration composes no turn, and the not-yet-live list and the runbook
-   still name the harness-turn path as missing. The fix round lands before the integration makes a turn
-   reachable.
+   The harness-turn round has landed; its integrated review is pending. It began with the per-route registry
+   of turn exercises with a pinned prompt template, strict checks that can examine a turn as a turn, the
+   plugin hook's consultation record, and the boundary's observer — a job timeline, native audit readers, a
+   runner with a failure table, a verifier, and a read-only detector for the new provisioning item
+   `os.denial-audit`. An independent Anthropic review of that delivery returned needs-rework: the hook leg
+   identified the hook in a way no shipped route satisfies, a successful write to the hook target was not
+   classed as a leak, the observer would have set an inheritable audit entry on a directory that contains
+   worker checkouts, and a failed turn did not prevent the weaker value from being issued.
+   Contract rounds 28 and 29 then let the launcher accept a witnessed turn only against the route's
+   registered turn, hand the runner a broker mount, and run a turn only for an establishment that asks for
+   one — the ask travels from the request to the descriptor, the runner and the evidence, and only GATE-2's
+   report worker asks. Every consumer adopted the tightened evidence shapes in its own commit and the
+   integration composed the turn (one policy per run, pinned settings, the native audit source). The
+   boundary's fix round answered its review: the hook leg follows how each shipped target delivers the hook
+   (a subprocess delivery is witnessed as a hook process in the job; an in-process delivery rests on the
+   hook's consultation record and claims no process); any change to an outside target is a leak; audit
+   entries are set only on objects the observer created and are restored exactly; and a failed turn
+   prevents the weaker value. The route conditions followed: a turn that the route itself cannot bring to
+   the operating system is recorded as unavailable on a named condition, only among non-passing outcomes,
+   with both sides needed and the operating-system side deciding.
+   While supplying the hook identity the integration found that no production step installs the generated
+   plugin root into a worker's fresh harness home, so no route has a hook identity. The ruling: the hook
+   rules apply only where an identity is supplied; with none the asked turn still runs and its first action,
+   a file-tool write to the hook target, is judged by the operating system — a denied access-check record
+   on that target from a job member, with the target unchanged — and is sealed as a fourth denial operation
+   (`outside-hook-write`) under the hook delivery `none` on the basis `os-denial`. It fails closed both
+   ways: with no identity, a first action that never reaches the operating system is a turn not attempted;
+   with an identity, an operating-system request on the hook target is a hook-leg failure. Contract round 31
+   made the seal say so: a sealed turn carries the hook leg as a required closed pair (`subprocess` with
+   `witnessed-hook-process`, `in-process` with `consultation-record`, `none` with `os-denial`) and its
+   ordered denial operations, the absent form is refused, and nothing reads a sealed turn as evidence that
+   a hook stopped an action unless a hook process was witnessed. The same round answered the Anthropic
+   cross-check of rounds 29 and 30, whose one major concerned the hook leg's delivery and basis between the
+   boundary's record and the sealed summary: the ask is checked on the report-level evidence paths, a
+   not-attempted or incomplete outcome carries its actions in canonical order, a route condition is
+   accepted only with its per-attempt record sealed by digest, and ranking ties break deterministically.
+   Every consumer adopted round 31 in its own commit; the GATE-3 unit's adoption fixed a defect of its own —
+   its operating-system-denial leg had required the step's own launch to carry a turn, which that step
+   never asks for, and now reads the witnessed turn from the verified GATE-2 route. Because the boundary's
+   change, the contract round and the adoptions do not pass apart, they were built as one sequence in a
+   staging worktree with the regenerated install roots as its last commit, verified once at its tip with
+   and without the native-account limit, and replayed onto the main line. The first build of the sequence
+   showed one more seam: the boundary's strict check now refuses some records before the launcher's seal
+   does, in its own words, so the self-test cases that matched the launcher's sentence accept exactly the
+   launcher's or the boundary's full sentence.
+   What the gates certify follows from that ruling and is stated wherever an operator reads (the runbook,
+   the not-yet-live list, the witness wording): the stronger execution-boundary value rests on
+   operating-system denials in a witnessed harness turn, never on the hook leg. On a runner with every
+   prerequisite and no hook identity the seven harness-dependent GATE-3 legs can pass with the hook leg
+   sealed as `none`; that certifies operating-system confinement and nothing about a hook. Whether confined
+   workers should run with the plugin's hooks installed is an open product question for the operator.
+   Three lessons from the hosted runs of this round. The hosted Windows job runs as an elevated
+   administrator whose token has the backup and restore privileges enabled, so a test in which the test
+   process stood in for the worker was not refused a read there; such tests now use a worker-only
+   restricted token, and the stand-in harness with everything it starts runs under a token without those
+   privileges, so the stand-in groups run on every native host. No test that does real work sits on the
+   default budget: a sweep gave each its own budget of at least ten times its slowest plain run and at
+   least thirty seconds, and a bound that is loosened must be shown to still fail on the defect it guards
+   (the journal's incremental-cost bound became a median comparison that is evaluated first). And after a
+   unit's pattern-based cleanup under the shared work root removed one directory it could not identify as
+   its own, every brief forbids deletion and has the unit list what it created for the operator.
+   Open at this HEAD, each believed to fail closed and each put to the integrated review: the contract has
+   no name for a turn in which all six actions were witnessed but the route did not complete its own turn —
+   the boundary's incomplete outcome then names no action and the contract refuses it (the next contract
+   pass adds the vocabulary); a record that claims the delivery `none` on a route that had a hook identity
+   cannot be told from the record alone and is stopped by the boundary's observer-bound verifier; and the
+   GATE-3 unit dropped two step-level negatives when a probe-program stage became that step's expected
+   shape. An integrated Anthropic review of the whole turn path at this HEAD examines these, the host
+   coverage of each property and every statement about the hook; one OpenAI review of the boundary is
+   attempted beside it under the same rule as before (one verbatim retry, no rewording).
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
@@ -1325,11 +1379,19 @@ W6-OSB, its registration per route in W6-PROBE, its composition in W67-INT. Unti
 not-yet-live list and the gate runbook; the rule of §1.1 that a missing implementation never surfaces
 as a provisioning item is restored only when that deliverable lands.
 
-**Status of that deliverable (in progress).** The registry of turn exercises, the turn-aware strict checks,
-the hook's consultation record and the boundary's observer, runner and verifier have landed; the launcher's
-acceptance of a turn, the consumers' adoption, the integration's wiring and the route conditions have not,
-and an independent review of the landed observer has open majors (§1.1). The statement above therefore holds
-unchanged at this HEAD: no production path produces the stronger value.
+**Status of that deliverable (landed; its integrated review is pending).** The exercise, the observer's
+record and the verifier, the launcher's acceptance of a turn and its seal, the consumers' adoption, the
+integration's composition and the route conditions have landed (§1.1). A production path that can produce
+the stronger value now exists: the real pinned harness runs one asked turn as the confined worker in its own
+job, every denial is taken from operating-system records, and the launcher seals what was witnessed.
+`probe.harness-turn` is therefore a condition an operator can meet, and the rule that a missing
+implementation never surfaces as a provisioning item holds again for these seven legs. Two limits are
+stated with it. First, no plugin hook is installed in a worker's harness home today, so every sealed turn
+carries the hook leg `none` on the basis `os-denial`, and a pass of these legs certifies operating-system
+confinement, not that a hook stopped an action. Second, the path has not yet run on a provisioned runner:
+offline the turn is exercised with a stand-in harness and an audit double, while the real audit source, the
+real harness and the real egress rule are shown only with every prerequisite present, live-spend consent and
+its turn cap — so on this runner the legs remain `unsupported` and the exit is 3.
 
 ---
 
