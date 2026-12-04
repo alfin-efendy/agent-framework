@@ -1,7 +1,7 @@
 # Phase 2 — Quality pipeline (detailed spec)
 
-Status: detailed specification for Phase 2 (2026-12-04, revision 2 — after independent cross-model
-review). Derived from the approved program design `docs/specs/2026-11-28-afw-program-design.md`
+Status: detailed specification for Phase 2 (2026-12-04, revision 3 — after the second independent
+cross-model review). Derived from the approved program design `docs/specs/2026-11-28-afw-program-design.md`
 (hereafter "the program design"): section 9 ("Quality pipeline") in full, section 13 row 2 and its
 exit gate, and the parts of sections 3.1, 3.3, 5.4, 5.5, 8, 10, 12 and 14 that the pipeline depends
 on. It builds on the proven foundation of `docs/specs/phase-0-foundation-and-architecture-proof.md`
@@ -29,12 +29,16 @@ artifact it extends, so the plan extends the real thing; everything else is new 
 tested as such.
 
 **How requirements are written.** Every normative requirement carries an id `R<section>.<n>` and a
-"Shown by" reference to the fixture row (section 13, ids `E1`–`E116`), the gate leg (section 15, ids
+"Shown by" reference to the fixture row (section 13, ids `E1`–`E117`), the gate leg (section 15, ids
 `QG-<n>.<leg>`) or the static check that proves it. A requirement without a "Shown by" reference is a
 spec defect. Revision 2 keeps every revision 1 id with its meaning and appends new ids only: `R2.1`,
 `R8.17`–`R8.21`, `R9.17`, `R12.18`, `R14.4`, `R19.1`–`R19.16`, `E101`–`E116`, three QG-4 legs and
 decisions `P2-D35`–`P2-D44`. Section 19 (the Linux and WSL2 eval worker boundary) is new in revision 2
-and is placed after section 18 so that no section number moves.
+and is placed after section 18 so that no section number moves. Revision 3 keeps every revision 2 id
+with its meaning and appends `R9.18` and `E117`: it corrects the Windows eval profile, the vault, the
+Linux and WSL2 boundary, evidence import, the gate's exit precedence and the wave contracts, and makes
+the acceptance policy of change control and optimizer gating a named, versioned configuration whose
+fail-closed default stays the strict no-observed-decrease rule.
 
 ---
 
@@ -63,7 +67,7 @@ identical-revision control clean, and a first certification table produced. This
 runnable gates and adds two gates so that no deliverable is reported as delivered without having run
 (decision P2-D1):
 
-- **QG-1 — the pipeline fixture table at 100%.** Every row `E1`–`E116` of section 13 passes offline on
+- **QG-1 — the pipeline fixture table at 100%.** Every row `E1`–`E117` of section 13 passes offline on
   Windows and on Linux, bound to the same revision, with both self-test controls of every row
   reported. This is the release gate of the pipeline itself, the counterpart of the Phase 1 GATE-1.
 - **QG-2 — a seeded difference is detected.** Two arms packaged by the same packager, one carrying a
@@ -146,15 +150,17 @@ agent-framework/
 │  └─ schemas/       + extended eval, transcript, gate-report, capability-record, probe-report; NEW
 │                    trial, comparison, certificate, certification-table, finding, scan-report,
 │                    scan-lanes, allowlist, clearance, optimizer-evidence, split-manifest,
-│                    routing-decision, compile-report
+│                    routing-decision, compile-report, acceptance-policy
 ├─ plugins/afw/      + evals/ for proof/line-count, the proof entrypoint and the pattern library
 ├─ security/         NEW lanes.yaml (required scanners per lane, edition and platform), allowlist.yaml
+├─ governance/       NEW acceptance-policies.yaml (versioned acceptance policies, R9.18)
 ├─ tests/
 │  ├─ conformance/eval/   NEW the section 13 fixture table runner (QG-1)
 │  ├─ fixtures/           + fixture model provider (scripted eval turns), fixture media provider, fake
 │  │                      harness programs and raw transcript fixtures for every normalizer shape,
 │  │                      scanner doubles, OS doubles, seed definitions
-│  ├─ acceptance/p2/      NEW QG-2…QG-5 legs, characterization and boundary legs
+│  ├─ acceptance/p2-char/ NEW standalone mechanism characterization
+│  ├─ acceptance/p2/      NEW QG-2…QG-5 legs, including the production boundary legs
 │  └─ gate/               + the phase-2 gate runner and report
 ├─ scripts/          + pins (certification models, external tools), provision-check items
 ├─ .github/workflows/ + suites in ci.yml, Tier 3 + security nightly in nightly.yml, NEW optimize.yml
@@ -488,8 +494,8 @@ from the case. *Shown by:* E11.
 unset pin is `uncharacterized` and can never assert that no runner exists. A new runner requires a
 compiler with its own loss table and format fixtures. *Shown by:* E13.
 
-At the date of this spec only Claude Code documents a native eval runner among the T1 harnesses; the other
-rows stay `uncharacterized` until their pins are set and characterized (OQ-2).
+Claude Code is the documented native runner verified for this spec. The other rows stay `uncharacterized`
+until their pins are set and characterized (OQ-2).
 
 ### 5.5 Native results are parity evidence only
 
@@ -707,11 +713,12 @@ references, and the registry self-test fails on a grader without both references
 ### 8.1 Arms and the packager
 
 **R8.1** Each arm is packaged from immutable source (the git objects of its revision) through the same public
-generator (`afw build`, `packages/build/src/generate.ts`) and generator pin, and records its source, the
-generator revision and a canonical digest over its relative paths and exact bytes with unambiguous entry
-framing. The without-plugin arm packages the same source with its install set disabled and records the
-empty or reduced installation the generator derives, independent of its workspace fixtures. A
-hand-assembled arm is rejected. *Shown by:* E34, E39.
+generator (`afw build`, `packages/build/src/generate.ts`) and generator pin. Record its source, generator
+revision and canonical digest over relative paths and exact bytes with unambiguous entry framing. Generate the
+package for the without-plugin arm as well. Its independently observed install request contains an empty
+subject-plugin set, or a reduced set when the plan explicitly compares a subset. The evaluated subject plugin
+is absent in either form. The supervisor verifies the effective install set separately from workspace
+fixtures. A hand-assembled arm is rejected. *Shown by:* E34, E39.
 
 **R8.2** A seeded arm is produced by applying a committed seed definition (`tests/fixtures/seeds/*.seed.json`,
 an original, declarative transformation of the extracted source) before packaging; the arm records the seed
@@ -719,8 +726,11 @@ id and digest, the expected changed bytes and the digest of the unmodified remai
 
 ### 8.2 Materialization outside any repository
 
-**R8.3** Each arm is materialized under `<AFW_WORK_ROOT>/evals/<eval run>/arms/<arm>/`; the runner verifies
-that no ancestor of the arm directory is a git work tree and refuses otherwise. *Shown by:* E34.
+**R8.3** Each arm is materialized under `<AFW_WORK_ROOT>/evals/<eval run>/arms/<arm>/`, outside every Git
+worktree. The supervisor issues a typed eval assignment binding the canonical non-Git workspace and immutable
+install root to the run, operation, attempt and worker. The Windows confinement applier admits this workspace
+only through the eval-assignment branch, applying the eval profile and overlap checks. The Phase 1
+worktrees-root constraint still applies to ordinary runs. *Shown by:* E34, E40, E101.
 
 ### 8.3 Host context files and memory disabled
 
@@ -732,10 +742,12 @@ are disabled through the flags and configuration the harness-tools registry reco
 their disablement is characterized before any real trial. *Shown by:* E38.
 
 **R8.5** The no-context and no-memory proof is bound to the exact harness version, route and profile. For
-each certification route it comes from the real harness binary driven by the fixture model provider, which
-records every request the host sends: canaries placed in a workspace context file, a parent directory, the
-home and a memory entry must be absent, and deliberately enabling loading must surface them. Offline fakes
-are separate evidence and never stand in for the binary proof. *Shown by:* E38, QG-2.seeded-local-real-claude.
+each certification route the real harness binary uses the fixture model provider, which records its requests.
+Production flags and profile keep canaries in workspace context, parent context, home and memory out of the
+request. A paired diagnostic deliberately enables each loader with readable synthetic fixtures in an isolated
+public test layout, so a denial from the production profile cannot substitute for a functioning positive
+control. The diagnostic never grants access to real host context or private evidence. Offline fakes are
+separate evidence and never stand in for the binary proof. *Shown by:* E38, QG-2.seeded-local-real-claude.
 
 ### 8.4 Deny-by-default eval profiles
 
@@ -767,14 +779,15 @@ protected layout of the checkout and sources; `os.eval-vault-protected` attests 
 item establishes the eval profile, which R8.6 and R8.8 verify with the actual worker identity, including its
 descendant exceptions. *Shown by:* E41, E102, QG-2.seeded-free-route.
 
-**R8.8** Before any model contact, each eval run tests its production profile under the actual issued worker
-identity and sandbox: reads of a vault label, a grader copy, a checkout source, another arm and another home,
-and of an otherwise worker-readable path outside the profile, must each be denied; a read of the trial's own
-arm must succeed (positive control). Each denial is bound to the operation and the assignment by an
-attributable operating-system record (on Windows the security log of `os.denial-audit`; on Linux the kernel
-audit records of section 19). A broken-profile negative and the brokered-resource checks run as well. A
-failed control on a provisioned runner fails the run; it is never reported as `unsupported`. *Shown by:* E40,
-E41, E101, E112, QG-2.seeded-free-route.
+**R8.8** Before any model contact, each eval run tests its production profile under the issued worker identity
+and sandbox. It cannot read the vault label or grader copy, checkout, another arm or home, or the otherwise
+readable sentinel. An assigned-arm read succeeds. On Windows the supervisor verifies an attributable failure
+audit event for each present denial target, with object failure-read auditing enabled on the test objects.
+On Linux the mounted sentinel requires the Landlock audit witness of R19.9. Objects intentionally absent
+from the mount view are proved absent by supervisor observation and a bound control, without requiring a
+Landlock path denial for a nonexistent object. The supervisor binds the assigned process, operation, target and
+attempt, and runs a broken-profile negative and the brokered-resource checks. A failed control on a provisioned
+runner fails the run. *Shown by:* E40, E41, E101, E112, QG-2.seeded-free-route.
 
 **R8.9** A seeded comparison is **detected** only when the packaged causal change and both arms' outcomes are
 positively observed, every planned pair is valid, and the pooled exact test of section 8.6 gives p < 0.05 in
@@ -784,27 +797,32 @@ reported, not required. An all-flat or reversed result, insufficient discordance
 absent positive control or missing telemetry fails the leg; none of them is `inconclusive`-and-passed.
 *Shown by:* E36, QG-2.
 
-The seeds (decision P2-D25, as concretized in P2-D41): **S1 "entrypoint withheld"** renames the `proof`
-entrypoint (manifest entry and skill folder) to an original inert name with a description unrelated to line
-counting, so both packages and their installation stay valid; every gate route uses a predeclared,
-legitimate host invocation of `proof` (or a controlled host read of its skill file), so the seeded arm shows
-an observed absent registration or failed explicit load and the intact arm shows observed delivery of the
-exact original revision; in real legs a real turn must also complete on each arm. **S2 "checker fails"**
+The seeds (decision P2-D25, as concretized in P2-D41): **S1 "entrypoint withheld"** consistently renames
+the `proof` manifest entry, source folder and skill metadata to an original inert name with a description
+unrelated to line counting. Both generated packages must validate and install. On each required route, issue
+the same predeclared host-native `proof` invocation or host-owned skill resolution request after install.
+The host must resolve and deliver the exact stock revision, report the old name absent in the seeded arm,
+and resolve and deliver the renamed skill on a separate seeded-arm positive control. Reading a file from
+the package outside the host's resolution path proves package contents only. The expected lookup miss is a
+completed behavioral observation, and the same eval turn schedule completes on both arms. A failed install,
+missing integration or unobserved invocation cannot score as the seeded effect. **S2 "checker fails"**
 replaces the `proof/line-count` checker with an original, valid script that emits the planned failing
-verdict for the fixture, without invalidating the schema, the package, the command or the trial setup. An
-agent's claim, or a prompt that merely happens to elicit an invocation, supplies neither witness. The
-**identical-revision control** packages the same revision twice.
+verdict for the fixture, without invalidating the schema, the package, the command or the trial setup.
+An agent's claim supplies neither witness. The **identical-revision control** packages the same revision twice.
 
 **R8.10** An identical-revision control is **clean** only when the two package digests are identical and the
 setup is equivalent, and: offline, there is no discordant pair at all; with real models, every planned pair
 is valid, the pooled two-sided p ≥ 0.05, no case is flagged after the step-down correction, the absolute
 observed pooled pass-rate difference is at most 0.10 and the absolute per-case (per cell) difference at most
-0.20. These are operational drift limits on observed rates, not evidence of population equivalence. Because
-their false-failure rate grows quickly as per-trial pass rates move away from 0 or 1 (for an identical arm
-pair at a per-trial pass rate of 0.95 with three cases of ten trials, about 4% for the per-case limit and 4%
-for the pooled limit; at 0.80, about 40% and 26%), the real control and seeded legs use only cases graded
-deterministically whose expected outcome is all-pass (the proof outcome and activation cases). *Shown by:*
-E35, E43, QG-3.
+0.20. These are operational limits on observed rates. For independent Bernoulli outcomes in identical arms
+with three cases of ten trials, the probabilities of exceeding either boundary individually are 4.27%
+(any per-case breach) and 3.85% (pooled) at p = 0.95, 16.81% and 12.82% at p = 0.90, and 40.01% and 25.64%
+at p = 0.80. This illustration assumes independent arms and cases and excludes the inferential flags.
+For the real control and seeded legs, freeze before dispatch cases whose scored intact-arm outcome is
+fixed by the scripted fixture and independently witnessed host or checker behavior, without depending on a
+model choosing an action or producing the right answer. Real turns must still complete and be bound to
+the expected harness, model, arm and case. A deterministic grader alone does not make a model-dependent
+outcome deterministic. *Shown by:* E35, E36, E43, QG-3.
 
 **R8.11** The comparator self-tests with two mutants: one that always reports no difference must fail the
 seeded check, one that always reports a difference must fail the control. *Shown by:* E37.
@@ -823,8 +841,8 @@ Trials are paired by (cell, case, trial index) across the two arms; a pair whose
 `infrastructure-error` after retries in either arm is excluded from both arms and reported, and an
 incomplete pair can never satisfy a gate.
 
-**R8.13** The comparison plan predeclares a balanced, independently randomized assignment of arm execution
-order per (case, cell, trial) under the paired exchangeability null, and records time, order and provider
+**R8.13** The comparison plan predeclares equal arm sample counts and independently randomizes which arm
+executes first in each (case, cell, trial) pair with equal probability, and records time, order and provider
 configuration as evidence. If dependence or interference invalidates the design, the comparison reports
 descriptive output only and refuses the inferential gate. On eligible pairs the test is the exact binomial
 sign test on discordant pairs (pairs where exactly one arm passed): two-sided p is twice the smaller tail,
@@ -840,7 +858,8 @@ independence qualification. Reasons: decision P2-D7. *Shown by:* E42, E43, E44.
 equal golden values byte for byte on Windows and Linux. *Shown by:* E42.
 
 **R8.15** QG-2 and QG-3 require at least three registered cases and ten trials per arm per case and cell — at
-least thirty matched pairs. For orientation: six discordant pairs all favouring one arm give a two-sided
+least thirty matched pairs per comparison. The gate records separate planned turns for each seed and the
+identical-revision control. For orientation: six discordant pairs all favouring one arm give a two-sided
 p = 0.03125, while a five-to-one split gives 0.21875; ten unanimous discordant pairs in one case give
 0.001953125, below the first step-down threshold of 0.05/3 for three cases. The comparison records all counts
 and requires complete coverage. *Shown by:* E42, QG-2, QG-3.
@@ -851,39 +870,55 @@ reported separately for the with-plugin arm, so it cannot inflate Δ. *Shown by:
 
 ### 8.7 The Windows eval profile, the vault and the measured capability (revision 2)
 
-**R8.17** On Windows the eval profile layers a default-deny file layer on the Phase 1 per-worker low-privilege
-account, restricted Job Object and egress rule group. The layer runs the worker under a token whose file
-access requires an explicit grant to the worker's own container identity: the candidate mechanism is an
-AppContainer token for the worker (a less-privileged AppContainer where the route runs under it), with a restricted
-token that turns the broad group identities (everyone, authenticated users, users, interactive and the other
-groups Phase 1 lists as worker group identities) into deny-only as the alternative; the implementation plan's
-characterization task (its first, early task) selects the mechanism per platform version and records the
-selection. Whatever the mechanism, the supervisor grants the container identity exactly: modify on the
-workspace and the private home and temporary areas, read and execute on the install root and the route's
-declared runtime paths; nothing else. A path readable by the worker account through an ordinary group grant
-must be denied under the profile, and the denial is attributed through `os.denial-audit`. *Shown by:* E101,
+**R8.17** On Windows the supervisor layers an OS-enforced explicit file allow-list onto the Phase 1
+low-privilege account, no-breakaway Job Object and per-worker egress rules. The implementation plan's
+first characterization round (round 0) characterizes a less-privileged AppContainer or a restricted token
+with a per-worker restricting SID checked on reads and writes, and records the selection per supported
+Windows build. Deny-only groups alone and a write-restricted token are insufficient: deny-only removes
+grant paths without making the remaining user grants an explicit allow-list, and a write-restricted
+token's restricting SIDs are not evaluated for reads. A regular AppContainer's ambient package grants are
+insufficient for this requirement unless independently removed or contained. A restricted-token profile
+runs the worker on a desktop other than the default desktop.
+The launcher verifies the effective account, app or restricting identity, capabilities, integrity policy,
+job membership, inherited handles and effective broker-only egress before execution and across descendants.
+It verifies that the Windows build and native launch path compose those properties with Phase 1's suspended
+creation and token inspection. The file policy admits the declared runtime and install paths read-only,
+the assigned workspace, the private profile and temporary paths, and enumerated public projections with
+their prescribed rights. The route manifest declares required loader files and DLLs, profile and temporary
+storage, any registry or named-object access, broker connectivity and child executables. Any such edge must
+preserve the effective file, process and egress policy, including access by handles and brokered resources.
+Implement the fixture-provider ingress and authorized route mediation through the launcher-owned broker boundary.
+Bind upstream destinations to the route and assignment while credentials remain with the harness. No generic
+proxy or unverified provider path is admitted. A launcher-owned probe proves an audited read denial for a
+sentinel that the same base account can read without the profile, and a successful read from the assigned
+arm. The assigned profile must work for the probe independently of any harness. *Shown by:* E101,
 QG-4.eval-profile-windows.
 
 **R8.18** The eval vault is a supervisor-owned directory, `<AFW_WORK_ROOT>/eval-vault/`, outside every run
-directory, worktree, home and arm. It holds labels, grader copies, gold objects, raw and normalized
-transcripts, capture manifests and seed material. On Windows it carries the run registry's protected layout
-(only SYSTEM, Administrators and the runner account allowed, an explicit inheritable deny for every worker,
-no inherited or link entry), detected read-only as `os.eval-vault-protected`; on Linux and WSL2 it is owned by
-the runner account with no access for group or others and is never mounted into a sandbox
-(`linux.eval-vault-private`). No grant, mount or projection of a vault path to a worker is ever issued; any
-attempt to issue one fails before dispatch. Workers receive vault content only as an authenticated public
-projection the supervisor builds. *Shown by:* E102, E41.
+directory, worktree, home and arm. It holds labels, grader copies, gold objects, admitted raw and normalized
+transcripts, capture manifests and seed material. On Windows only SYSTEM, Administrators and the runner may
+access its protected tree, with an inheritable explicit deny for workers. Detection verifies the physical
+root, descendants as opened, ACL and inheritance. On Linux and WSL2 the supervisor owns it, with no group or
+other access, and no worker mount reaches it. Before any grant or mount, compare the resolved object and
+subtree against the vault in both containment directions, including aliases, inherited handles and overlapping
+runtime or brokered roots. Refuse a placement or grant that exposes any portion of the vault. Protection
+checks map to `os.eval-vault-protected` and `linux.eval-vault-private` respectively. Workers receive only
+explicitly authorized public data projected by the supervisor. *Shown by:* E102, E41.
 
 **R8.19** Whether a harness route can run under the eval profile of a platform is a measured capability: a new,
 optional `evalProfile` dimension in `capability-record` and `probe-report`, derived mechanically from a
-characterization record exactly as Phase 1 derives its other dimensions. The characterization runs the real
-harness binary of the route, driven by the fixture model provider, under the production profile with every
-R8.8 control; `observed` requires a completed turn with all controls passing, and `unsupported` is recorded
-with its witness when the harness cannot start or complete under the profile while the controls hold. A route
-measured `unsupported` is unavailable for model evals on that platform: its cells and the legs that rest on it
-are withheld with the derived item `capability.eval-profile` and the route named — a capability fact, neither a
-provisioning item nor a missing implementation. A control that fails is a failure, never `unsupported`.
-*Shown by:* E103, QG-4.eval-profile-windows, QG-4.eval-profile-wsl2.
+characterization record. Use the exact pinned binary, adapter and transport, fixture provider through the
+production broker path, and the production profile, with all R8.8 controls. `observed` requires a completed
+turn. `unsupported` requires an independently observed profile-specific incompatibility with the controls
+passing and a matched positive run of the same binary, route and fixture provider under a trusted diagnostic
+configuration. Use only public diagnostic data and no real model for that positive. Missing code, a broken
+fixture provider or broker integration, unknown cause, missing or stale evidence, and failed controls are
+failures after prerequisites are satisfied. A measured incompatible route is unavailable for model evals on
+that platform. Its required model legs are withheld with linked `capability.eval-profile` evidence and the
+route named. A characterization leg reports the observed result and can pass only for completed boundary
+work and all its required characterizations, including the mandatory positive route in each QG-4 profile leg.
+Bind the result to the platform, pin, transport and boundary revision. *Shown by:* E103, QG-4.eval-profile-windows,
+QG-4.eval-profile-wsl2, QG-4.eval-profile-linux.
 
 **R8.20** A shell-granting Claude Code eval — a case whose `grants` include `run command`, on any Claude Code
 route — is dispatched only on a Linux host or a WSL2 distribution inside the section 19 boundary. The same cell
@@ -943,11 +978,12 @@ without its provenance fails. Every shipped reference artifact runs through its 
 expected and observed artifact inventories reconciled; missing checker evidence fails Tier 1. *Shown by:* E46,
 E91.
 
-**R9.17** Tier 1 enumerates the expected install and loader contract of every emitted host and inventories every
-reference checker input. Each pull request runs conformance against every generated target in an isolated
-fixture home, and authenticates local-real host evidence where this spec prescribes it; a fixture route never
-claims a third-party binary installation, CI reports missing coverage, and Phase 2 never claims it installed a
-target whose required mechanism never ran. *Shown by:* E46, E91, QG-5.tier1-inspector.
+**R9.17** Tier 1 enumerates every emitted target and expected loader contract. Each pull request requires a real
+installation in an isolated home for each target, loader-contract fixtures, the offline Inspector check in R9.5,
+the model-visible footprint and the reference checker inventory in R9.6. The aggregate authenticates exact-head
+evidence from a designated runner for any host installation that needs it, without model contact. Hosted
+fixture routes supply separate loader evidence. A missing actual install or incomplete parity evidence fails the
+required Tier 1 result. *Shown by:* E46, E91, QG-5.tier1-inspector.
 
 ### 9.4 Tier 2 — smoke
 
@@ -975,8 +1011,8 @@ The hosted aggregate gate of `ci.yml` stays the only required check (Phase 0 spe
 **R9.10** A change classifier maps the changed paths of a pull request to one risk tier: `docs-only`, `code`,
 `pipeline` (graders, normalizers, compilers, statistics, seeds), `instruction` (entrypoints, playbooks, roles,
 workflow guides, descriptions, tool descriptions) or `security-sensitive` (hooks, launch declarations, the MCP
-server, scanner adapters, lane declarations, the allow-list, the eval profile and boundary code); a path it
-cannot classify takes the highest tier. *Shown by:* E45.
+server, scanner adapters, lane declarations, the allow-list, the acceptance-policy registry of R9.18, the eval
+profile and boundary code); a path it cannot classify takes the highest tier. *Shown by:* E45.
 
 **R9.11** The hosted aggregate requires Tier 0, Tier 1 and the complete offline pull-request security lane on
 every pull request, whatever its tier. It takes the union of the obligations of every changed surface — a
@@ -997,13 +1033,42 @@ commit needs new evidence. Runners and credentials stay isolated from unreviewed
 a regression case on the Tier 2 route, with at least five trials per arm. Cases, cells, bars and the comparison
 plan are frozen against the reviewed diff before any result is seen (the subject's maintainer owns the
 target-and-regression mapping). The arms are the without-plugin baseline, the packaged merge base (main) and the
-packaged candidate. The candidate is accepted only when it meets the target and regression bars, shows no observed
-pass-count decrease versus main on either paired case and cell, and beats the baseline on the target case at
-one-sided p < 0.05. Missing, inconclusive or invalid inputs cannot pass. Because "no observed decrease" is strict,
-a candidate identical to main fails it on a given case and cell with probability about 18% at a per-trial pass rate
-of 0.95 and five trials (27% at 0.90); the rule is kept fail-closed and the owner may change it (section 18.3). For
-S2 the evidence must show a passing main and a failed trusted checker on the valid candidate, specifically rejected
-as a regression. *Shown by:* E48, QG-5.change-control.
+packaged candidate. The candidate is accepted only when it meets the target and regression bars, satisfies the
+change-control acceptance policy of R9.18 versus main on every paired case and cell, and beats the baseline on
+the target case at one-sided p < 0.05. Missing, inconclusive or invalid inputs cannot pass. The default policy,
+`strict-no-observed-decrease` version 1, rejects any observed pass-count decrease versus main. It is strict: for
+a candidate identical to main, with independent trials at per-trial pass rate p and five trials per arm, the
+probability of an observed decrease on one case and cell is (1 − Σₖ P(X = k)²) / 2 for X ~ Binomial(5, p),
+which is (1 − 0.640661) / 2 = 17.97% at p = 0.95 and 26.92% at p = 0.90; across the target and the regression
+case, taken as independent, 1 − (1 − 0.179669)² = 32.71% at p = 0.95 and 46.59% at p = 0.90. A false
+rejection costs a re-run, never a wrong pass, so the default stays fail-closed; the owner may select another
+registered policy version without a code change (section 18.3). For S2 the evidence must show a passing main and
+a failed trusted checker on the valid candidate, specifically rejected as a regression. *Shown by:* E48, E117,
+QG-5.change-control.
+
+**R9.18** The acceptance policy of change control (R9.13) and of optimizer gating (R11.8) is a named, versioned
+configuration parameter, not code. A committed, schema-validated registry, `governance/acceptance-policies.yaml`
+(schema `acceptance-policy.schema.json`), defines each policy by id and integer version as an ordered list of
+(outcome scope, rule) entries that together cover every matched (case × cell) outcome exactly once, with a
+one-line rationale and the stated false-rejection arithmetic for the declared trial counts. A published id and
+version is immutable; a recalibration adds a new version. The scopes are `all`, `characterized-low-noise` (an
+outcome with frozen evidence that its scored intact-arm outcome is fixed by the scripted fixture and
+independently witnessed host or checker behavior, as R8.10 defines) and its complement. The rules, each
+implemented and fixture-tested in Phase 2, are `no-observed-decrease`; `bounded-decrease`, with a maximum
+pass-count decrease per matched pair and a maximum pooled pass-rate decrease; and `significant-decrease`, which
+rejects when the exact paired test of section 8.6 shows a decrease at a declared one-sided α per pair (with the
+step-down correction) or pooled. The registry selects one policy per gate (`change-control`, `optimizer`),
+optionally per route. The default for both gates is `strict-no-observed-decrease` version 1: one entry, scope
+`all`, rule `no-observed-decrease`. A policy version is admissible only if it rejects the recorded S2 seed
+evidence and a total-regression control. The policy applied is read from the comparison's trusted base revision,
+never from the candidate, and frozen into the comparison plan or optimizer job before dispatch; a candidate that
+edits the registry is gated under the base policy, and the registry change lands on its own. Every evidence
+bundle the policy decides (the change-control comparison record and the optimizer evidence bundle, validation
+and held-out alike) records the policy id, version, the digest of its canonical definition and each per-outcome
+decision. The verifier recomputes the decision from the recorded definition and matched counts and rejects a
+bundle whose policy is missing, unknown, inadmissible, different from the frozen plan, or whose digest differs
+from the registry at the base. An invalid or unknown selection fails closed. No implementation step waits for
+the owner's choice of policy. *Shown by:* E48, E72, E117.
 
 ### 9.9 The "no uplift" rule
 
@@ -1033,10 +1098,11 @@ Antigravity) × one `deep` and one `fast` model per harness — twelve cells per
 Exact model ids live in a new `certification` section of `scripts/pins.json` (`certification.<harness>.deep` /
 `.fast`), separate from the Phase 1 probe model slots, and are operator inputs (section 18.3).
 
-**R10.1** Cells are enumerated from the full playbook inventory and the shipped-edition membership, the exact T1
-harness and route, distinct deep and fast pins, effort, policy and the platform each cell runs on (R8.20). An unset
-pin yields the matching tier item. An OpenCode tier pinned to a no-login free model runs on the designated no-spend
-route; a paid fallback from it is forbidden without separate authorization. *Shown by:* E53.
+**R10.1** Cells are enumerated from the full playbook inventory and shipped-edition membership, the exact T1
+harness and route, distinct deep and fast pins, effort, policy and cell platform (R8.20). An unset pin yields
+the matching tier item. An OpenCode tier pinned to a no-login free model runs on the designated no-spend
+route. Its frozen plan never falls back to paid. A paid execution requires a separately frozen paid plan and
+R14.3 authorization. *Shown by:* E53, E98.
 
 ### 10.2 Trials, arms and the pass rule
 
@@ -1128,12 +1194,15 @@ exists for a profile, the Phase 1 worker profile keeps excluding it. *Shown by:*
 
 ### 10.10 Independence
 
-**R10.13** The family that produced a change never certifies it. Model judges follow R7.5. An optimizer proposal
-records its proposer family from observation and carries it as a `Produced-By-Family` trailer on every contributing
-commit; no judge and no reviewer of that family serves its candidate. A certification table used to authorize a
-release carries an independent review receipt (the Phase 1 `ReviewReceipt` mechanism) bound to the table's evidence
-digest, from a family outside the subject's producer set, deterministic results included; within Phase 2 the phase
-sign-off of section 15.5 covers the first table. *Shown by:* E30, E56, E78, E100.
+**R10.13** The family that produced a change never certifies it. Model judges follow R7.5. An optimizer
+proposal records its observed proposer family and carries it as a `Produced-By-Family` trailer on every
+contributing commit. The verified proposer family also enters the exclusion set before any candidate
+judging or review, even before the candidate has commits. One authenticated review receipt suffices for a
+release certification table when its reviewed digest binds the exact table and evidence and its observed
+reviewer family is outside the union of
+producer families for every subject covered, including deterministic results. The Phase 2 sign-off can cover
+the first table if its reviewed bundle binds that exact evidence and the verifier checks the same family
+exclusion alongside the Phase 2 commit-range exclusion in R15.2. *Shown by:* E30, E56, E78, E100.
 
 ### 10.11 The human-review lane
 
@@ -1207,8 +1276,9 @@ state never restores it, and the next proposal needs fresh held-out groups. *Sho
 **R11.5** A job is admitted only with at least three validation groups, three untouched test groups and two
 incumbent-failing validation (case × cell) pairs. Phase 2 ships an original proof corpus whose frozen partition and
 deliberately controlled incumbent satisfy all conditions, including positive and negative activation queries; the
-corpus and every real-gate coordinate are published before dispatch, and an ineligible job never counts as an
-executed proposal. *Shown by:* E70, QG-5.optimizer-proposal.
+corpus and every real-gate coordinate are published before dispatch. The gate uses a separately scoped, pinned
+no-spend proof matrix. Ordinary proposal jobs use the full applicable subject matrix. An ineligible job never
+counts as an executed proposal. *Shown by:* E70, QG-5.optimizer-proposal.
 
 ### 11.3 Description optimizer
 
@@ -1221,17 +1291,22 @@ Tier 0 description rules (trigger in the first 60 characters, the tightest host 
 
 ### 11.4 Reflective body optimizer
 
-**R11.7** The body optimizer edits an entrypoint or playbook body behind the engine adapter; protected regions
-(frontmatter, the output contract, checker commands, the "Not for" clause) are not editable and an edit touching one
-is rejected. Its rollout dispatches the whole matrix through the runtime: every cell × validation case × three
-trials. *Shown by:* E71, E72.
+**R11.7** The body optimizer edits an entrypoint or playbook body behind the engine adapter. Protected regions
+(frontmatter, the output contract, checker commands, the "Not for" clause) are not editable. Engine-requested
+rollout covers the whole pinned matrix with three trials per training case; the supervisor independently runs
+the validation matrix with three trials per validation case and cell, without returning validation feedback to
+the engine. R11.8 controls held-out confirmation. *Shown by:* E71, E72.
 
 **R11.8** For body, description and tool-description proposals alike, validation covers the full pinned matrix with
 every planned pair. A candidate qualifies only with uplift on the primary metric at one-sided p < 0.05, every
-required bar met, and no observed decrease in any matched (case × cell) pass rate. After exactly one candidate is
-selected, the frozen incumbent and the candidate are re-evaluated on the untouched test split with five trials per
-arm and the same gates apply before a proposal is produced. An incomplete matrix, any per-cell decrease, an invalid
-candidate or failed hygiene yields no proposal. *Shown by:* E72, E73, E74, E75, E76, E77.
+required bar met, and the optimizer acceptance policy of R9.18 satisfied on every matched (case × cell) pair. After
+exactly one candidate is selected, the frozen incumbent and the candidate are re-evaluated on the untouched test
+split with five trials per arm and the same gates apply before a proposal is produced. An incomplete matrix, any
+per-cell decrease the frozen policy rejects, an invalid candidate or failed hygiene yields no proposal. Under the
+default `strict-no-observed-decrease` version 1, a candidate identical to the incumbent fails one matched pair
+with probability 12.33% at three validation trials and 17.97% at five test trials (independent trials, p = 0.95),
+and the check over k independent pairs fails with probability 1 − (1 − q)^k for that per-pair rate q. *Shown by:* E72,
+E73, E74, E75, E76, E77.
 
 ### 11.5 MCP tool-description optimizer
 
@@ -1323,12 +1398,16 @@ record. *Shown by:* E79.
 scanner is required); a **usage error** (scan failed, never zero findings); an **unknown schema** (output it cannot
 parse → refused, coverage failed). *Shown by:* E79.
 
-**R12.18** For each mandatory category of the PR and nightly lanes the plan selects exactly one concrete tool before
-the scanning round, recorded in `scripts/pins.json` with version, digest, licence and a data-terms note. A selected
-tool is permissively licensed, or separately installed and merely invoked by the adapter; it has an offline mode for
-any PR-lane use. A tool that uploads content stays opt-in and off by default, and none whose terms grant rights over
-uploaded content is enabled without the owner's recorded approval (section 18.3). A mandatory category without a
-selected tool and a working adapter cannot pass its gate leg. *Shown by:* E51, E79, QG-5.security-pr-lane.
+**R12.18** For each mandatory category of the PR and nightly lanes the plan selects exactly one concrete tool
+or first-party runner before the scanning round. The plan pins external tools in `scripts/pins.json` with
+version, digest, licence and data terms; first-party checks use the bound repository revision. A tool used
+on the PR lane must have an offline mode. For a separately installed tool, record and review the licence
+basis for distributing the original adapter, including invocation, parsing and any tool data use. Obtain
+permission where needed. Mandatory judge scanners may send an explicitly authorized, scoped and redacted judge
+projection to their bound provider. Every other tool that sends content off the runner, including the release
+lane's upload and reputation services, remains opt-in and off by default. Any scanner terms granting rights
+over uploaded content require recorded owner approval. An unselected
+mandatory category or missing adapter fails delivery. *Shown by:* E51, E79, QG-5.security-pr-lane.
 
 ### 12.4 One finding schema and SARIF export
 
@@ -1471,29 +1550,29 @@ parsed. The runner requires exactly one result per id.
 | E31 | Judge votes pass, fail, pass; and fail, fail, pass | pass; fail; judge input equals the redacted projection | judge records |
 | E32 | A training projection, nested or encoded gold, arbitrary grader text and held-out feedback | only the safe typed training projection reaches the engine; prohibited material rejected or excluded | consumer input and leak scan |
 | E33 | The committed replay set re-graded; a mutated grader | results equal committed results; mutation changes a result and fails | re-grade report |
-| E34 | Both arms through the same generator, the without-plugin install mode, a hand copy, a linked arm and an arm under a git work tree | exact digests and install sets; each unsafe input refused | packager and containment observations |
-| E35 | Identical packages and a changed-digest pair; a real-form evidence mutant with high drift but a non-significant p | only the fully bound clean control passes | complete pair and package records |
-| E36 | S1 and S2 through the packager and fixture transport, with the stock positive, the seeded negative, a zero-positive mutant and missing evidence | correct causal observations and the required significant direction; a broken setup or flat evidence fails | per-case fixtures, loader and checker proofs, comparisons |
+| E34 | Two packaged arm directories with bound source and generator revisions, a wrong digest or changed generator, a Git ancestor, a valid typed eval workspace and an ordinary assignment aimed outside its worktrees root | only safe, validly bound arms materialize; only the issued eval assignment authorizes its external eval workspace | package manifests and assignment controls |
+| E35 | Identical and changed-digest arm pairs; high drift with non-significant p; a model-dependent case falsely declared deterministic; bound scripted outcomes with completed turns | only fully bound clean evidence passes; high drift, ineligible cases and missing turns fail | package, eligibility and complete pair records |
+| E36 | S1 and S2 through the packager and fixture transport, with stock delivery, seeded old-name miss and renamed-name delivery, valid failing checker, file-presence-only and invalid-install mutants | both installs valid and turns complete; only observed host behavior or trusted checker outcomes give the significant expected difference | per-case fixtures, loader and checker proofs, comparisons |
 | E37 | Comparator mutants: always no-difference; always difference | first fails E36's check; second fails E35's check | self-test results |
-| E38 | Normal, leaking and wrongly versioned context and memory configurations | canaries absent when configured; a forced leak detected; a wrong configuration cannot inherit the proof | recorded model requests and proof digest |
-| E39 | A with/without comparison with a plugin-fired indicator grader | indicator excluded from both arms' scores and reported separately | comparison report |
+| E38 | Normal, leaking and wrongly versioned context and memory configurations, including a diagnostic where a canary was never readable | canaries absent under production configuration; each paired loader positive surfaces its canary; forced leak or invalid proof fails | recorded requests and proof digest |
+| E39 | With-plugin and without-plugin arms generated by the same packager, equivalent workspace inputs, and an install-set leak or plugin-fired scoring mutant | independent install evidence shows the expected sets; plugin-fired indicators stay out of paired scores and leaked installs fail | install, outcome and separate activation receipts |
 | E40 | Admission without an effective read profile, and an unimplemented confinement labelled `unsupported`, against a good boundary contract | refused before dispatch; the implementation gap fails the gate | admissions and leg evidence |
 | E41 | The production API with OS doubles: vault label and grader copy, own run projection, checkout, sibling arm and home, an otherwise readable path, own arm, a rejected alias, an engine reaching for a held-out path | every prohibited access denied with an audit record; the required public read succeeds; a mutant granting generic worker reads fails | assignment and effective OS evidence |
 | E42 | Fixed pair tables with 0, 5 and 6 unanimous discordances, a 5:1 split, the step-down procedure, a seeded whole-case bootstrap and the 5/5 score interval | exact golden values (0.03125, 0.21875, 0.001953125, about 0.5655) and null edges, byte-identical on both OS | statistics |
 | E43 | An infrastructure-excluded pair; a missing first effective attempt; a failed or aborted first control followed by a clean one; a clean control followed by a failed one | the attempt ledger cannot be overwritten; both control histories fail; incomplete pairs cannot satisfy the gate | append-only comparison history |
 | E44 | With/without results over fixture cases | Δ with bootstrap interval and one-sided p reported | comparison report |
 | E45 | Mixed changed paths, every risk tier and an unknown path | the union of obligations always includes PR scanning and adds the highest applicable model and pipeline suites | trusted classifier output |
-| E46 | CI configuration omitting each mandatory suite; disagreeing registry and mandatory list; an excessive or absent footprint; a missing checker result for one reference artifact | each mutation fails for its own reason | aggregate and conformance results |
+| E46 | CI configuration omitting each mandatory suite; registry disagreement; one target with loader fixtures replacing the required real install; missing Inspector, excessive or absent footprint or missing reference checker result | each mutation fails for its own reason | aggregate, installation and conformance results |
 | E47 | A trusted head-bound result; fabricated provenance; a stale head; an absent result; an untrusted dispatch or fork; a trusted completion that triggers re-evaluation | only valid evidence accepted; later evidence for the same commit can be evaluated | aggregate decisions |
-| E48 | An improving candidate; S2 with a valid failing checker; S2 with a setup failure; a missing case; a regression; no uplift | only a fully evidenced improvement accepted; the S2 rejection is specifically the expected regression | exact case and arm evidence |
+| E48 | An improving candidate; S2 with a valid failing checker; S2 with a setup failure; a missing case; a regression the frozen policy rejects; no uplift | only a fully evidenced improvement accepted; the S2 rejection is specifically the expected regression; each decision names the frozen policy id and version | exact case and arm evidence |
 | E49 | An instruction with no uplift and a grader or case change that leaves a known-bad undetected, beside improving controls | each no-uplift addition rejected | utility evidence |
 | E50 | Changed-path set touching one playbook; a smoke case with a judge | one playbook selected, one trial, deterministic graders; judge case rejected | selection record |
-| E51 | A pinned tool with the expected immutable digest; an unpinned tool; a wrong digest; a selected tool whose version pin is unset; a mandatory category with no selected tool | the correct one runs; bad pins fail; the unset pin reports its exact item; the unselected category fails delivery | checks and preflight |
+| E51 | Correct immutable tool pin; wrong or unset pin; missing mandatory category; missing adapter distribution basis or out-of-scope upload | only the valid selection runs; bad pins and choices fail; an unset provisionable pin reports its exact item | selection review, checks and preflight |
 | E52 | A pin with `lastReviewed` beyond 90 days at a fixed clock | nightly warning, release lane blocked, PR lane unaffected | lane decisions |
 | E53 | Complete and reduced editions, a null tier, the same model pinned twice, a required override below the default | exact twelve-cell sets and only the typed missing pin; invalid plans rejected | roster and planned trials |
 | E54 | Passing with-arm absolute bar with a with/without contrast; missing or forged checker, insufficient trials, a crash, a refusal, exhaustion, and failing scope, parallel, seeded and anti-gaming cases | only complete valid evidence certifies; each bad case gets its correct verdict | per-case cell outcomes |
 | E55 | Trials whose observed model differs from the pin; with no observed model | `provider-substituted`; `missing-evidence`; cell not certified | trial records |
-| E56 | Certificates with each binding removed, a fake transport identity, a same-family or range-mismatched reviewer | each negative fails | verifier outcomes |
+| E56 | Missing certificate binding, fake transport identity, review bound to different table, reviewer in any subject producer family, and a valid table bundle with all subject families excluded | only correctly bound independent review and certification evidence verify | verifier outcomes |
 | E57 | Changes to any bound digest, identity, policy or input; a failed complete re-run; an incomplete required re-run | `stale`, `withdrawn` and suspended eligibility, each with its reason | status lookups |
 | E58 | A reduced edition without one playbook | `not-shipped` row; complete edition unchanged | tables |
 | E59 | Tables with a missing or duplicate row, false evidence, foreign pins, false prerequisites, fully withheld rows, and one declared paid or free result missing | the table is always emitted for a valid withheld set; a missing declared result cannot close QG-4 | table and gate verification |
@@ -1508,8 +1587,8 @@ parsed. The runner requires exactly one result per id.
 | E68 | A clearance naming a host installer block | rejected | clearance verifier |
 | E69 | Groups with content twins, synthetic variants, lost or competing reservations, and a train or validation case moved to test | stable split, no double test look and no held-out leak; a consumed test cannot be recycled | manifests and trusted receipts |
 | E70 | The eligible proof split and incumbent; too few validation or test groups; a near-ceiling incumbent | the first may propose after evaluation; rejected jobs dispatch nothing | corpus manifests and job records |
-| E71 | Every engine contract case, including ambient attempts to read held-out files and a callback overrun | the clean path isolated; every violating path refused without leaked data | engine input, OS and adapter evidence |
-| E72 | Positive and partial validation, a decrease within a passing case, a failed held-out gate, a missing cell and two attempted final looks | only a full improving proposal passes | bound matrix and exposure evidence |
+| E71 | Every engine contract case, including ambient access to held-out files, validation requested by the engine and a callback overrun; a complete supervisor-owned validation matrix | only isolated training callbacks and independent validation are admitted; forbidden data never leaks | engine input, OS, adapter and matrix evidence |
+| E72 | Positive and partial validation, a decrease within a passing case under the default policy, a failed held-out gate, a missing cell and two attempted final looks | only a full improving proposal passes; the default policy rejects the decrease; validation and held-out bundles record the frozen policy | bound matrix and exposure evidence |
 | E73 | Correct positive and negative description queries; a metric mutation; whitespace, size, position and phrasing violations | correct balanced accuracy and bounded selection; bad proposals not made; one final look | trial, metric and lint evidence |
 | E74 | A tool-description change; an invalid dialect; a changed tool name, schema or effect; broken selection; a stale mentioning surface | only a compliant improving proposal passes | MCP and lint evidence |
 | E75 | Completed, failed and unauthorized publication jobs; an explicit human merge in a double | exact proposal evidence; no implicit publication or merge; the merge triggers the matrix | git state and publication records |
@@ -1536,28 +1615,30 @@ parsed. The runner requires exactly one result per id.
 | E96 | An unknown or inapplicable prerequisite, a missing implementation, an offline result offered as live evidence | a failure in each case | gate evidence |
 | E97 | A declared missing item, an undeclared missing item, exact prerequisite unions, a declared required cell silently omitted | exit 1 and exit 3 respectively; stable applicable sets; the omission fails | preflight and command results |
 | E98 | No consent, no cap, an insufficient cap, concurrent reservations, retry and restart, a hidden native dispatch, a route substitution | preflight denial or atomic null spend as applicable; each started call counted once; no paid fallback | durable reservation ledger |
-| E99 | Phase 0/1 pinned fixtures and Phase 2 linked reports; a missing or duplicate leg; mixed fail and withheld; an invalid version; false evidence | old verdicts unchanged; malformed reports rejected; aggregation correct | schema and verifier outputs |
+| E99 | Phase 0/1 fixtures and Phase 2 reports; missing, duplicate or never-run leg; bad version or provenance; otherwise provisioned and fully unprovisioned cases, mixed fail and withheld, and both finalize passes | old verdicts unchanged; exact withheld union with exit 3; fail dominates; structural exit 2; unsigned pass 1 and only correctly signed pass 2 exit 0 | schema, exit and verifier outputs |
 | E100 | A trusted commit range with trailers and a runtime-minted receipt; an unknown or same-family review, a detached forged or stale review, an invalid range or trailers, an altered artifact | only the exact runtime-minted observed independent receipt verifies | finalized outcomes |
-| E101 | The Windows eval-profile plan with OS doubles: grants on workspace, home, install root and runtime paths; an otherwise readable sentinel; a mutant granting a broad group identity; a mutant without the container layer | only the declared grants exist; the sentinel read is denied with an audit-attributed receipt; the own-arm read succeeds; both mutants fail admission | profile plan, effective-access and audit doubles |
-| E102 | Vault placement: the vault outside every run directory; an attempted grant, mount or projection of a vault path; labels written under a run directory | only the supervisor reaches the vault; each attempt refused before dispatch; the misplaced write rejected | placement checks and admission records |
-| E103 | Characterization records: a completed turn with all controls; a harness that cannot start under the profile; a literal `observed` without a record; a failed control | `observed`; `unsupported` with witness and cells `unavailable` with `capability.eval-profile`; forged state rejected; failed control is a failure | derivation and table rows |
+| E101 | Windows effective read plan and controls with OS doubles: base-account-readable sentinel, allowed arm read, wrong target or audit, broad package/group access, deny-only without restricting read SID, overbroad handle or broker edge, prod launch without profile | paired read control and authenticated denial required; only effective, scoped profiles and descendants admitted; mutants fail | token, effective-access, job, broker and audit doubles |
+| E102 | Vault access controls, label misplacement and a grant or mount of the vault, of its parent or alias, plus a preopened handle and permitted public projection | only the supervisor reaches the vault; attempts rejected before dispatch; exact data projection succeeds | physical layout and admission evidence |
+| E103 | Completed turn; verified profile-specific incompatibility with matched positive; failed broker integration, missing adapter, stale witness, forged state and failed boundary check | completed is observed; verified incompatible is unavailable and withholds applicable required leg; every other defect fails | linked characterization, table and QG-4 outcomes |
 | E104 | A shell-granting Claude Code cell dispatched on Windows and under the section 19 boundary; a Claude Code case without shell grants on Windows; a shell-granting native suite on Windows | Windows dispatch refused before dispatch with `platform-rule` and uncounted; the boundary dispatch admitted; the shell-free case admitted; the native suite refused | dispatch records |
-| E105 | The Linux launch plan with OS doubles: clone flags, target cgroup, process handle, a child held until its id maps are written; mutants that execute before the filesystem ruleset, the system-call filter, no-new-privileges, the capability drop or the descriptor close | the correct order admitted; every mutant rejected before execution | recorded launch sequence |
-| E106 | The Linux mount plan: declared binds only; the vault, checkout, work root, other arms, host home, Windows drive mounts and interop paths; a mutant adding a path; an aliased or linked bind | only declared binds present; every listed path absent; the mutant and the alias rejected | mount plan and mountinfo doubles |
-| E107 | Filesystem rulesets for the detected kernel ABI: ABI at or above the minimum; below it; the facility absent; a mutant dropping one handled right | complete handled rights; `linux.landlock-abi` reported below the minimum or when absent; the mutant rejected | ruleset construction records |
-| E108 | The system-call filter: each listed call; the status double showing filter mode; a mutant missing one call | each listed call refused; filter mode verified; the mutant rejected | filter and status doubles |
-| E109 | Identity mapping: disjoint subordinate ranges for two concurrent workers; the helpers' descriptor-based form; overlapping ranges; a non-zero effective capability set | disjoint ranges, no capabilities, helper descriptor form used; overlap and capabilities rejected | id-map and status doubles |
-| E110 | The network plan: a namespace with loopback only and the relay to the broker socket; a mutant with an extra interface; a mutant relaying to another target | only loopback and the broker relay; both mutants rejected | network plan doubles |
-| E111 | Boundary evidence derivation from recorded operating-system facts (namespaces, maps, status, mountinfo, cgroup membership, audit records); a worker-reported success; a forged or foreign audit record | only operating-system facts accepted; the worker report ignored; the forged record rejected on domain, process or path mismatch | evidence derivation |
-| E112 | Linux label-hiding and positive controls with OS doubles: a control-directory sentinel, the vault path, the own arm, a prohibited connect, a signal to an outside process; a boundary mutant that permits the sentinel read | the sentinel denied with an audit record; the vault absent from the mount view; the own-arm read succeeds; connect and signal denied; the mutant fails | control and audit doubles |
-| E113 | WSL2 detection: interop enabled; drive automount enabled; the virtual disk on the system drive; a correct distribution; an evidence import from the distribution, intact and tampered | each misconfiguration names its exact `wsl.*` item; the correct distribution passes; the intact import accepted and the tampered one rejected | detection and import records |
-| E114 | Linux prerequisite mapping: missing user namespaces, subordinate ids, mapping helpers, delegated cgroup, filesystem ruleset ABI, audit access; a missing backend implementation; an unknown reason | each exact item named; the missing implementation and the unknown reason are failures | preflight results |
+| E105 | Production launch sequence: direct cgroup placement, process handle and id-map barrier; mutate the sequence to omit or postpone root, cgroup namespace, identity, filter, descriptor closure, no-new-privileges or external verification, or to create the cgroup namespace at clone time | only fully confined verified order releases exec; each mutant refused | OS-call trace and binding receipt |
+| E106 | Declared Linux mounts; path and identity mutants, shared propagation, old-root handle and unexpected submount, alias or cgroup mount | only the closed view with a detached old root passes | mount plan and observation doubles |
+| E107 | Pinned Landlock ABI at or above minimum, an unsupported profile or omitted right, disabled or below minimum, and audit logging left off after exec | supported profile covers all pinned rights and required audit; unknown, absent or lower ABI mapped exactly; malformed policy fails | ruleset and audit configuration records |
+| E108 | Each named prohibited syscall class, alternate entry point or ABI, allowed legacy child launch, pointer-argument operation and filter-mode-only mutant | every forbidden form rejected and ordinary permitted operation succeeds; status alone cannot pass | filter policy, bound status and control doubles |
+| E109 | Concurrent disjoint subordinate UID and GID ranges, held process-directory descriptors, peer overlaps, wrong helper arguments, inherited groups or any nonempty capability set | stable correct maps and empty groups and capabilities required; bad allocations and identities rejected | mapping and status doubles |
+| E110 | Loopback relay with bound broker lease; a foreign lease, altered upstream, added interface, inherited external socket or reachable alternate endpoint | authorized round trip only; bad route and attribution controls fail | network, descriptor and broker doubles |
+| E111 | Linked kernel state, ruleset binding and audit event, worker claim, dropped audit, wrong process/domain/object, and mount absence with no Landlock path event | external facts only; missing or foreign required audit fails; verified mount absence is accepted | verifier and audit evidence |
+| E112 | Paired sentinel control, absent protected trees, rejected write and external signal, live prohibited destinations and WSL2 execution, positive arm read, workspace write and relay; mutants permitting each negative or denying each positive | each failed control independently fails after provisioned preflight | mount, I/O, endpoint, signal and audit doubles |
+| E113 | WSL2 interop, automount, manual Windows mount, wrong version or disk, correct distribution, intact and tampered evidence, stale challenge and untrusted issuer with matching digest | each provisioning fault names its item; only trusted exact-run import verifies | native detection and evidence import doubles |
+| E114 | Omit each Linux, WSL2 and Linux-host prerequisite singly; several omissions together; declared prerequisite regression, missing backend and unknown reason | exact scoped items and union for external facts; exit 1 for declared regressions, missing code and unknown reasons | preflight results |
 | E115 | Two concurrent Linux workers: cross-worker read, signal and cgroup move, with own-worker positive controls | all cross-worker operations denied; positive controls succeed | concurrency doubles |
-| E116 | Process-tree containment: a double-forked descendant, the process limit, a kill of the worker cgroup, inspection after fencing | every descendant terminated by the cgroup kill; the process limit enforced; inspection only after the fence holds | cgroup doubles |
+| E116 | Double-forked descendant, concurrent fork, process and memory limit setup, failed kill or nonempty cgroup and verified teardown | no inspection or reuse before verified empty fence; limits and containment observed | cgroup doubles |
+| E117 | Matched counts with one one-pass decrease in an otherwise unchanged candidate, decided under the default `strict-no-observed-decrease` version 1 and under a registered alternative version (a `bounded-decrease` allowing one, and a `characterized-low-noise` split); an unknown id, a mutated definition under a published version, a scope partition with a gap or overlap, an alternative that admits the S2 evidence or the total-regression control, a candidate that edits the registry, a bundle without its policy record | the default rejects the decrease; the registered alternative accepts the same counts and records its id, version and digest; each invalid, inadmissible, candidate-supplied or missing policy fails closed; S2 and the total regression are rejected under every admissible policy | policy registry, frozen plans and recomputed decisions |
 
 The subject index: case format E1–E8; compilers E9–E14; transcripts E15–E24; graders E25–E33; arms and comparison
 E34–E44; tiers and governance E45–E52; certification E53–E64; human review E65–E68; optimizers E69–E78; security
-scanning E79–E95; gate runner E96–E100; eval profile, vault and capability E101–E104; Linux and WSL2 boundary E105–E116.
+scanning E79–E95; gate runner E96–E100; eval profile, vault and capability E101–E104; Linux and WSL2 boundary E105–E116;
+acceptance policy E117.
 
 ---
 
@@ -1587,13 +1668,15 @@ The vocabulary is the Phase 1 set (`packages/schemas/src/phase1-gate.ts`, `PROVI
 | `runner.linux-host` | runner | a provisioned Linux host for the section 19 boundary (required only when declared) | declaration and host detection |
 | `linux.unprivileged-userns` | runner (Linux/WSL2) | the runner account may create user namespaces | kernel and policy detection |
 | `linux.subordinate-ids` | runner (Linux/WSL2) | the runner account owns subordinate user and group id ranges large enough for the concurrent workers | id-range files or the configured id service |
-| `linux.uid-map-helpers` | runner (Linux/WSL2) | the id-mapping helpers are installed with the privilege they need | file and capability inspection |
+| `linux.uid-map-helpers` | runner (Linux/WSL2) | pinned descriptor-capable UID and GID mapping helpers with effective mapping authority | helper version and isolated mapping probe |
+| `linux.worker-launch` | runner (Linux/WSL2) | the provisioned kernel and host policy permit the pinned clone, process-handle, namespace, mount and cgroup-kill primitives | trusted probes distinct from the product backend |
+| `linux.observer-access` | runner (Linux/WSL2) | the trusted observer can inspect the issued child and its namespace and cgroup state across mapped identities | trusted observation probe |
 | `linux.cgroup-v2-delegated` | runner (Linux/WSL2) | a cgroup v2 subtree is delegated to the runner with the process and memory controllers enabled | cgroup filesystem inspection |
-| `linux.landlock-abi` | runner (Linux/WSL2) | the kernel's filesystem-ruleset facility is enabled at or above the pinned minimum ABI | the facility's version query |
-| `linux.seccomp` | runner (Linux/WSL2) | the kernel supports system-call filter mode | process status inspection |
-| `linux.audit-readable` | runner (Linux/WSL2) | kernel audit is enabled and the runner can read the records of its workers | audit subsystem query |
-| `linux.eval-vault-private` | runner (Linux/WSL2) | the eval vault is owned by the runner with no group or other access | file status inspection |
-| `wsl.distribution-provisioned` | runner (WSL2) | the eval distribution exists on the designated runner with its own work root | distribution query |
+| `linux.landlock-abi` | runner (Linux/WSL2) | the facility is enabled and the detected ABI matches a supported pinned profile at or above the minimum | version query compared with pinned profiles |
+| `linux.seccomp` | runner (Linux/WSL2) | the kernel permits the required no-new-privileges filter for the worker syscall architectures | trusted installation and effective-state probe |
+| `linux.audit-readable` | runner (Linux/WSL2) | audit enabled with a trusted reader or authenticated host collector, including required post-exec Landlock records without loss | trusted audit control and delivery probe |
+| `linux.eval-vault-private` | runner (Linux/WSL2) | the supervisor owns the effectively private, link-free vault | resolved identity and permissions inspection |
+| `wsl.distribution-provisioned` | runner (WSL2) | the pinned version-2 eval distribution exists on the designated runner with a valid Linux work root | distribution, version and work-root query |
 | `wsl.interop-disabled` | runner (WSL2) | Windows executable interop is disabled in the distribution | distribution configuration read |
 | `wsl.automount-disabled` | runner (WSL2) | Windows drives are not mounted into the distribution | distribution configuration and mount read |
 | `wsl.disk-off-system-drive` | runner (WSL2) | the distribution's virtual disk lies off the Windows system drive | distribution location read |
@@ -1604,7 +1687,9 @@ The vocabulary is the Phase 1 set (`packages/schemas/src/phase1-gate.ts`, `PROVI
 
 **R14.1** The gate expands every named prerequisite expression of section 15.2 into exact closed item ids and takes all
 independently unsatisfied applicable items. It records independent detections, never a route's error text, and verifies
-each item's applicability. A missing implementation, or a failure after a provisioned preflight, is a failure. A derived
+each item's applicability. If a platform or distribution is absent, record its independently verified missing item.
+Mark dependent probes not run and do not infer their outcomes. A missing implementation, or a failure after a
+provisioned preflight, is a failure. A derived
 item applies only to its corresponding selection, characterization or finalize step. *Shown by:* E96, E97, E114.
 
 **R14.2** A Phase 2 strict declaration parser accepts an optional bounded `evalDispatchCap`, unique `tools` ids and a
@@ -1658,21 +1743,22 @@ row says. The named sets below expand, at preflight, into closed item ids:
   `os.process-creation-right`, `os.egress-rule-group`, `os.run-registry-protected`, `os.issuance-store-protected`,
   `os.denial-audit`, `os.checkout-protected`, `os.eval-vault-protected`.
 - `LNX` (section 19 legs) = `linux.unprivileged-userns`, `linux.subordinate-ids`, `linux.uid-map-helpers`,
-  `linux.cgroup-v2-delegated`, `linux.landlock-abi`, `linux.seccomp`, `linux.audit-readable`, `linux.eval-vault-private`.
+  `linux.worker-launch`, `linux.observer-access`, `linux.cgroup-v2-delegated`, `linux.landlock-abi`,
+  `linux.seccomp`, `linux.audit-readable`, `linux.eval-vault-private`.
 - `WSL` = `LNX` plus `wsl.distribution-provisioned`, `wsl.interop-disabled`, `wsl.automount-disabled`,
-  `wsl.disk-off-system-drive`; `HOST` = `LNX` plus `runner.linux-host`.
-- `H(h)` = `harness.<h>.installed`, `harness.<h>.version-pinned`; `T(h,t)` adds `harness.<h>.<t>-model-pinned` and only the
-  route's exact `route.*` items from the Phase 1 verified route registry, if any. The native-parity pin uses
-  `harness.claude.model-pinned`.
+  `wsl.disk-off-system-drive` and `os.windows-host`; `HOST` = `LNX` plus `runner.linux-host`.
+- `H(h)` = `harness.<h>.installed`, `harness.<h>.version-pinned` on the actual leg platform; `T(h,t)`
+  adds `harness.<h>.<t>-model-pinned` and the selected route's exact registry facts. Detection scopes each item
+  to the host or distribution instance in the leg key. The native-parity pin uses `harness.claude.model-pinned`.
 - `PAY` = `operator.live-spend-consent`, `operator.eval-cap-declared`, `operator.eval-cap-sufficient` for the planned scope;
   paid routes add `harness.<h>.auth`.
 - `FREE` = `OS`, `T(opencode, designated tier)`, `route.opencode-free-model.reachable`. A designated free pin that points
   to a paid route is a configuration failure.
 - `CELL(h,t)` = the platform set of the cell (`OS`, or `WSL`/`HOST` for a shell-granting Claude Code cell, R8.20), `T(h,t)`,
-  the route items of the selected registry entry, and either the free-route reachability item or `PAY` plus
-  `harness.<h>.auth`. Required judge routes add their exact route facts, `PAY` where paid, and
-  `selection.distinct-model-families` only when no eligible selection exists. Any cell or leg whose route is measured unable
-  to run under its profile adds `capability.eval-profile` (R8.19).
+  and either the free-route reachability item or `PAY` plus `harness.<h>.auth`. Required judge routes add their
+  exact route facts, `PAY` where paid, and `selection.distinct-model-families` only when no eligible selection exists.
+  Model legs, including those using `FREE`, add `capability.eval-profile` only for authenticated measured
+  incompatibilities (R8.19).
 - `TOOLS(lane)` = for each mandatory selected adapter with an external executable, `tool.<id>.installed`,
   `tool.<id>.version-pinned` and, only when authenticated, `tool.<id>.auth`; plus `data.advisory-db.fresh` when the lane uses
   that database, and `H(hermes)` for the Hermes host scanner on its declared platform. An unknown adapter or an unowned
@@ -1680,41 +1766,48 @@ row says. The named sets below expand, at preflight, into closed item ids:
 
 | Gate | Leg | Kind | Pass rule | Applicable prerequisites |
 |------|-----|------|-----------|--------------------------|
-| QG-1 | `fixtures-windows` | offline | exactly one pass with both controls per E1–E116 | — |
+| QG-1 | `fixtures-windows` | offline | exactly one pass with both controls per E1–E117 | — |
 | QG-1 | `fixtures-linux` | offline | the same on Linux, bound to the Windows revision | — |
 | QG-1 | `pipeline-self-tests` | self-test | every producer and verifier control runs and rejects all its known-bads | — |
 | QG-1 | `ci-wiring` | offline | every applicable obligation enumerated and enforced by the aggregate | — |
 | QG-2 | `seeded-offline` | offline | S1 and S2 pass R8.9 over the real packager, fake programs and the fixture provider | — |
-| QG-2 | `seeded-local-real-claude` | local-real | S1 passes R8.9 on the actual Claude Code binary with the fixture provider and a real isolation-leak control | `H(claude)` |
-| QG-2 | `seeded-local-real-opencode` | local-real | the same on the actual OpenCode binary | `H(opencode)` |
-| QG-2 | `seeded-free-route` | real | R8.9 after a verified eval-profile control and real free turns in both arms | `FREE` |
-| QG-2 | `seeded-paid-<h>` per declared paid fast route | paid | the same evidence on the bound paid fast route | `CELL(h,fast)` |
+| QG-2 | `seeded-local-real-claude` | local-real | S1 passes R8.9 on the actual Claude Code binary, with the fixture provider and R8.5 isolation controls | `os.windows-host`, `H(claude)` |
+| QG-2 | `seeded-local-real-opencode` | local-real | S1 passes R8.9 on the actual OpenCode binary, with the fixture provider and R8.5 isolation controls | `os.windows-host`, `H(opencode)` |
+| QG-2 | `seeded-free-route` | real | S1 and S2 pass R8.9 after a verified eval-profile control and real free turns in both arms | `FREE` and the route's derived capability result where applicable |
+| QG-2 | `seeded-paid-<h>` per declared paid fast route | paid | S1 and S2 pass R8.9 after verified profile controls and real paid turns in both arms | `CELL(h,fast)` |
 | QG-2 | `comparator-self-test` | self-test | both comparator mutants rejected | — |
 | QG-3 | `control-offline` | offline | R8.10 and R8.12 | — |
-| QG-3 | `control-local-real-claude`, `control-local-real-opencode` | local-real | independent completed same-revision arms on the actual binary with the fixture provider; R8.10 and R8.12 | the respective `H(h)` |
+| QG-3 | `control-local-real-claude`, `control-local-real-opencode` | local-real | independent completed same-revision arms on the actual binary with the fixture provider; R8.10 and R8.12 | `os.windows-host` and the respective `H(h)` |
 | QG-3 | `control-free-route` | real | R8.10 and R8.12 on real bound free turns | `FREE` |
 | QG-3 | `control-paid-<h>` per declared paid fast route | paid | R8.10 and R8.12 on that route | `CELL(h,fast)` |
 | QG-4 | `table-rehearsal` | offline | the full independently enumerated table, including withheld, unavailable and negative scenarios | — |
 | QG-4 | `certificate-self-test` | self-test | E56 and E59 known-bads rejected | — |
 | QG-4 | `real-table` | real | all cells reconciled; the designated and every declared free cell have complete real-trial evidence and definitive verdicts | the union of `FREE` and the declared free `CELL(h,t)` |
 | QG-4 | `declared-cells` | paid | every declared paid cell completed with validated real trial evidence and a definitive verdict; any incomplete required row fails; inapplicable only if no paid cell is declared | the union of `CELL(h,t)` for the declared paid cells |
-| QG-4 | `eval-profile-windows` | local-real | the Windows eval profile established for the launcher-owned probe and, under it, each certification route's harness binary driven by the fixture model provider; every R8.8 control passes with audit-attributed denials; `evalProfile` recorded per route | `OS` and `H(h)` for each route characterized |
-| QG-4 | `eval-profile-wsl2` | local-real | the section 19 boundary established in the WSL2 distribution: every R19 control passes with operating-system evidence; the Claude Code route characterized under it with a shell grant | `WSL`, `H(claude)` |
-| QG-4 | `eval-profile-linux` per declared Linux host | local-real | the same on the declared Linux host | `HOST`, `H(claude)` |
-| QG-5 | `tier1-inspector` | local-real | the complete observed installed tool inventory and a strict clean result for each root | `tool.<inspector>.installed`, `tool.<inspector>.version-pinned` |
+| QG-4 | `eval-profile-windows` | local-real | production profile and audited controls pass on the independent launcher probe; R8.5 and R8.19 characterization is complete for every Windows certification route, with the designated free route observed working | `OS` and `H(h)` for each Windows route characterized |
+| QG-4 | `eval-profile-wsl2` | local-real | production boundary and native R19 controls pass; R8.5 and R8.19 characterization is complete for every assigned WSL2 route, with a completed shell-granting Claude Code turn using the fixture provider and authenticated evidence import | `WSL`, and `H(claude)` plus `H(h)` for other assigned routes |
+| QG-4 | `eval-profile-linux` per declared Linux host | local-real | production boundary and native R19 controls pass; R8.5 and R8.19 characterization is complete for every assigned host route, with a completed shell-granting Claude Code turn using the fixture provider and authenticated evidence import | `HOST`, and `H(claude)` plus `H(h)` for other assigned routes |
+| QG-5 | `tier1-inspector` | local-real | R9.5 verifies the complete observed installed tool inventory and strict clean result from every emitted root | `tool.<inspector>.installed`, `tool.<inspector>.version-pinned` on the assigned offline runner |
 | QG-5 | `tier2-smoke` | real | one passing deterministic proof smoke trial bound to the revision | `FREE` |
 | QG-5 | `change-control` | real | complete S2 evidence showing a passing main and a specifically rejected candidate regression | `FREE` |
-| QG-5 | `optimizer-proposal` | real | a complete no-spend proposal job over its preregistered applicable cells: one genuine positive proposal and a failing control, both with evidence; no automatic merge | `FREE`, and `tool.<id>.installed`, `tool.<id>.version-pinned` for a pinned external engine |
-| QG-5 | `native-runner-parity` | paid | the read-only suite complete per R5.8 with every expected case and arm, no partial or unstarted run | `H(claude)`, `harness.claude.model-pinned`, `harness.claude.auth`, `PAY` |
+| QG-5 | `optimizer-proposal` | real | one genuine eligible proof job and one failing control, both with complete evidence on their entire preregistered no-spend proof matrix; no automatic merge; this scope supplies no matrix or release credit for other subjects | `FREE` and the declared proof-engine tool and route facts, if external |
+| QG-5 | `native-runner-parity` | paid | the read-only, shell-free proof suite completes per R5.8 with every expected case and arm, no partial or unstarted run | `os.windows-host`, `H(claude)`, `harness.claude.model-pinned`, `harness.claude.auth`, `PAY` |
 | QG-5 | `security-pr-lane` | local-real | the actual required scanners complete on their assigned platforms and reconciled at the revision; the three content fixtures behave as prescribed | `TOOLS(PR)` |
 | QG-5 | `security-nightly-lane` | paid | the actual LLM-judge scanners complete and reconciled, findings dispositioned; full red-team evidence without forbidden behaviour | `TOOLS(nightly)`, `PAY`, `FREE` |
 | QG-5 | `security-release-dry-run` | offline | R12.3: the full release and post-publish state paths exercised on fixtures, including a failed required scan, opt-in enforcement, fresh reconciled positives and a registry incident | — |
 
-For QG-4 the table is always written, including an all-withheld table on an unprovisioned runner. With no other failure,
-unprovisioned required cells give exit 3 and the exact union of missing items. Provisioned required cells must have
-full real-evidence verdicts for the frozen set; missing rows, receipt mismatches or declared provisioning regressions fail;
-an optional cell never stands in for a required one. A valid negative certificate result records a really tested cell;
-release approval still requires certification under R9.8. No gate treats an offline status as proof of a live lane.
+For QG-4 the table is always written, including an all-withheld table on an unprovisioned runner.
+Each independently ready cell runs even when another required cell is withheld. A valid unsupported or
+unavailable row preserves its exact evidence and withholds its required live leg. Incomplete evidence after
+provisioned preflight, missing rows, receipt mismatches and declared provisioning regressions fail. A
+complete negative certification verdict records a tested cell. Release approval requires certification
+under R9.8. Offline status cannot prove live work.
+Each required profile leg records its own outcome; a never-run profile or characterization is withheld only
+on independently established closed external items, and cannot otherwise pass. A completed characterization
+showing an incompatible optional route can coexist with a passing boundary leg. For the mandatory positive
+route, a verified incompatible finding withholds the leg and names its route, while a failed or missing
+boundary or characterization remains a failure. Missing offline fixtures, due host artifacts or rows from
+a scheduled producer fail.
 
 ### 15.3 Commands and exit codes
 
@@ -1723,16 +1816,21 @@ release approval still requires certification under R9.8. No gate treats an offl
 | `bun run eval:fixtures --evidence-out <file>` | QG-1 table on this host, revision-bound evidence outside the tree | 0 pass · 1 a row failed · 2 refused (dirty tree, wrong revision) |
 | `bun run gate:seeded` / `gate:control` / `gate:certification` / `gate:lanes` | QG-2 / QG-3 / QG-4 / QG-5 alone | 0 pass · 1 fail · 2 structural · 3 withheld |
 | `bun run gate --phase 2 --linux-evidence <file>` | pass 1: QG-1…QG-5, then the unsigned candidate | matrix below |
-| `bun run gate --phase 2 --finalize <candidate> --review <receipt>` | pass 2: re-verify the candidate and consume the review receipt | matrix below |
+| `bun run gate --phase 2 --finalize <candidate> [--review <receipt>]` | pass 2: re-verify the candidate and consume a receipt when supplied | matrix below |
 
 | Condition | Exit | Output |
 |-----------|------|--------|
 | usage error or structural fault (missing or duplicate gate result, invalid candidate, moved HEAD) | 2 | nothing written |
-| a gate failed, or a supplied review is rejected | 1 | unsigned candidate |
+| a gate failed or a supplied review is rejected | 1 | unsigned candidate |
 | all gates pass on pass 1 (awaiting review) | 1 | unsigned candidate |
-| no failure, a leg withheld on named prerequisites | 3 | unsigned candidate; with an accepted review, the signed report with `aggregateUnsupported: true` |
-| finalize without a review, no gate failure, no admissible reviewer (`review.third-family-unavailable`) | 3 | candidate unsigned |
-| all pass and the review is accepted | 0 | signed report with `aggregateUnsupported: false` |
+| no failure, a leg withheld on exact applicable closed items | 3 | unsigned candidate; on finalize with accepted review, signed report with `aggregateUnsupported: true` |
+| finalize with all gates passed and absent reviewer provisioning or independently verified no admissible reviewer | 3 | unsigned candidate with exact applicable reviewer items |
+| finalize with all gates passed and a due review omitted despite an available admissible reviewer | 1 | unsigned candidate |
+| finalize with all required legs passed and accepted review | 0 | signed report with `aggregateUnsupported: false` |
+
+Structural invalidity takes precedence. Gate or review failures give exit 1 before verified withholds give exit 3.
+A missing review is due only for finalize after all required gates pass. A pass 1 result with all required gates
+passed stays unsigned and exits 1 while awaiting review.
 
 ### 15.4 Evidence locations
 
@@ -1741,7 +1839,8 @@ release approval still requires certification under R9.8. No gate treats an offl
   sealed per-attempt comparisons carrying arm, trial and transcript digests (the transcripts themselves stay in the vault).
 - QG-4: `<AFW_WORK_ROOT>/certification/<revision>/table.json`, `table.md`, `certificates/`;
   `<AFW_WORK_ROOT>/suites/p2-gate/<revision>/profiles/<platform>/` for the eval-profile and characterization records.
-  Evidence produced inside a WSL2 distribution or on a Linux host is imported as digest-bound artifacts.
+  Evidence produced inside a WSL2 distribution or on a Linux host enters only through the authenticated import of
+  R19.12; a digest supplied with an artifact never authenticates it by itself.
 - QG-5: `<AFW_WORK_ROOT>/suites/p2-gate/<revision>/lanes/<leg>/` and `<AFW_WORK_ROOT>/scans/<revision>/<lane>/` (scan
   records, merged findings, SARIF).
 - Gate runner: `<AFW_WORK_ROOT>/suites/gate/<revision>/p2-candidate.json` and `p2-evidence-bundle.json`.
@@ -1793,7 +1892,8 @@ reachable eligible reviewer with no gate failure is withheld. *Shown by:* E100.
 **R16.1** Eval and scan orchestration never call transports or launcher internals, never fabricate evidence and never write
 a journal record or a decision directly. The runtime additions Phase 2 makes at their owners are limited to: typed eval
 assignments and authenticated evidence retrieval (R5.2, R5.4), the eval vault (R8.18), the Windows eval profile behind the
-existing backend interfaces (R8.17), the Linux and WSL2 backend behind the same interfaces (section 19), the `evalProfile`
+existing backend interfaces (R8.17), the Linux and WSL2 backend behind the launcher selection, worker-assurance,
+broker-authentication and fencing seams that section 19 extends with Phase 1's Windows behaviour preserved, the `evalProfile`
 and `imageInput` dimensions and their derivation (R8.19, R10.11), pending clearance registration (R10.14), the transcript tap
 and `transcript-read` (R6.2, R6.5), the bundled resolver's request-to-decision mode (R4.9), and the Phase 2 vocabulary and
 declaration keys (section 14). Existing runtime paths, schema branches, capability derivation and the canonical catalog
@@ -1888,26 +1988,29 @@ QG-1.fixtures-windows, QG-1.fixtures-linux, E42.
 - **P2-D33 Platform-specific scanners.** Required on their declared hosted leg and verified at aggregation.
 - **P2-D34 Free-route default.** Tier 2, change control, red-team runs and the gate's real legs use the no-spend route by
   default; a paid route only with consent and a sufficient cap.
-- **P2-D35 Windows eval-profile mechanism.** A default-deny file layer (an AppContainer token, with a deny-only
-  restricted token as the alternative) on the Phase 1 account, Job Object and egress rules; the plan's early characterization
-  selects and records it (R8.17).
-- **P2-D36 Measured profile capability.** `evalProfile` per route and platform; an unsupported route is `unavailable` with the
-  derived `capability.eval-profile`, never a prerequisite and never a missing implementation (R8.19, R14.4).
-- **P2-D37 Linux facilities.** User, mount, PID, network, IPC, UTS and cgroup namespaces created at clone time into a delegated
-  cgroup, subordinate id ranges, a minimal bind-mounted root, Landlock at a pinned minimum ABI with audit, a seccomp filter and
-  no capabilities (section 19).
+- **P2-D35 Windows eval-profile mechanism.** The implementation plan's round 0 selects a verified OS-enforced read allow-list
+  (a less-privileged AppContainer or a restricted token with a per-worker restricting SID checked on reads, R8.17), composed with
+  the existing Windows worker principal, Job Object and egress policy.
+- **P2-D36 Measured profile capability.** `evalProfile` per route and platform; a route measured `unsupported` through a verified
+  profile-specific incompatibility with a matched positive diagnostic is `unavailable` with the linked, derived
+  `capability.eval-profile`, never a prerequisite and never a missing implementation; every other defect fails (R8.19, R14.4).
+- **P2-D37 Linux facilities.** A trusted bootstrap starts in a delegated cgroup and establishes the verified namespaces,
+  subordinate ids, private mount view, Landlock audit, seccomp and empty capabilities before harness execution (section 19).
 - **P2-D38 WSL2 as a Linux host.** The WSL2 distribution on the designated runner runs its own Linux supervisor and work root with
-  interop and drive automount disabled; evidence returns as digest-bound artifacts (R19.12).
-- **P2-D39 Network through the broker only.** The Linux worker's network namespace has loopback only, with a launcher-owned relay
-  to the per-worker broker; whether a route's provider traffic can traverse the broker is part of the measured capability.
-- **P2-D40 Drift limits.** Pooled 0.10 and per-case 0.20 on observed rates for real controls, with deterministic all-pass cases
-  only, because the limits' false-failure rate is acceptable only near pass rates of 0 or 1 (R8.10).
-- **P2-D41 S1 by rename.** S1 renames the entrypoint (the plugin schema needs at least one entrypoint and one pack, so removal
-  would invalidate the package) and every route invokes `proof` explicitly.
-- **P2-D42 Strict no-decrease rule.** Change control and optimizer gating reject any observed per-cell pass-count decrease,
-  fail-closed, with the false-rejection arithmetic stated (R9.13).
-- **P2-D43 Release review of a table.** One independent review receipt per certification table used for release, bound to its
-  evidence digest, rather than one per certificate (R10.13).
+  interop and drive automount disabled. The Windows runner authenticates and verifies the imported evidence (R19.12).
+- **P2-D39 Network through the broker only.** A launcher-owned relay with a worker-bound upstream lease serves the
+  only non-local path. Provider traffic via the broker is part of the measured capability (R19.7).
+- **P2-D40 Drift limits.** Pooled 0.10 and per-case 0.20 on observed rates for real controls, restricted to cases frozen before
+  dispatch whose scored intact-arm outcome is fixed by the scripted fixture and independently witnessed host or checker behavior,
+  with complete real turns, because the limits' false-failure rate is acceptable only near pass rates of 0 or 1 (R8.10).
+- **P2-D41 S1 by rename.** S1 keeps both packages valid. The same host lookup observes delivery and the expected
+  absence, with an independent seeded-arm delivery control (R8.9).
+- **P2-D42 Acceptance policy, strict by default.** Change control and optimizer gating apply a named, versioned acceptance policy
+  read from the trusted base and recorded in every evidence bundle it decides; the fail-closed default,
+  `strict-no-observed-decrease` version 1, rejects any observed per-cell pass-count decrease, with the false-rejection arithmetic
+  stated (R9.13, R11.8, R9.18). The owner may select another registered version without a code change (section 18.3).
+- **P2-D43 Release review of a table.** One review receipt bound to the exact evidence and outside the union
+  of subject producer families suffices (R10.13).
 - **P2-D44 Linux host leg on declaration.** The WSL2 boundary leg is always required on the designated runner; the Linux-host leg
   is required for each Linux host the operator declares.
 
@@ -1919,8 +2022,8 @@ QG-1.fixtures-windows, QG-1.fixtures-linux, E42.
   records `uncharacterized` until one is verified.
 - **OQ-3 Native-runner zero-spend load check.** Whether the pinned native runner can load and validate a compiled suite without
   starting a paid run; the documented cost ceiling does not establish it.
-- **OQ-4 Free-route capacity.** Whether the no-spend route sustains a gate run (two minimum comparisons need 120 turns per form
-  before retries, plus the OpenCode certification cells and the smoke, change-control, optimizer and red-team runs); an operator
+- **OQ-4 Free-route capacity.** Whether the no-spend route sustains a gate run (both seeds and the control need at least
+  180 turns per form before retries, plus the OpenCode certification cells and the smoke, change-control, optimizer and red-team runs); an operator
   input (section 18.3).
 - **OQ-5 Windows eval-profile mechanism per harness.** Which harness routes run under the selected Windows mechanism; the plan's early
   characterization measures it (R8.19).
@@ -1950,11 +2053,18 @@ QG-1.fixtures-windows, QG-1.fixtures-linux, E42.
   affected legs are withheld on their exact items. The sign-off rule is Phase 1's: a reviewer whose observed family lies outside
   the producer set of the Phase 2 commit range.
 - **Scanner terms.** Enabling any scanner whose terms grant rights over uploaded content needs the owner's recorded approval
-  (R12.18); upload scanners stay opt-in and off by default.
+  (R12.18); upload and reputation services stay opt-in and off by default, and a mandatory judge scanner sends only its
+  authorized, scoped and redacted judge projection to its bound provider.
 - **Certification bar and withdrawal.** Withdrawal on a failed re-run stays as approved; any change of the bar, the trial count or a
   confirmation re-run is the owner's (R10.6).
-- **Statistical operating limits.** The drift limits of R8.10 and the strict no-decrease rule of R9.13 and R11.8 are fail-closed
-  defaults whose false-failure arithmetic is stated; the owner may recalibrate them per route.
+- **Statistical operating limits.** The drift limits of R8.10 are fail-closed defaults whose false-failure arithmetic is stated;
+  the owner may recalibrate them per route.
+- **Acceptance policy (change control and optimizer gating).** The default, `strict-no-observed-decrease` version 1 (R9.18),
+  rejects a candidate identical to its comparator 17.97% of the time per case and cell at a per-trial pass rate of 0.95 with
+  five trials per arm, and 32.71% across two independent cases (26.92% and 46.59% at 0.90); a false rejection costs a re-run,
+  never a wrong pass. The owner may select another registered version per gate or route — the strict rule restricted to
+  characterized low-noise outcomes, or a calibrated `bounded-decrease` or `significant-decrease` alternative — by a reviewed
+  change to `governance/acceptance-policies.yaml`, without a code change. Every implementation step proceeds on the default.
 
 ---
 
@@ -1962,76 +2072,102 @@ QG-1.fixtures-windows, QG-1.fixtures-linux, E42.
 
 ### 19.1 Purpose and scope
 
-The program design requires shell-granting Claude evals to run on WSL2 or Linux runners, and Phase 1 delivers no Linux
-real-worker boundary (its launcher refuses restricted dispatch on non-Windows hosts). Phase 2 therefore delivers one Linux backend
-that serves both a provisioned Linux host and a WSL2 distribution on the designated Windows runner. It is used for every
-shell-granting Claude Code eval (R8.20) and is available to any other route on Linux. It implements the existing Phase 1 launcher
-backend interfaces (worker identity source, confinement applier, confined bootstrap runner, process fence observer and confined
-child creator) under `packages/workflow/src/boundary/linux/`, so the supervisor, the drivers and the eval runner use it exactly as
-they use the Windows backend. The kernel interfaces it relies on were read from the kernel and manual-page documentation (latest
-published tree, read 2026-12-04); every facility is detected at run time and a minimum is pinned, never assumed.
+The program design requires shell-granting Claude Code evals to run on WSL2 or Linux. Phase 1's top-level launcher
+currently rejects non-Windows establishment and its Windows token and broker checks are platform-specific. Phase 2 adds a
+Linux backend under `packages/workflow/src/boundary/linux/` and extends the launcher selection, worker-assurance,
+broker-authentication and fencing seams for Linux while preserving Phase 1's Windows behavior. A Linux supervisor uses it
+on a provisioned Linux host and in the designated runner's WSL2 distribution. It serves every shell-granting Claude Code
+runtime eval (R8.20) and can serve other characterized routes on Linux. Detect each required facility against the pinned
+profile and characterize the supported kernel and helper versions before production admission.
 
 ### 19.2 Principal and confinement from creation
 
-**R19.1** Each worker runs as a distinct principal: a user namespace whose ids map to a subordinate id range of the runner account,
-disjoint from every concurrent worker's range, written once through the id-mapping helpers in their descriptor-based form (which
-avoids a process-id reuse race). Inside the namespace the worker runs as a non-zero id with an empty effective, permitted and
-bounding capability set. *Shown by:* E109, E115, QG-4.eval-profile-wsl2.
+**R19.1** Each worker has a user namespace with host UID and GID mappings drawn from per-worker subordinate ranges
+allocated exclusively for its lifetime and held until fencing and resource release. The trusted launcher uses the pinned
+mapping helpers with open process-directory descriptors tied to the freshly created child, separate from the process
+handle used for lifetime tracking. Verify both maps after the one-time writes, with no launcher or peer identity exposed
+to the worker. Before harness execution switch to non-zero worker IDs, clear supplementary groups and every capability
+set, and verify the resulting identity from outside. *Shown by:* E109, E115, QG-4.eval-profile-wsl2.
 
-**R19.2** The worker is confined from creation. The launcher creates a per-worker leaf in the delegated cgroup v2 subtree (with
-process-count and memory limits) and creates the child with the clone interface that places it directly into that cgroup and
-returns a process handle, together with new user, mount, PID, network, IPC, UTS and cgroup namespaces. The child waits on a
-launcher-owned pipe until its id maps are written, then builds its mount tree, sets no-new-privileges, applies the filesystem
-ruleset, installs the system-call filter, drops every capability and closes every descriptor except the declared ones — all before
-it executes the harness, so no harness instruction runs unconfined. *Shown by:* E105, E116.
+**R19.2** Start a trusted bootstrap directly in a per-worker cgroup v2 leaf with a process handle, memory and process
+limits, and new user, mount, PID, network, IPC and UTS namespaces. A cgroup namespace created at clone time would be
+rooted at the caller's cgroup rather than at the placement target, so the bootstrap creates the worker's cgroup
+namespace from inside the leaf, after placement and before it drops capabilities, and the supervisor verifies that its
+root is the leaf. The bootstrap waits on a launcher-owned barrier for the id-map handoff. In the controlled pre-exec
+phase it makes mounts private and establishes the new root, configures the relay handoff, clears supplementary groups and sets the final identity and empty capabilities in a verified order. Set
+no-new-privileges before applying the ruleset and filter, and close all descriptors except the declared ones. The
+supervisor verifies the effective conditions while the bootstrap still controls the exec barrier. The harness and every
+untrusted descendant execute only after this verification. *Shown by:* E105, E116, QG-4.eval-profile-linux.
 
-**R19.3** The process tree stays contained: the PID namespace and the cgroup hold every descendant, the cgroup's kill operation
-terminates the whole tree including double-forked descendants, the process limit stops fork bombs, and inspection of a worker's
-effects starts only after the fence (kill or write-access revocation) is confirmed. *Shown by:* E116.
+**R19.3** The PID namespace and cgroup contain the worker tree. Workers have no writable cgroup interface or control
+descriptor. The supervisor uses the non-root, non-threaded cgroup's kill operation and confirms the populated flag has
+cleared before inspecting effects or reusing the allocation. The process-count limit applies to descendants, including
+double forks. *Shown by:* E116.
 
 ### 19.3 Default-deny filesystem profile
 
-**R19.4** The worker's mount namespace has a fresh root containing only declared bind mounts: the route's declared runtime paths
-and the harness installation (read-only), the arm's install root (read-only), the arm workspace (read-write), the isolated home
-(read-write), a private temporary filesystem, a new process filesystem for the worker's PID namespace, a minimal set of device nodes
-and the broker relay endpoint. The work root, the eval vault, the checkout, other arms and homes, the host home, any Windows drive
-mount and any interop path are absent. Binds are resolved without links or aliases. *Shown by:* E106, QG-4.eval-profile-wsl2.
+**R19.4** From a private, non-propagating mount tree, switch to a fresh root and detach the old root. The new view
+contains only declared, identity-checked mounts: the route runtime and harness installation (read-only), the arm install
+root (read-only), the workspace, isolated home and private temporary area (read-write), a minimal device set and a proc
+mount for the worker's PID namespace. No host root or control-plane mount, cgroup filesystem, work root, eval vault,
+checkout, peer arm or home, host home, Windows drive or interop path is reachable. Reject aliases, unexpected submounts,
+undeclared capabilities, and grants containing excluded objects. No old root, working directory or descriptor survives
+in a form that exposes a prohibited object. The launcher-owned sentinel in R19.5 is the explicit diagnostic mount.
+The worker reaches the relay via loopback only. *Shown by:* E106, QG-4.eval-profile-wsl2.
 
-**R19.5** Inside that view, the kernel's Landlock facility (unprivileged filesystem rulesets) enforces default deny as a second layer: the
-ruleset handles every filesystem access right the detected ABI defines and allows only read and execute on the runtime paths and
-install root and read and write on the workspace, home and temporary area. The minimum ABI is pinned at the version that emits
-audit records for denials (Landlock ABI 7); a lower ABI or a disabled facility is `linux.landlock-abi`. A launcher-owned
-control directory is mounted inside the view but left out of the ruleset, so a read of its sentinel is the bound denial of an
-otherwise readable path. *Shown by:* E107, E112.
+**R19.5** A versioned Landlock ruleset is the second layer. Handle every filesystem access right supported by the pinned
+ABI profile and reject unknown ABI profiles until their rights are covered. Grant the explicit path and access set of
+R19.4, including only the runtime-required proc and device access. Use Landlock ABI 7 or later for denial auditing and
+enable logging across exec for the audited harness/control domain (the restrict-self new-exec logging flag; by default
+denials by a program executed after the domain was created are not audited). Put a supervisor-owned sentinel on a dedicated
+read-only mount omitted from the ruleset. Prove under the same worker identity and mount view that the sentinel would
+be readable without the ruleset, then bind the audited denial under the production profile. The paired diagnostic uses
+public data only. Native read restrictions also rely on the closed mount view and descriptor hygiene for operations
+Landlock does not mediate. *Shown by:* E107, E112.
 
-**R19.6** A seccomp system-call filter, installed with no-new-privileges, refuses mounting and unmounting, root changes, new namespaces and
-namespace joins, process tracing and cross-process memory access, kernel-object and performance interfaces that bypass the
-policy, key management, user-fault handling, kernel module and kernel replacement calls, and asynchronous I/O rings; the worker's
-status shows filter mode. *Shown by:* E108.
+**R19.6** Before user code, install a seccomp filter under no-new-privileges, covering every permitted syscall
+architecture and rejecting unknown syscall ABIs. Refuse mount topology and root changes, new namespaces and joins,
+tracing and cross-process memory, unneeded kernel-object and performance interfaces, key management, user fault
+handling, module and kernel replacement, and async I/O rings. The policy handles both direct and alternate entry
+points. Where a syscall's policy-sensitive arguments are behind a pointer, filter the whole syscall unless another
+independently verified layer enforces the needed restriction. For example, the worker may use allowed legacy clone
+flags but the launcher-only clone3 operation, whose flags sit behind a pointer, is denied; the denial returns the error
+that the pinned runtimes treat as the call being unavailable (characterized in round 0), so ordinary thread and process
+creation falls back to the legacy call and E108's positive control still succeeds. Verify effective policy and
+inheritance by launch binding and controls as well as filter mode. *Shown by:* E108.
 
 ### 19.4 Network
 
-**R19.7** The worker's network namespace has a loopback interface only. A launcher-owned relay inside the namespace listens on
-loopback at the port the route is configured for and forwards only to the per-worker broker's Unix socket outside the namespace,
-where the broker authenticates the worker principal. Where the facility's ABI supports network rules, the ruleset also limits TCP
-connect to the relay port and bind to the route's declared ports, and scopes abstract Unix sockets and signals to the worker's own
-domain. No other destination is reachable. Whether a route's provider traffic can traverse the broker is part of its measured
-`evalProfile` (R8.19). *Shown by:* E110, E112.
+**R19.7** The worker namespace has loopback only. A trusted relay serves the sole pre-authorized loopback broker
+endpoint; the launcher supplies its private upstream channel and binds the relay to that worker's broker authority.
+Upstream handles and paths are inaccessible to the worker. Authenticate the ingress assignment and the relay at the
+broker. If using Unix peer credentials on the upstream hop, they identify the relay, so the broker verifies the relay's
+trusted lease binding separately. The worker gets no inherited external socket, tunnel or alternate transport. Enforce
+Landlock TCP bind and connect rules and abstract Unix socket and signal scoping, and restrict socket families and
+protocols to those required by the route. The supervisor verifies the relay positive and negative destinations and
+rejects an unexpected interface, socket or relay target. Provider traffic via the broker is a measured route
+capability (R8.19), with no direct provider egress. *Shown by:* E110, E112.
 
 ### 19.5 Controls and evidence
 
-**R19.8** Before any model contact each eval run proves its boundary with launcher-owned controls under the issued principal: the
-control-directory sentinel read is denied; the vault, the checkout and another arm are absent from the worker's mount view; a write
-outside the workspace is denied; a connect to a live prohibited destination and to a non-relay loopback port fails; a signal to a
-process outside the worker's domain is denied; in WSL2 an attempt to execute a Windows program fails; and a read of the trial's own
-arm and a write inside its workspace succeed (positive controls). A failed control on a provisioned host fails the run. *Shown by:*
+**R19.8** Before model contact the launcher runs bound controls under the issued worker profile. It observes the
+otherwise readable sentinel denied, the vault, checkout, sibling arm and home absent, and a write to a read-only
+control target denied. A connection to a live prohibited destination and to a live non-relay loopback endpoint fails.
+An outside-domain signal fails without delivering the signal. In WSL2 a Windows execution attempt fails. Assigned-arm
+read, workspace write and broker round-trip succeed. The supervisor establishes that each negative target or reference
+operation is meaningful and treats a failed control after provisioned preflight as failure. *Shown by:*
 E112, QG-4.eval-profile-wsl2, QG-4.eval-profile-linux.
 
-**R19.9** Every boundary fact is taken from the operating system, never from the worker: the supervisor's observer reads the
-worker's namespace identities, id maps, process status (no-new-privileges, filter mode, effective capabilities), mount table, cgroup
-membership and network interfaces from outside the sandbox, and attributes each denial to the worker by the kernel audit records of
-the filesystem-ruleset facility (domain, process and path), which requires `linux.audit-readable`. A worker's own report of success
-or denial, and an audit record whose domain, process or path does not match, are rejected. *Shown by:* E111, E112.
+**R19.9** The supervisor independently reads namespace identities, id maps, process status, mount table, cgroup
+membership and network interfaces. The trusted host audit reader supplies the Landlock denial event for the mounted
+sentinel. Join the audit event serial, domain, blocking right, normalized object identity and syscall process
+identity to the issued attempt. For other controls use the effective OS state and supervisor-owned measurements of
+the relevant operation, including endpoint effects, fencing or mount absence. A path audit event is required where
+Landlock is the exercised denial layer and a path is the audited object. A missing mount, route or process can deny
+an operation before Landlock, and non-file Landlock audit records do not necessarily carry a path. Audit support must
+be enabled, readable by the trusted supervisor or collector and configured to preserve and attribute the required
+records. Fail on loss, ambiguity or missing required events. Worker claims never satisfy a control. *Shown by:*
+E111, E112.
 
 **R19.10** Two concurrent workers on one host are isolated from each other: disjoint id ranges, separate namespaces and cgroups;
 cross-worker reads, signals and cgroup moves are denied, each with an own-worker positive control. *Shown by:* E115.
@@ -2041,10 +2177,13 @@ cross-worker reads, signals and cgroup moves are denied, each with an own-worker
 **R19.11** On a Linux host the boundary runs under a Linux supervisor with its own `AFW_WORK_ROOT`, resolved by
 `scripts/env-bootstrap.ts`; the host is declared with `runner.linux-host`. *Shown by:* E114, QG-4.eval-profile-linux.
 
-**R19.12** In WSL2 the designated runner hosts an eval distribution that runs its own Linux supervisor and work root on the
-distribution's file system, whose virtual disk lies off the Windows system drive, with Windows executable interop disabled, Windows
-drive automount disabled and the cgroup v2 hierarchy mounted. No Windows path is mounted into the distribution, and the distribution's
-evidence reaches the Windows gate only as digest-bound artifacts that the gate runner verifies on import. *Shown by:* E113,
+**R19.12** In WSL2 the designated runner hosts a pinned eval distribution with its own Linux supervisor, cgroup v2
+hierarchy and Linux work root on a virtual disk off the Windows system drive. Verify effective Windows executable
+interop and Windows drive automount are disabled and verify the actual mount inventory after startup, including absence
+of manual Windows mounts. The trusted Windows side initiates inputs and receives evidence through a supervisor-controlled
+import bound to the expected distribution, run challenge, HEAD, issuer and artifact digest. It verifies those bindings
+against independently held run context before re-reading the artifact. A digest supplied with an artifact does not by
+itself authenticate the source. No Windows filesystem share is needed in the worker. *Shown by:* E113,
 QG-4.eval-profile-wsl2.
 
 ### 19.7 Prerequisites and characterization
@@ -2054,13 +2193,16 @@ QG-4.eval-profile-wsl2.
 
 **R19.14** Each T1 harness route that serves evals on Linux or WSL2 is characterized under this boundary exactly as R8.19 requires,
 and its `evalProfile` dimension records the result per platform; the Claude Code route is characterized with a shell grant.
-*Shown by:* E103, QG-4.eval-profile-wsl2.
+*Shown by:* E103, QG-4.eval-profile-wsl2, QG-4.eval-profile-linux.
 
 ### 19.8 Ordering
 
-**R19.15** The boundary is its own late implementation track: every offline row (E105–E116) runs with OS doubles in hosted CI and
-blocks nothing else offline; the real legs need a provisioned distribution or host and run in QG-4. *Shown by:* QG-1.fixtures-linux,
-QG-1.fixtures-windows.
+**R19.15** Track L ships the Linux backend and its offline fixtures. Hosted Windows and Linux CI execute the production
+planner, admission sequencer, verifier, aggregation and import logic for E105–E116, using doubles at OS calls and the
+cross-host transport. These rows do not assert native confinement and cannot pass QG-4's real legs. Apply the hosted
+requirement for these rows in the same landable change as their code, fixtures and entry points. Provisioned native
+Linux and WSL2 QG-4 legs run the actual facilities and real harness binary with a fixture provider. *Shown by:*
+QG-1.fixtures-linux, QG-1.fixtures-windows.
 
 **R19.16** The boundary's evidence binds the launcher revision, the pinned minimum ABI, the detected kernel facility versions, the
 mount plan digest, the ruleset digest, the filter digest and the id ranges, and a changed binding requires fresh controls before
