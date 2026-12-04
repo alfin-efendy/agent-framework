@@ -1,7 +1,7 @@
 # Phase 2 — Quality pipeline (detailed spec)
 
-Status: detailed specification for Phase 2 (2026-12-04, revision 3 — after the second independent
-cross-model review). Derived from the approved program design `docs/specs/2026-11-28-afw-program-design.md`
+Status: detailed specification for Phase 2 (2026-12-04, revision 4 — after the cross-model review of the
+implementation plan). Derived from the approved program design `docs/specs/2026-11-28-afw-program-design.md`
 (hereafter "the program design"): section 9 ("Quality pipeline") in full, section 13 row 2 and its
 exit gate, and the parts of sections 3.1, 3.3, 5.4, 5.5, 8, 10, 12 and 14 that the pipeline depends
 on. It builds on the proven foundation of `docs/specs/phase-0-foundation-and-architecture-proof.md`
@@ -29,7 +29,7 @@ artifact it extends, so the plan extends the real thing; everything else is new 
 tested as such.
 
 **How requirements are written.** Every normative requirement carries an id `R<section>.<n>` and a
-"Shown by" reference to the fixture row (section 13, ids `E1`–`E117`), the gate leg (section 15, ids
+"Shown by" reference to the fixture row (section 13, ids `E1`–`E119`), the gate leg (section 15, ids
 `QG-<n>.<leg>`) or the static check that proves it. A requirement without a "Shown by" reference is a
 spec defect. Revision 2 keeps every revision 1 id with its meaning and appends new ids only: `R2.1`,
 `R8.17`–`R8.21`, `R9.17`, `R12.18`, `R14.4`, `R19.1`–`R19.16`, `E101`–`E116`, three QG-4 legs and
@@ -38,7 +38,11 @@ and is placed after section 18 so that no section number moves. Revision 3 keeps
 with its meaning and appends `R9.18` and `E117`: it corrects the Windows eval profile, the vault, the
 Linux and WSL2 boundary, evidence import, the gate's exit precedence and the wave contracts, and makes
 the acceptance policy of change control and optimizer gating a named, versioned configuration whose
-fail-closed default stays the strict no-observed-decrease rule.
+fail-closed default stays the strict no-observed-decrease rule. Revision 4 keeps every revision 3 id with its
+meaning except `R9.17` and `E46`, which now require Tier 1 real installation per pinned host; it appends `R10.17`
+(release requires every emitted target's host to be pinned), `R14.5` (two closed items for the free route's
+designation and capacity), `E118` and `E119`, and scopes the Hermes install scan's prerequisites to a scanner-only
+tool pin.
 
 ---
 
@@ -67,7 +71,7 @@ identical-revision control clean, and a first certification table produced. This
 runnable gates and adds two gates so that no deliverable is reported as delivered without having run
 (decision P2-D1):
 
-- **QG-1 — the pipeline fixture table at 100%.** Every row `E1`–`E117` of section 13 passes offline on
+- **QG-1 — the pipeline fixture table at 100%.** Every row `E1`–`E119` of section 13 passes offline on
   Windows and on Linux, bound to the same revision, with both self-test controls of every row
   reported. This is the release gate of the pipeline itself, the counterpart of the Phase 1 GATE-1.
 - **QG-2 — a seeded difference is detected.** Two arms packaged by the same packager, one carrying a
@@ -571,7 +575,7 @@ an unsealed capture, or redaction of a field the grade needs is refused. *Shown 
 **R6.4** A harness's own session file is optional corroboration, acquired only through a read-only verified
 export or a trusted, link-free selection by the observed session id, bounded to the attempt, and redacted
 before any write. Missing, pre-existing unrelated or stale session data can never repair missing wire
-evidence. *Shown by:* E15, E18.
+evidence. *Shown by:* E15, E18, E20.
 
 **R6.5** Readers use the versioned `transcript-read` IPC operation with an opaque, run-scoped handle,
 verified reader authority and the run capability. The supervisor validates containment, the operation and
@@ -978,12 +982,17 @@ without its provenance fails. Every shipped reference artifact runs through its 
 expected and observed artifact inventories reconciled; missing checker evidence fails Tier 1. *Shown by:* E46,
 E91.
 
-**R9.17** Tier 1 enumerates every emitted target and expected loader contract. Each pull request requires a real
-installation in an isolated home for each target, loader-contract fixtures, the offline Inspector check in R9.5,
-the model-visible footprint and the reference checker inventory in R9.6. The aggregate authenticates exact-head
-evidence from a designated runner for any host installation that needs it, without model contact. Hosted
-fixture routes supply separate loader evidence. A missing actual install or incomplete parity evidence fails the
-required Tier 1 result. *Shown by:* E46, E91, QG-5.tier1-inspector.
+**R9.17** Tier 1 enumerates every emitted target and its expected loader contract, including every host that loads
+a shared generated root. Before execution each install lane freezes its required set from `scripts/pins.json` at the
+pull-request revision: each emitted target is really installed, without model contact, in an isolated home on the
+lane's assigned runner for every associated host whose harness version is pinned. A pinned host that is missing, at
+another version, fails to install or yields incomplete required evidence fails the lane, never `unsupported`. Every
+run records each emitted host whose version is unpinned as withheld on `harness.<h>.version-pinned`, outside the
+required pull-request set and visible in the run's evidence; it does not fail a pull request. The aggregate
+authenticates exact-head evidence from a designated runner for any required installation that needs it. The
+loader-contract fixtures, the offline Inspector check of R9.5 and the model-visible footprint and reference checker
+inventory of R9.6 stay required on every pull request. Release additionally requires every emitted target's host to
+be pinned (R10.17). *Shown by:* E46, E91, QG-5.tier1-inspector.
 
 ### 9.4 Tier 2 — smoke
 
@@ -1170,6 +1179,11 @@ a bound certificate with its verdict, or a typed `incomplete`, `not-shipped`, `u
 prerequisites) or `unavailable` (a measured capability with its record, R8.19) row with exact evidence. It
 recomputes every reference and physical receipt before accepting the table, which is stored as JSON and rendered
 Markdown under the work root. *Shown by:* E59, E103, QG-4.
+
+**R10.17** Release eligibility and the release gate recompute the emitted target inventory and require every emitted
+target's host to have a pinned harness version, including hosts outside the T1 trial matrix and hosts that share a
+generated root. The verifier lists each unpinned emitted host with its exact `harness.<h>.version-pinned` item and
+denies release eligibility until every one is pinned. This rule never fails a pull request (R9.17). *Shown by:* E118.
 
 ### 10.8 Generative media: two levels; visual review
 
@@ -1562,7 +1576,7 @@ parsed. The runner requires exactly one result per id.
 | E43 | An infrastructure-excluded pair; a missing first effective attempt; a failed or aborted first control followed by a clean one; a clean control followed by a failed one | the attempt ledger cannot be overwritten; both control histories fail; incomplete pairs cannot satisfy the gate | append-only comparison history |
 | E44 | With/without results over fixture cases | Δ with bootstrap interval and one-sided p reported | comparison report |
 | E45 | Mixed changed paths, every risk tier and an unknown path | the union of obligations always includes PR scanning and adds the highest applicable model and pipeline suites | trusted classifier output |
-| E46 | CI configuration omitting each mandatory suite; registry disagreement; one target with loader fixtures replacing the required real install; missing Inspector, excessive or absent footprint or missing reference checker result | each mutation fails for its own reason | aggregate, installation and conformance results |
+| E46 | A valid aggregate with every required suite, real installs of the pinned hosts and an explicitly withheld unpinned host; then mutations omitting each suite, disagreeing with the registry or the frozen host set, omitting the withheld row, substituting loader fixtures for a required real install, making a pinned host absent, at another version or failing its install, and omitting the Inspector, a reference checker result or the footprint, or exceeding the footprint | the valid pull-request set passes with the exact unpinned-host item visible; each mutation fails for its own reason | aggregate, frozen declaration, installation and conformance results |
 | E47 | A trusted head-bound result; fabricated provenance; a stale head; an absent result; an untrusted dispatch or fork; a trusted completion that triggers re-evaluation | only valid evidence accepted; later evidence for the same commit can be evaluated | aggregate decisions |
 | E48 | An improving candidate; S2 with a valid failing checker; S2 with a setup failure; a missing case; a regression the frozen policy rejects; no uplift | only a fully evidenced improvement accepted; the S2 rejection is specifically the expected regression; each decision names the frozen policy id and version | exact case and arm evidence |
 | E49 | An instruction with no uplift and a grader or case change that leaves a known-bad undetected, beside improving controls | each no-uplift addition rejected | utility evidence |
@@ -1634,11 +1648,13 @@ parsed. The runner requires exactly one result per id.
 | E115 | Two concurrent Linux workers: cross-worker read, signal and cgroup move, with own-worker positive controls | all cross-worker operations denied; positive controls succeed | concurrency doubles |
 | E116 | Double-forked descendant, concurrent fork, process and memory limit setup, failed kill or nonempty cgroup and verified teardown | no inspection or reuse before verified empty fence; limits and containment observed | cgroup doubles |
 | E117 | Matched counts with one one-pass decrease in an otherwise unchanged candidate, decided under the default `strict-no-observed-decrease` version 1 and under a registered alternative version (a `bounded-decrease` allowing one, and a `characterized-low-noise` split); an unknown id, a mutated definition under a published version, a scope partition with a gap or overlap, an alternative that admits the S2 evidence or the total-regression control, a candidate that edits the registry, a bundle without its policy record | the default rejects the decrease; the registered alternative accepts the same counts and records its id, version and digest; each invalid, inadmissible, candidate-supplied or missing policy fails closed; S2 and the total regression are rejected under every admissible policy | policy registry, frozen plans and recomputed decisions |
+| E118 | A release candidate whose emitted targets' hosts are all pinned; the same candidate with one emitted host unpinned, once for a host outside the T1 matrix and once for a host that shares a generated root | the all-pinned candidate is eligible when its other release conditions hold; each unpinned host is listed with its exact item and release eligibility is denied; the pull-request Tier 1 result is unaffected | table verifier and release-eligibility records |
+| E119 | Free-route preflight with no designated route despite populated tier pins, a designated route without a recorded billing category, one recorded as paid, an undeclared capacity, a capacity below the frozen sample plan, and a sufficient capacity followed by exhaustion or a control error during the run | `operator.free-route-designated` and `operator.free-route-capacity` are withheld exactly when unsatisfied at preflight; a route recorded as paid is a configuration failure; exhaustion or a control error after a successful preflight fails | preflight, declaration and leg records |
 
 The subject index: case format E1–E8; compilers E9–E14; transcripts E15–E24; graders E25–E33; arms and comparison
 E34–E44; tiers and governance E45–E52; certification E53–E64; human review E65–E68; optimizers E69–E78; security
 scanning E79–E95; gate runner E96–E100; eval profile, vault and capability E101–E104; Linux and WSL2 boundary E105–E116;
-acceptance policy E117.
+acceptance policy E117; release pinning E118; free-route preflight E119.
 
 ---
 
@@ -1681,6 +1697,8 @@ The vocabulary is the Phase 1 set (`packages/schemas/src/phase1-gate.ts`, `PROVI
 | `wsl.automount-disabled` | runner (WSL2) | Windows drives are not mounted into the distribution | distribution configuration and mount read |
 | `wsl.disk-off-system-drive` | runner (WSL2) | the distribution's virtual disk lies off the Windows system drive | distribution location read |
 | `operator.reviewer-roster` | operator | the reviewer roster exists and parses | file read |
+| `operator.free-route-designated` | operator | the certification configuration names the designated free tier's route and records its billing category as no-spend (R14.5) | configuration read; never declared |
+| `operator.free-route-capacity` | operator | a declared whole number of turns available to a run on the free route, at least the frozen sample plan's requirement (R14.5) | declaration validation against the frozen plan at preflight |
 | `selection.distinct-model-families` | derived | no judge route of an admissible family is pinned | derived from pins and the trusted model table |
 | `review.third-family-unavailable` | derived (finalize) | no reviewer of a family outside the producer set is reachable | finalize |
 | `capability.eval-profile` | derived | the selected route was measured unable to run under the platform's eval profile (R8.19) | derived from the route's capability record; never declared or detected |
@@ -1701,6 +1719,15 @@ a genuinely absent undeclared external fact is exit 3. Explicit acceptance to sp
 **R14.4** A derived item never appears in a declaration and is never produced by host detection; `capability.eval-profile`
 requires the linked capability record of the route with its `evalProfile` witness, and a leg withheld on it names that
 route. *Shown by:* E103, E96.
+
+**R14.5** The free route's designation and capacity are operator inputs with two closed items.
+`operator.free-route-designated` is satisfied when the certification configuration names the designated free tier's
+route and records that route's billing category as no-spend; it is detected from the configuration, never declared. A
+designated route recorded as paid is a configuration failure. `operator.free-route-capacity` is declared by the operator
+as a whole number of turns available to a run on that route (the optional `freeRouteCapacity` key, which the Phase 2
+declaration parser of R14.2 accepts) and is satisfied when the declaration is present and at least the frozen sample
+plan's required turns at preflight. Both expand through `FREE` and the free cells of section 15.2. A capacity
+shortfall or a control error after a successful preflight is a failure, never a withheld leg. *Shown by:* E119, E97.
 
 ### 14.3 Spend
 
@@ -1752,21 +1779,23 @@ row says. The named sets below expand, at preflight, into closed item ids:
   to the host or distribution instance in the leg key. The native-parity pin uses `harness.claude.model-pinned`.
 - `PAY` = `operator.live-spend-consent`, `operator.eval-cap-declared`, `operator.eval-cap-sufficient` for the planned scope;
   paid routes add `harness.<h>.auth`.
-- `FREE` = `OS`, `T(opencode, designated tier)`, `route.opencode-free-model.reachable`. A designated free pin that points
-  to a paid route is a configuration failure.
+- `FREE` = `OS`, `T(opencode, designated tier)`, `operator.free-route-designated`, `operator.free-route-capacity`,
+  `route.opencode-free-model.reachable`. A designated free pin that points to a paid route is a configuration failure.
 - `CELL(h,t)` = the platform set of the cell (`OS`, or `WSL`/`HOST` for a shell-granting Claude Code cell, R8.20), `T(h,t)`,
-  and either the free-route reachability item or `PAY` plus `harness.<h>.auth`. Required judge routes add their
+  and either the free-route items (`operator.free-route-designated`, `operator.free-route-capacity`,
+  `route.opencode-free-model.reachable`) or `PAY` plus `harness.<h>.auth`. Required judge routes add their
   exact route facts, `PAY` where paid, and `selection.distinct-model-families` only when no eligible selection exists.
   Model legs, including those using `FREE`, add `capability.eval-profile` only for authenticated measured
   incompatibilities (R8.19).
 - `TOOLS(lane)` = for each mandatory selected adapter with an external executable, `tool.<id>.installed`,
   `tool.<id>.version-pinned` and, only when authenticated, `tool.<id>.auth`; plus `data.advisory-db.fresh` when the lane uses
-  that database, and `H(hermes)` for the Hermes host scanner on its declared platform. An unknown adapter or an unowned
-  tool slot fails as an implementation defect.
+  that database, and, for the Hermes install scanner, `tool.hermes-install-scan.installed` and
+  `tool.hermes-install-scan.version-pinned` on each declared platform, without worker-harness items for this scan. An
+  unknown adapter or an unowned tool slot fails as an implementation defect.
 
 | Gate | Leg | Kind | Pass rule | Applicable prerequisites |
 |------|-----|------|-----------|--------------------------|
-| QG-1 | `fixtures-windows` | offline | exactly one pass with both controls per E1–E117 | — |
+| QG-1 | `fixtures-windows` | offline | exactly one pass with both controls per E1–E119 | — |
 | QG-1 | `fixtures-linux` | offline | the same on Linux, bound to the Windows revision | — |
 | QG-1 | `pipeline-self-tests` | self-test | every producer and verifier control runs and rejects all its known-bads | — |
 | QG-1 | `ci-wiring` | offline | every applicable obligation enumerated and enforced by the aggregate | — |
@@ -2023,8 +2052,8 @@ QG-1.fixtures-windows, QG-1.fixtures-linux, E42.
 - **OQ-3 Native-runner zero-spend load check.** Whether the pinned native runner can load and validate a compiled suite without
   starting a paid run; the documented cost ceiling does not establish it.
 - **OQ-4 Free-route capacity.** Whether the no-spend route sustains a gate run (both seeds and the control need at least
-  180 turns per form before retries, plus the OpenCode certification cells and the smoke, change-control, optimizer and red-team runs); an operator
-  input (section 18.3).
+  180 turns per form before retries, plus the OpenCode certification cells and the smoke, change-control, optimizer and
+  red-team runs); an operator input declared as `operator.free-route-capacity` (R14.5, section 18.3).
 - **OQ-5 Windows eval-profile mechanism per harness.** Which harness routes run under the selected Windows mechanism; the plan's early
   characterization measures it (R8.19).
 - **OQ-6 Certification stability.** Withdrawal on a failed re-run stays; the flapping arithmetic is in R10.6; changing the bar is
@@ -2048,10 +2077,11 @@ QG-1.fixtures-windows, QG-1.fixtures-linux, E42.
   Windows under R8.17; `CELL(claude,t)` uses `OS`; the QG-4 `eval-profile-wsl2` and `eval-profile-linux` legs and section 19 become
   optional deliverables for native suites only (which still need Linux or WSL2 for their own sandbox); P2-D21, P2-D37, P2-D38 and
   P2-D44 are withdrawn; E104 changes its Windows expectation.
-- **Operator inputs.** The certification pins (OQ-11), the free route's designation and capacity (OQ-4), the Phase 2 reviewer and
-  its family (OQ-9) and every paid execution (consent and cap) are supplied by the owner; nothing is granted by default, and the
-  affected legs are withheld on their exact items. The sign-off rule is Phase 1's: a reviewer whose observed family lies outside
-  the producer set of the Phase 2 commit range.
+- **Operator inputs.** The certification pins (OQ-11), the harness pins of every emitted target's host (R9.17, R10.17), the free
+  route's designation and capacity (`operator.free-route-designated`, `operator.free-route-capacity`, R14.5, OQ-4), the Phase 2
+  reviewer and its family (OQ-9) and every paid execution (consent and cap) are supplied by the owner; nothing is granted by
+  default, and the affected legs are withheld on their exact items. The sign-off rule is Phase 1's: a reviewer whose observed
+  family lies outside the producer set of the Phase 2 commit range.
 - **Scanner terms.** Enabling any scanner whose terms grant rights over uploaded content needs the owner's recorded approval
   (R12.18); upload and reputation services stay opt-in and off by default, and a mandatory judge scanner sends only its
   authorized, scoped and redacted judge projection to its bound provider.
