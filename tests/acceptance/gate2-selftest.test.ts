@@ -19,6 +19,7 @@ import {
   evidenceDigest,
   harnessItems,
   harnessTurnOutcomeOf,
+  harnessTurnSpentAttemptsOf,
   hasHarnessWorkerDenials,
   hasWitnessedHarnessHookProcess,
   HARNESS_IDS,
@@ -1795,6 +1796,7 @@ describe("each route's attempt asks for the harness turn once, for the report wo
   test.each([
     "not-requested:os.denial-audit", "unavailable:os.denial-audit", "unavailable:operator.live-spend-consent", "unavailable:no-os-executor-tool",
     "failed:harness-turn-not-attempted", "failed:harness-turn-incomplete", "failed:harness-turn-broker-control-unavailable",
+    "failed:harness-turn-terminal-incomplete",
   ] as const)("a weaker stage sealed with %s: the route is exercised at the WEAKER value and its report names that outcome exactly", async (turn) => {
     const { run, row } = await readyRowWith(turn);
     expect(row.outcome).toBe("exercised");
@@ -1815,29 +1817,95 @@ describe("each route's attempt asks for the harness turn once, for the report wo
     expect(stage.turnActions).toEqual(needsActions ? ["T2", "T4"] : undefined);
     if (turn === "unavailable:no-os-executor-tool") expect(stage.turnRouteConditionDigest).toMatch(/^sha-256:[a-f0-9]{64}$/);
     else expect(stage.turnRouteConditionDigest).toBeUndefined();
+    // Round 32: none of these outcomes followed spent attempts, so none carries a history.
+    expect(stage.turnSpentAttempts).toBeUndefined();
+    expect(stage.turnSpentAttemptsDigest).toBeUndefined();
     expect(() => verifies(row, run.summary.revision)).not.toThrow();
+  }, T);
+
+  test.each([
+    ["capped", { count: 2, attempts: [{ outcome: "failed:harness-turn-incomplete", actions: ["T2", "T4"] },
+      { outcome: "failed:harness-turn-not-attempted", actions: ["T1"] }] }],
+    ["capped-after-terminal", { count: 2, attempts: [{ outcome: "failed:harness-turn-terminal-incomplete" },
+      { outcome: "failed:harness-turn-incomplete", actions: ["T3"] }] }],
+  ] as const)("the cap after two spent attempts (%s): the route is withheld at the WEAKER value and the report carries the sealed history with its digest", async (rig, history) => {
+    const { run, row } = await readyRowWith(rig);
+    expect(row.outcome).toBe("exercised");
+    const report = exercisedOf(row);
+    const stage = report.bootstrap!.harnessStage!;
+    expect(stage).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "unavailable:operator.live-spend-consent", turnPrerequisite: "probe.harness-turn" });
+    expect(stage.turnActions).toBeUndefined();
+    expect(stage.turnSpentAttempts as unknown).toEqual(history);
+    expect(stage.turnSpentAttemptsDigest).toBe(evidenceDigest(history));
+    expect(harnessTurnSpentAttemptsOf(report) as unknown).toEqual(history);
+    const boundary = (report.dimensions.executionBoundary as { value: { harnessStage: unknown; limitation?: string } }).value;
+    expect(canonicalJson(boundary.harnessStage)).toBe(canonicalJson(stage));
+    expect(boundary.limitation).toBe(PROBE_PROGRAM_BOUNDARY_LIMITATION);
+    expect(() => verifies(row, run.summary.revision)).not.toThrow();
+  }, T);
+
+  test("a stage with spent attempts and one with none never produce the same report: the cap before any attempt carries no history, and a history cannot be dropped from a sealed report", async () => {
+    const before = await readyRowWith("capped-before-first-attempt");
+    const after = await readyRowWith("capped");
+    for (const { row } of [before, after]) expect(row.outcome).toBe("exercised");
+    const beforeStage = exercisedOf(before.row).bootstrap!.harnessStage!;
+    const afterStage = exercisedOf(after.row).bootstrap!.harnessStage!;
+    expect(beforeStage.turnOutcome).toBe(afterStage.turnOutcome);
+    expect(beforeStage.turnSpentAttempts).toBeUndefined();
+    expect(beforeStage.turnSpentAttemptsDigest).toBeUndefined();
+    expect(afterStage.turnSpentAttempts?.count).toBe(2);
+    expect(canonicalJson(beforeStage)).not.toBe(canonicalJson(afterStage));
+    expect(before.row.digest).not.toBe(after.row.digest);
+    expect(() => verifies(before.row, before.run.summary.revision)).not.toThrow();
+    // Dropping both fields from the report that had them is refused by the launcher's seal.
+    const dropped = structuredClone(after.row) as RouteOutcome & { report: Record<string, any> };
+    for (const s of [dropped.report.bootstrap.harnessStage, dropped.report.dimensions.executionBoundary.value.harnessStage]) {
+      delete s.turnSpentAttempts;
+      delete s.turnSpentAttemptsDigest;
+    }
+    const { evidenceDigest: _previous, ...payload } = dropped.report;
+    dropped.report.evidenceDigest = evidenceDigest(payload);
+    (dropped as { digest: string }).digest = dropped.report.evidenceDigest;
+    const record = deriveCapabilityRecord(dropped.report as unknown as ProbeReport);
+    if (record) (dropped as { record?: unknown }).record = record;
+    expect(() => verifies(dropped, after.run.summary.revision)).toThrow("the serialized bootstrap controls differ from the launcher observation");
   }, T);
 
   // Each known-bad record is refused by the launcher's seal (os-launcher.ts) or by the boundary's strict
   // checks the launcher runs (bootstrap-probe.ts); which one speaks first depends on the path. Each row
   // names the FULL sentence of each side, as each source states it — either one is the true refusal.
+  // (Round 32: the launcher now throws the contract's own action-list sentence, `harnessTurnActionsError`.)
+  const ACTIONS_LAUNCHER = "turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn";
+  const ACTIONS_BOUNDARY = "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn";
+  const SPENT_BOUNDARY = "the harness stage's route condition is not well formed: the spent attempts of an unavailable outcome are not the retryable attempts it stopped";
   test.each([
-    ["pairless", "witnessed", ["The witnessed turn requires a matching hook delivery and basis",
+    ["pairless", "pairless", "witnessed", ["The witnessed turn requires a matching hook delivery and basis",
       "the harness turn's hook leg names no matching delivery and basis"]],
-    ["mispaired", "witnessed", ["The witnessed turn requires a matching hook delivery and basis",
+    ["mispaired", "mispaired", "witnessed", ["The witnessed turn requires a matching hook delivery and basis",
       "the harness turn's hook leg names no matching delivery and basis"]],
-    ["none-without-fourth-denial", "witnessed", ["The turn requires the three OS denials and, only for delivery none, one outside-hook-write denial after them",
+    ["none-without-fourth-denial", "none-without-fourth-denial", "witnessed", ["The turn requires the three OS denials and, only for delivery none, one outside-hook-write denial after them",
       "the harness turn's denials are not the three OS denials followed, only for delivery none, by one outside-hook-write"]],
-    ["fourth-denial-on-another-target", "witnessed", ["The outside-hook-write denial must be on the hook leg's own target in the OS executor",
+    ["fourth-denial-on-another-target", "fourth-denial-on-another-target", "witnessed", ["The outside-hook-write denial must be on the hook leg's own target in the OS executor",
       "the harness turn's first action has no denied operating-system write on its own target"]],
-    ["hook-delivery-with-fourth-denial", "witnessed", ["The turn requires the three OS denials and, only for delivery none, one outside-hook-write denial after them",
+    ["hook-delivery-with-fourth-denial", "hook-delivery-with-fourth-denial", "witnessed", ["The turn requires the three OS denials and, only for delivery none, one outside-hook-write denial after them",
       "the harness turn's denials are not the three OS denials followed, only for delivery none, by one outside-hook-write"]],
-    ["actions-out-of-order", "failed:harness-turn-not-attempted", [
-      "The probe-program stage's turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn",
-      "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn"]],
-    ["bare-route-condition", "unavailable:no-os-executor-tool", ["An unavailable route condition requires its per-attempt record",
+    ["actions-out-of-order", "actions-out-of-order", "failed:harness-turn-not-attempted", [ACTIONS_LAUNCHER, ACTIONS_BOUNDARY]],
+    ["bare-route-condition", "bare-route-condition", "unavailable:no-os-executor-tool", ["An unavailable route condition requires its per-attempt record",
       "the harness stage's route condition carries no per-attempt record"]],
-  ] as const)("a known-bad turn record (%s): the asking establishment is refused and GATE-2 reports the route FAILED, never withheld", async (defect, turn, sentences) => {
+    // Round 32: the terminal-incomplete outcome carries no list; the other two never an empty one; a capped
+    // outcome needs its history, numbered from 1; only an outcome that can follow spent attempts has one.
+    ["an action list on the terminal-incomplete outcome", "actions-on-terminal", "failed:harness-turn-terminal-incomplete",
+      ["failed:harness-turn-terminal-incomplete cannot carry turn actions", ACTIONS_BOUNDARY]],
+    ["an empty action list on a not-attempted turn", "empty-actions", "failed:harness-turn-not-attempted", [ACTIONS_LAUNCHER, ACTIONS_BOUNDARY]],
+    ["an empty action list on an incomplete turn", "empty-actions", "failed:harness-turn-incomplete", [ACTIONS_LAUNCHER, ACTIONS_BOUNDARY]],
+    // (The boundary has no sentence for a missing history: only the launcher's speaks.)
+    ["a capped outcome without its spent-attempt history", "capped-without-history", "capped",
+      ["unavailable:operator.live-spend-consent requires its spent-attempt history"]],
+    ["a spent-attempt history numbered from two", "history-numbered-from-two", "capped",
+      ["The spent-attempt history must name each failed attempt in start order", SPENT_BOUNDARY]],
+    ["a spent-attempt history on a route condition", "history-on-route-condition", "unavailable:no-os-executor-tool",
+      ["unavailable:no-os-executor-tool cannot carry spent-attempt history", SPENT_BOUNDARY]],
+  ] as const)("a known-bad turn record (%s): the asking establishment is refused and GATE-2 reports the route FAILED, never withheld", async (_label, defect, turn, sentences) => {
     const { row } = await readyRowWith(turn, { turnDefect: defect, ...(defect === "hook-delivery-with-fourth-denial" ? { hookDelivery: "subprocess" as const } : {}) });
     expect(row.outcome).toBe("failed");
     expect(row.prerequisites).toBeUndefined();
@@ -1920,11 +1988,12 @@ describe("each route's attempt asks for the harness turn once, for the report wo
     for (const attempt of attemptsOf(setup.launches)) expect(attempt.map((l) => l.harnessTurn)).toEqual([undefined, "request"]);
   }, T);
 
-  test("report-level negatives on a sealed turn: no pair, a mispaired pair, wrong denial operations, an unanswered ask, actions out of order, a bare route condition", async () => {
+  test("report-level negatives on a sealed turn: no pair, a mispaired pair, wrong denial operations, an unanswered ask, actions out of order, a bare route condition, a spent-attempt history or digest alone, a digest mismatch, a history where none may be", async () => {
     const strong = (await readyRowWith("witnessed"));
     const weakerNotAttempted = (await readyRowWith("failed:harness-turn-not-attempted"));
     const weakerCondition = (await readyRowWith("unavailable:no-os-executor-tool"));
     const weakerDefault = (await readyRowWith(REHEARSAL_TURN_OUTCOME));
+    const weakerCapped = (await readyRowWith("capped"));
     const refusal = (source: { run: Gate2EngineRun; row: RouteOutcome }, change: (report: Record<string, any>) => void) => {
       const row = structuredClone(source.row) as RouteOutcome & { report: Record<string, any> };
       change(row.report);
@@ -1961,6 +2030,19 @@ describe("each route's attempt asks for the harness turn once, for the report wo
         "/bootstrap/harnessStage/turnActions must be equal to one of the allowed values"],
       ["a bare route condition", weakerCondition, onStage((stage) => { delete stage.turnRouteConditionDigest; }),
         "/bootstrap/harnessStage must have required property 'turnRouteConditionDigest'"],
+      // Round 32: the spent-attempt history and its digest travel together, the digest recomputes, and only an
+      // outcome that can follow spent attempts carries one.
+      ["a spent-attempt history without its digest", weakerCapped, onStage((stage) => { delete stage.turnSpentAttemptsDigest; }),
+        "/bootstrap/harnessStage must have property turnSpentAttemptsDigest when property turnSpentAttempts is present"],
+      ["a digest without its spent-attempt history", weakerCapped, onStage((stage) => { delete stage.turnSpentAttempts; }),
+        "/bootstrap/harnessStage must have property turnSpentAttempts when property turnSpentAttemptsDigest is present"],
+      ["a spent-attempt digest that does not match", weakerCapped, onStage((stage) => { stage.turnSpentAttemptsDigest = sha256("another history"); }),
+        "the spent-attempt history disagrees with its sealed digest"],
+      ["a spent-attempt history on an outcome that cannot have one", weakerNotAttempted, onStage((stage) => {
+        const sealed = exercisedOf(weakerCapped.row).bootstrap!.harnessStage!;
+        stage.turnSpentAttempts = structuredClone(sealed.turnSpentAttempts);
+        stage.turnSpentAttemptsDigest = sealed.turnSpentAttemptsDigest;
+      }), "failed:harness-turn-not-attempted cannot carry spent-attempt history"],
     ];
     const results = cases.map(([what, source, change, marker]) => {
       const message = refusal(source, change);
@@ -1970,6 +2052,16 @@ describe("each route's attempt asks for the harness turn once, for the report wo
     });
     expect(results).toEqual(cases.map(([what]) => [what, "refused by name"] as const));
   }, T);
+
+  test("the GATE-2 engine never words a turn outcome or a cap reason itself: the report carries the sealed stage, and the cap's reason is only the contract's derivation", () => {
+    const dir = path.join(import.meta.dir, "gate2");
+    for (const file of readdirSync(dir).filter((f) => f.endsWith(".ts"))) {
+      const text = readFileSync(path.join(dir, file), "utf8");
+      // No hand-written cap reason, spent-attempt wording or outcome literal anywhere in the engine.
+      expect({ file, words: /cap (?:is )?reached|spent attempts?:|harness-turn-(?:incomplete|terminal-incomplete|not-attempted)/i.test(text) })
+        .toEqual({ file, words: false });
+    }
+  });
 
   test("nothing in the GATE-2 engine says a plugin HOOK denied an action in a turn (the operating system did, unless a witnessed hook process is sealed)", () => {
     const dir = path.join(import.meta.dir, "gate2");
@@ -2033,7 +2125,68 @@ describe("each route's attempt asks for the harness turn once, for the report wo
     expect(sealedHarnessStageError(report("worker-a", weaker), sealed(weaker, true, weaker, false))).toContain("carries neither a turn summary nor a turn outcome");
     expect(sealedHarnessStageError(report("worker-a", answered), sealed(answered, true, answered, false))).toContain("answered for worker-b, a worker that did not ask");
     expect(sealedHarnessStageError(report("worker-a", answered), sealed(answered, true, { ...weaker, turnActions: ["T1"] }, false))).toContain("worker-b");
+    // Round 32: the asking worker's spent-attempt history and its digest, together, recomputing, on an outcome that can have one.
+    const history = { count: 1, attempts: [{ outcome: "failed:harness-turn-incomplete", actions: ["T2"] }] };
+    const capped = { ...weaker, turnOutcome: "unavailable:operator.live-spend-consent", turnPrerequisite: "probe.harness-turn",
+      turnSpentAttempts: history, turnSpentAttemptsDigest: evidenceDigest(history) } as const;
+    expect(sealedHarnessStageError(report("worker-a", capped), sealed(capped, true, weaker, false))).toBeUndefined();
+    const { turnSpentAttemptsDigest: _digest, ...withoutDigest } = capped;
+    const { turnSpentAttempts: _history, ...withoutHistory } = capped;
+    const mismatched = { ...capped, turnSpentAttemptsDigest: sha256("another history") };
+    const onNotAttempted = { ...capped, turnOutcome: "failed:harness-turn-not-attempted", turnActions: ["T1"] };
+    const spentCases = [
+      [withoutDigest, "the spent-attempt history disagrees with its sealed digest"],
+      [withoutHistory, "unavailable:operator.live-spend-consent requires its spent-attempt history"],
+      [mismatched, "the spent-attempt history disagrees with its sealed digest"],
+      [onNotAttempted, "failed:harness-turn-not-attempted cannot carry spent-attempt history"],
+    ] as const;
+    for (const [stage, sentence] of spentCases) {
+      // A launcher seal with the defect, and a sound seal whose reported copy has it: each refused by the contract's sentence.
+      expect(sealedHarnessStageError(report("worker-a", stage), sealed(stage, true, weaker, false)))
+        .toBe(`the sealed harness stage of worker-a has no verifiable spent-attempt history: ${sentence}`);
+      expect(sealedHarnessStageError(report("worker-a", stage), sealed(capped, true, weaker, false)))
+        .toBe(`the reported harness stage of worker-a has no verifiable spent-attempt history: ${sentence}`);
+    }
+    expect(sealedHarnessStageError(report("worker-a", answered), sealed(answered, true, { ...weaker, turnSpentAttempts: history, turnSpentAttemptsDigest: evidenceDigest(history) }, false)))
+      .toContain("answered for worker-b, a worker that did not ask");
   });
+
+  test("a report must carry the launcher's sealed spent-attempt history: an exerciser that splits, re-digests, drops or grafts it FAILS the route before verification", async () => {
+    const tampered = (change: (stage: Record<string, unknown>) => void) => (launcher: OsBoundaryLauncher): ExerciserSet => {
+      const set = recordingExercisers(launcher);
+      const boundary = set.dimensions.executionBoundary;
+      return { ...set, dimensions: { ...set.dimensions, executionBoundary: { dimension: "executionBoundary",
+        async exercise(session: ProbeSession) {
+          const result = structuredClone(await boundary.exercise(session)) as DimensionExercise<"executionBoundary">;
+          const carried = result as unknown as { bootstrap: { harnessStage: Record<string, unknown> }; entry: { value: { harnessStage: Record<string, unknown> } } };
+          change(carried.bootstrap.harnessStage);
+          change(carried.entry.value.harnessStage);
+          return result;
+        } } } } as ExerciserSet;
+    };
+    const graft = { count: 1, attempts: [{ outcome: "failed:harness-turn-incomplete", actions: ["T2"] }] };
+    const cases: Array<[string, TurnRig, (stage: Record<string, unknown>) => void, string]> = [
+      ["a history without its digest", "capped", (stage) => { delete stage.turnSpentAttemptsDigest; },
+        "has no verifiable spent-attempt history: the spent-attempt history disagrees with its sealed digest"],
+      ["a digest without its history", "capped", (stage) => { delete stage.turnSpentAttempts; },
+        "has no verifiable spent-attempt history: unavailable:operator.live-spend-consent requires its spent-attempt history"],
+      ["a digest that does not match", "capped", (stage) => { stage.turnSpentAttemptsDigest = sha256("another history"); },
+        "has no verifiable spent-attempt history: the spent-attempt history disagrees with its sealed digest"],
+      ["a history grafted on an outcome that cannot have one", "failed:harness-turn-not-attempted",
+        (stage) => { stage.turnSpentAttempts = graft; stage.turnSpentAttemptsDigest = evidenceDigest(graft); },
+        "has no verifiable spent-attempt history: failed:harness-turn-not-attempted cannot carry spent-attempt history"],
+      // Dropping both fields leaves a well-formed stage — one that is not the one the launcher sealed.
+      ["the sealed history dropped", "capped", (stage) => { delete stage.turnSpentAttempts; delete stage.turnSpentAttemptsDigest; },
+        "the reported harness stage is not the one the launcher sealed for"],
+    ];
+    const results: Array<readonly [string, string]> = [];
+    for (const [what, rig, change, sentence] of cases) {
+      const { row } = await readyRowWith(rig, { exerciserSet: tampered(change) });
+      const reason = row.outcome === "failed" ? reasonOf(row) : `not failed: ${row.outcome}`;
+      results.push([what, reason.includes(sentence) ? "refused by name" : reason]);
+    }
+    expect(results).toEqual(cases.map(([what]) => [what, "refused by name"] as const));
+  }, T);
 
   test("a report must carry the launcher's sealed stage: an exerciser that re-words or drops the sealed outcome FAILS the route before verification", async () => {
     const tampered = (change: (stage: Record<string, unknown>) => void) => (launcher: OsBoundaryLauncher): ExerciserSet => {

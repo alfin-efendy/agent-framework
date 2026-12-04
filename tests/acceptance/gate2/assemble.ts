@@ -14,7 +14,7 @@
 //   - `assembleRegistry`: the harness-tools registry rows are exactly the tools of the
 //     exercised reports, each with the report's subject and provenance.
 
-import { canonicalJson, evidenceDigest, weakerObservationReceiptMatchesDimension } from "@afw/schemas";
+import { canonicalJson, evidenceDigest, harnessTurnSpentAttemptsError, weakerObservationReceiptMatchesDimension } from "@afw/schemas";
 import type {
   CapabilityRecord,
   HarnessStageEvidence,
@@ -327,10 +327,18 @@ export interface SealedHarnessStage {
   readonly asked: boolean;
 }
 
-/** Whether a sealed stage carries any turn evidence: the stronger stage, a turn summary, an outcome or turn actions. */
+/** Whether a sealed stage carries any turn evidence: the stronger stage, a turn summary, an outcome, turn actions or a spent-attempt history. */
 const carriesTurnEvidence = (stage: HarnessStageEvidence) =>
   stage.denialPerformer === "harness-worker" || stage.kind === "harness-turn" || stage.turn !== undefined ||
-  stage.turnOutcome !== undefined || stage.turnActions !== undefined;
+  stage.turnOutcome !== undefined || stage.turnActions !== undefined ||
+  stage.turnSpentAttempts !== undefined || stage.turnSpentAttemptsDigest !== undefined;
+
+/** The contract's spent-attempt check on one stage (round 32; undefined for a stage without a history or a digest). */
+const spentAttemptsErrorOf = (stage: unknown) => {
+  const fields = (typeof stage === "object" && stage !== null ? stage : {}) as
+    { readonly turnOutcome?: unknown; readonly turnSpentAttempts?: unknown; readonly turnSpentAttemptsDigest?: unknown };
+  return harnessTurnSpentAttemptsError(fields.turnOutcome, fields.turnSpentAttempts, fields.turnSpentAttemptsDigest);
+};
 
 /**
  * Why an exercised route's harness stage is not the launcher's sealed one (undefined when it
@@ -341,6 +349,9 @@ const carriesTurnEvidence = (stage: HarnessStageEvidence) =>
  *     boundary value alike;
  *   - the asking worker's stage answers the ask: the stronger stage with its `turn` summary, or
  *     the weaker stage with its `turnOutcome`;
+ *   - (contract round 32) the asking worker's spent-attempt history and its digest are carried
+ *     together, the digest recomputes, and only an outcome that can follow spent attempts has one
+ *     (the contract's `harnessTurnSpentAttemptsError`);
  *   - every worker that did not ask carries the weaker stage with NO turn evidence at all.
  * GATE-2 never derives, re-words or completes a stage or an outcome; whether a stronger stage
  * earns the stronger value is the contract's `checkHarnessStage` against the issuance.
@@ -359,6 +370,13 @@ export function sealedHarnessStageError(report: Pick<Exercised, "dimensions" | "
   if (!owner.asked) return `the report takes its harness stage from ${account}, a worker that did not ask for the harness turn`;
   if (!owner.stage) return `the launcher sealed no harness stage for the execution boundary's worker ${account}`;
   const carried = [report.bootstrap?.harnessStage, value?.harnessStage];
+  // Round 32: on the sealed stage and on each carried copy, the history and its digest travel together and
+  // recompute, and only an outcome that can follow spent attempts has one — a report that splits, re-digests or
+  // grafts a history is refused by the contract's own sentence before the copies are compared.
+  for (const [which, stage] of [["sealed", owner.stage], ["reported", carried[0]], ["reported", carried[1]]] as const) {
+    const spent = spentAttemptsErrorOf(stage);
+    if (spent) return `the ${which} harness stage of ${account} has no verifiable spent-attempt history: ${spent}`;
+  }
   if (carried.some((stage) => stage === undefined || canonicalJson(stage) !== canonicalJson(owner.stage))) {
     return `the reported harness stage is not the one the launcher sealed for ${account}`;
   }
