@@ -85,6 +85,9 @@ const TURN_WITH_OUTCOME = eitherRefusal("A witnessed harness turn cannot carry a
 /** Turn actions that break the contract's rule (distinct T1-T6 ids, only with a not-attempted or incomplete outcome). */
 const TURN_ACTIONS_RULE = eitherRefusal("The probe-program stage's turn actions require distinct T1 through T6 ids and a compatible weaker turn outcome",
   "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn");
+/** A witnessed turn whose job (or one of whose denials) includes the probe program's process. */
+const PROBE_IN_TURN_JOB = eitherRefusal("The harness-turn job or denial includes the probe program's process",
+  "the probe program's process is a member of the turn job or a denier");
 
 /**
  * A test whose owner the REAL launcher establishes (a witnessed turn, a turn outcome, an ask or an explicit
@@ -837,7 +840,7 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
       "exactly one admitted bootstrap broker call on its mounted tool"],
     ["a witnessed turn whose job includes the probe program's process", { ...STRONG, launcherRecord: (h: Record<string, any>) => ({ ...h,
       job: { ...h.job, members: [...h.job.members, { ...h.job.members[1], pid: 4241, parentPid: h.pid }] } }) },
-    "includes the probe program's process"],
+    PROBE_IN_TURN_JOB],
     ["turn actions under an outcome that is not not-attempted or incomplete", { turnOutcome: "unavailable:os.denial-audit", turnActions: ["T1"] },
       TURN_ACTIONS_RULE],
     ["repeated turn actions", { turnOutcome: "failed:harness-turn-not-attempted", turnActions: ["T2", "T2"] }, TURN_ACTIONS_RULE],
