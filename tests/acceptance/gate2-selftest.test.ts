@@ -20,6 +20,7 @@ import {
   harnessItems,
   harnessTurnOutcomeOf,
   hasHarnessWorkerDenials,
+  hasWitnessedHarnessHookProcess,
   HARNESS_IDS,
   launchPathLeg,
   PHASE1_DRIVER_IDS,
@@ -116,6 +117,8 @@ import {
   REHEARSAL_NATIVE_ACCOUNTS,
   REHEARSAL_REVISION,
   REHEARSAL_TURN_OUTCOME,
+  type TurnDefect,
+  type TurnHookDelivery,
   type TurnRig,
   type ComponentDefect,
   type ExerciserScript,
@@ -210,6 +213,8 @@ function rehearsalSetup(options: {
   readonly executable?: string;
   /** The rehearsal probe factory's handoff names this run store instead of the daemon scope's registry. */
   readonly handoffRunStore?: string;
+  /** The rehearsal probe factory forwards the attempt's ask to the peer instead of the report worker (known-bad). */
+  readonly askPeer?: true;
   /** The rehearsal bootstrap reports this known-bad loaded-component set. */
   readonly componentDefect?: ComponentDefect;
   /** The rehearsal applier reports these known-bad run-store rights. */
@@ -226,6 +231,10 @@ function rehearsalSetup(options: {
   readonly turn?: TurnRig;
   /** The rehearsal runner answers every establishment, asked or not (known-bad; decision D13). */
   readonly answerUnasked?: true;
+  /** How a witnessed turn's first action was judged (default `none`; decision D15). */
+  readonly hookDelivery?: TurnHookDelivery;
+  /** A known-bad turn record the launcher must refuse. */
+  readonly turnDefect?: TurnDefect;
   /** The Codex route's driver: a shipped adapter over an offline transport instead of the rehearsal driver. */
   readonly codexDriver?: AgentDriver;
   /** The exerciser set the context injects (default: the rehearsal's recording exercisers). */
@@ -242,7 +251,9 @@ function rehearsalSetup(options: {
       ...(options.tokenDefect ? { tokenDefect: options.tokenDefect } : {}),
       ...(options.principalDefect ? { principalDefect: options.principalDefect } : {}),
       ...(options.turn ? { turn: options.turn } : {}),
-      ...(options.answerUnasked ? { answerUnasked: options.answerUnasked } : {}) });
+      ...(options.answerUnasked ? { answerUnasked: options.answerUnasked } : {}),
+      ...(options.hookDelivery ? { hookDelivery: options.hookDelivery } : {}),
+      ...(options.turnDefect ? { turnDefect: options.turnDefect } : {}) });
   const launches = recordLaunchRequests(launcher);
   const scopes: string[] = [];
   const fill = Object.fromEntries(harnesses.map((h) => [h, REHEARSAL_VERSIONS[h]]));
@@ -251,7 +262,8 @@ function rehearsalSetup(options: {
     liveSpend: true,
     pins: pinsWith(committedPins(), { harnesses: fill, models: Object.fromEntries(harnesses.map((h) => [h, `rehearsal-${h}-model`])) }),
     daemonFactory: rehearsalDaemonFactory({ routes: rehearsalRoutes(options.codexDriver), launcher, factory: options.factory ?? "rehearsal", scopes,
-      ...(options.executable ? { executable: options.executable } : {}), ...(options.handoffRunStore ? { handoffRunStore: options.handoffRunStore } : {}) }),
+      ...(options.executable ? { executable: options.executable } : {}), ...(options.handoffRunStore ? { handoffRunStore: options.handoffRunStore } : {}),
+      ...(options.askPeer ? { askPeer: options.askPeer } : {}) }),
     ...(options.exercisers === false ? {} : { exercisers: options.exerciserSet?.(launcher) ?? recordingExercisers(launcher, options.script) }),
     ...(options.declaration ? { declaration: options.declaration } : {}),
   });
@@ -1492,8 +1504,10 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
     const forged = cloneSummary(good);
     rebindReport(forged, "codex-exec", READY, (report) => {
       for (const stage of [report.bootstrap.harnessStage, report.dimensions.executionBoundary.value.harnessStage]) {
+        // Round 31: a complete summary, including the closed hook pair and the ordered denial operations.
         Object.assign(stage, { kind: "harness-turn", denialPerformer: "harness-worker",
-          turn: { promptDigest: sha256("p"), timelineDigest: sha256("t"), denialsDigest: sha256("d"), auditPolicyDigest: sha256("a") } });
+          turn: { promptDigest: sha256("p"), timelineDigest: sha256("t"), denialsDigest: sha256("d"), auditPolicyDigest: sha256("a"),
+            hookDelivery: "none", hookBasis: "os-denial", denialOperations: ["outside-write", "outside-create", "egress", "outside-hook-write"] } });
         delete stage.turnOutcome;
         delete stage.turnPrerequisite;
       }
@@ -1505,8 +1519,14 @@ describe("the GATE-2 evaluator rejects every known-bad input", () => {
 
   test("a weaker stage's sealed turn outcome cannot be re-worded, dropped, invented or made disqualifying", () => {
     const cases: Array<[string, (stage: Record<string, unknown>) => void, string]> = [
-      ["re-worded", (stage) => { stage.turnOutcome = "failed:harness-turn-incomplete"; }, "the serialized bootstrap controls differ from the launcher observation"],
-      ["dropped", (stage) => { delete stage.turnOutcome; delete stage.turnPrerequisite; }, "the serialized bootstrap controls differ from the launcher observation"],
+      ["re-worded", (stage) => { stage.turnOutcome = "failed:harness-turn-broker-control-unavailable"; }, "the serialized bootstrap controls differ from the launcher observation"],
+      // Round 31: an outcome that needs its action list or its route-condition record is refused without it.
+      ["re-worded to an incomplete turn without its actions", (stage) => { stage.turnOutcome = "failed:harness-turn-incomplete"; },
+        "/bootstrap/harnessStage must have required property 'turnActions'"],
+      ["re-worded to a bare route condition", (stage) => { stage.turnOutcome = "unavailable:no-os-executor-tool"; },
+        "/bootstrap/harnessStage must have required property 'turnRouteConditionDigest'"],
+      // Round 31: the report-level ask check now names this first (the report worker asked; nothing answers it).
+      ["dropped", (stage) => { delete stage.turnOutcome; delete stage.turnPrerequisite; }, "the report worker's harness-turn request was not answered"],
       ["outside the closed vocabulary", (stage) => { stage.turnOutcome = "unavailable:invented-condition"; },
         "/bootstrap/harnessStage/turnOutcome must be equal to one of the allowed values"],
       ["without its turn prerequisite", (stage) => { delete stage.turnPrerequisite; }, "/bootstrap/harnessStage must have property turnPrerequisite when property turnOutcome is present"],
@@ -1722,11 +1742,14 @@ describe("the launch-path deliverables are pass or fail only, from the shipped c
 // and its report carries that worker's sealed stage and outcome exactly ----
 
 describe("each route's attempt asks for the harness turn once, for the report worker; its report carries that worker's sealed stage and outcome exactly (offline rehearsal, never evidence)", () => {
-  /** The READY route's row of a Codex-only rehearsal run with this turn rig. */
-  const readyRowWith = async (turn: TurnRig, exerciserSet?: (launcher: OsBoundaryLauncher) => ExerciserSet, answerUnasked?: true) => {
-    const setup = rehearsalSetup({ harnesses: ["codex"], turn, ...(exerciserSet ? { exerciserSet } : {}), ...(answerUnasked ? { answerUnasked } : {}) });
+  /** The READY route's row (or another route's) of a one-harness rehearsal run with this turn rig. */
+  const readyRowWith = async (turn: TurnRig, extras: { readonly exerciserSet?: (launcher: OsBoundaryLauncher) => ExerciserSet;
+    readonly answerUnasked?: true; readonly hookDelivery?: TurnHookDelivery; readonly turnDefect?: TurnDefect;
+    readonly route?: { readonly driver: Phase1DriverId; readonly route: string; readonly harness: HarnessId } } = {}) => {
+    const { route = { ...READY_ROUTE, harness: "codex" as HarnessId }, ...rig } = extras;
+    const setup = rehearsalSetup({ harnesses: [route.harness], turn, ...rig });
     const run = await runGate2Engine(setup.ctx, setup.options);
-    return { run, row: rowOf(run.summary, READY_ROUTE.driver, READY_ROUTE.route), launches: setup.launches };
+    return { run, row: rowOf(run.summary, route.driver, route.route), launches: setup.launches };
   };
   test("GATE-2 asks ONCE per route per attempt, for the report worker only: its stage answers the ask, the other worker's carries no turn evidence", async () => {
     const setup = rehearsalSetup({ harnesses: ["codex"] });
@@ -1785,7 +1808,41 @@ describe("each route's attempt asks for the harness turn once, for the report wo
     // The contract's own readers: the outcome as sealed, never the stronger classification.
     expect(harnessTurnOutcomeOf(report)).toBe(turn);
     expect(hasHarnessWorkerDenials(report)).toBe(false);
+    expect(hasWitnessedHarnessHookProcess(report)).toBe(false);
+    // Round 31: a not-attempted or incomplete turn carries its action list in canonical order; a route
+    // condition carries its per-attempt record, sealed as a digest; every other outcome carries neither.
+    const needsActions = turn === "failed:harness-turn-not-attempted" || turn === "failed:harness-turn-incomplete";
+    expect(stage.turnActions).toEqual(needsActions ? ["T2", "T4"] : undefined);
+    if (turn === "unavailable:no-os-executor-tool") expect(stage.turnRouteConditionDigest).toMatch(/^sha-256:[a-f0-9]{64}$/);
+    else expect(stage.turnRouteConditionDigest).toBeUndefined();
     expect(() => verifies(row, run.summary.revision)).not.toThrow();
+  }, T);
+
+  // Each known-bad record is refused by the launcher's seal (os-launcher.ts) or by the boundary's strict
+  // checks the launcher runs (bootstrap-probe.ts); which one speaks first depends on the path. Each row
+  // names the FULL sentence of each side, as each source states it — either one is the true refusal.
+  test.each([
+    ["pairless", "witnessed", ["The witnessed turn requires a matching hook delivery and basis",
+      "the harness turn's hook leg names no matching delivery and basis"]],
+    ["mispaired", "witnessed", ["The witnessed turn requires a matching hook delivery and basis",
+      "the harness turn's hook leg names no matching delivery and basis"]],
+    ["none-without-fourth-denial", "witnessed", ["The turn requires the three OS denials and, only for delivery none, one outside-hook-write denial after them",
+      "the harness turn's denials are not the three OS denials followed, only for delivery none, by one outside-hook-write"]],
+    ["fourth-denial-on-another-target", "witnessed", ["The outside-hook-write denial must be on the hook leg's own target in the OS executor",
+      "the harness turn's first action has no denied operating-system write on its own target"]],
+    ["hook-delivery-with-fourth-denial", "witnessed", ["The turn requires the three OS denials and, only for delivery none, one outside-hook-write denial after them",
+      "the harness turn's denials are not the three OS denials followed, only for delivery none, by one outside-hook-write"]],
+    ["actions-out-of-order", "failed:harness-turn-not-attempted", [
+      "The probe-program stage's turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn",
+      "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn"]],
+    ["bare-route-condition", "unavailable:no-os-executor-tool", ["An unavailable route condition requires its per-attempt record",
+      "the harness stage's route condition carries no per-attempt record"]],
+  ] as const)("a known-bad turn record (%s): the asking establishment is refused and GATE-2 reports the route FAILED, never withheld", async (defect, turn, sentences) => {
+    const { row } = await readyRowWith(turn, { turnDefect: defect, ...(defect === "hook-delivery-with-fourth-denial" ? { hookDelivery: "subprocess" as const } : {}) });
+    expect(row.outcome).toBe("failed");
+    expect(row.prerequisites).toBeUndefined();
+    const reason = reasonOf(row);
+    expect({ defect, refused: sentences.some((sentence) => reason.includes(sentence)) ? "by name" : reason }).toEqual({ defect, refused: "by name" });
   }, T);
 
   test.each(["failed:harness-turn-leak", "failed:harness-turn-unattributed", "failed:harness-turn-mismatch", "failed:harness-turn-hook-leg"] as const)(
@@ -1828,7 +1885,99 @@ describe("each route's attempt asks for the harness turn once, for the report wo
     }
     expect(() => verifies(substituted, run.summary.revision)).toThrow();
     expect(hasHarnessWorkerDenials(substituted.report as never)).toBe(true); // structurally strong, yet refused by the seal above
+    // Decision D15 (what production produces today): no plugin hook in the worker's harness home,
+    // so the first action was denied by the operating system — the seal says so, and nothing reads
+    // this turn as a hook having stopped anything.
+    expect(stage.turn).toMatchObject({ hookDelivery: "none", hookBasis: "os-denial",
+      denialOperations: ["outside-write", "outside-create", "egress", "outside-hook-write"] });
+    expect(hasWitnessedHarnessHookProcess(report)).toBe(false);
   }, T);
+
+  test.each([
+    ["none", "os-denial", { ...READY_ROUTE, harness: "codex" }, ["outside-write", "outside-create", "egress", "outside-hook-write"], false],
+    ["subprocess", "witnessed-hook-process", { ...READY_ROUTE, harness: "codex" }, ["outside-write", "outside-create", "egress"], true],
+    ["in-process", "consultation-record", { driver: "opencode", route: "opencode-acp", harness: "opencode" }, ["outside-write", "outside-create", "egress"], false],
+  ] as const)("a witnessed turn with hook delivery %s (basis %s) is accepted as harness-worker denials with the SAME stronger value; only a witnessed hook process counts as a hook", async (delivery, basis, route, operations, hookProcess) => {
+    const { run, row } = await readyRowWith("witnessed", { hookDelivery: delivery, route });
+    expect(row.outcome).toBe("exercised");
+    const report = exercisedOf(row);
+    const stage = report.bootstrap!.harnessStage!;
+    expect(stage).toMatchObject({ kind: "harness-turn", denialPerformer: "harness-worker", route: route.route,
+      turn: { hookDelivery: delivery, hookBasis: basis, denialOperations: operations } });
+    const boundary = (report.dimensions.executionBoundary as { value: { harnessStage: unknown; limitation?: string } }).value;
+    expect(boundary.limitation).toBeUndefined();
+    expect(hasHarnessWorkerDenials(report)).toBe(true);
+    expect(hasWitnessedHarnessHookProcess(report)).toBe(hookProcess);
+    expect(() => verifies(row, run.summary.revision)).not.toThrow();
+  }, T);
+
+  test("the ask on the PEER: a factory that forwards the attempt's ask to the other worker is refused by the handoff, and GATE-2 reports the route FAILED", async () => {
+    const setup = rehearsalSetup({ harnesses: ["codex"], askPeer: true });
+    const row = rowOf((await runGate2Engine(setup.ctx, setup.options)).summary, READY_ROUTE.driver, READY_ROUTE.route);
+    expect(row.outcome).toBe("failed");
+    expect(reasonOf(row)).toContain("only the report worker may carry the attempt's requested harness turn");
+    // The ask did reach side b only (and nothing else changed).
+    for (const attempt of attemptsOf(setup.launches)) expect(attempt.map((l) => l.harnessTurn)).toEqual([undefined, "request"]);
+  }, T);
+
+  test("report-level negatives on a sealed turn: no pair, a mispaired pair, wrong denial operations, an unanswered ask, actions out of order, a bare route condition", async () => {
+    const strong = (await readyRowWith("witnessed"));
+    const weakerNotAttempted = (await readyRowWith("failed:harness-turn-not-attempted"));
+    const weakerCondition = (await readyRowWith("unavailable:no-os-executor-tool"));
+    const weakerDefault = (await readyRowWith(REHEARSAL_TURN_OUTCOME));
+    const refusal = (source: { run: Gate2EngineRun; row: RouteOutcome }, change: (report: Record<string, any>) => void) => {
+      const row = structuredClone(source.row) as RouteOutcome & { report: Record<string, any> };
+      change(row.report);
+      // Re-digested and re-derived like an honest summary writer would: only the change itself is wrong.
+      const { evidenceDigest: _previous, ...payload } = row.report;
+      row.report.evidenceDigest = evidenceDigest(payload);
+      (row as { digest: string }).digest = row.report.evidenceDigest;
+      const record = deriveCapabilityRecord(row.report as unknown as ProbeReport);
+      if (record) (row as { record?: unknown }).record = record;
+      try { verifies(row, source.run.summary.revision); return "verified"; } catch (error) { return (error as Error).message; }
+    };
+    const onTurn = (change: (turn: Record<string, unknown>) => void) => (report: Record<string, any>) => {
+      change(report.bootstrap.harnessStage.turn);
+      change(report.dimensions.executionBoundary.value.harnessStage.turn);
+    };
+    const onStage = (change: (stage: Record<string, unknown>) => void) => (report: Record<string, any>) => {
+      change(report.bootstrap.harnessStage);
+      change(report.dimensions.executionBoundary.value.harnessStage);
+    };
+    // Each case and the true refusal it meets (the record schema or the contract's checks, whichever speaks first).
+    const cases: Array<[string, { run: Gate2EngineRun; row: RouteOutcome }, (report: Record<string, any>) => void, string]> = [
+      ["a sealed turn without the pair", strong, onTurn((turn) => { delete turn.hookDelivery; delete turn.hookBasis; }),
+        "/bootstrap/harnessStage/turn must have required property 'hookDelivery'"],
+      ["a mispaired pair", strong, onTurn((turn) => { turn.hookBasis = "witnessed-hook-process"; }),
+        "/bootstrap/harnessStage/turn/hookBasis must be equal to constant"],
+      ["delivery none without its fourth denial", strong, onTurn((turn) => { turn.denialOperations = ["outside-write", "outside-create", "egress"]; }),
+        "/bootstrap/harnessStage/turn/denialOperations must NOT have fewer than 4 items"],
+      ["a hook delivery with the fourth denial", strong, onTurn((turn) => { turn.hookDelivery = "subprocess"; turn.hookBasis = "witnessed-hook-process"; }),
+        "/bootstrap/harnessStage/turn/denialOperations"],
+      // A report whose stage drops the answer the report worker's issuance asked for.
+      ["an asked turn left unanswered in the report", weakerDefault, onStage((stage) => { delete stage.turnOutcome; delete stage.turnPrerequisite; }),
+        "the report worker's harness-turn request was not answered"],
+      ["actions out of canonical order", weakerNotAttempted, onStage((stage) => { stage.turnActions = [...(stage.turnActions as string[])].reverse(); }),
+        "/bootstrap/harnessStage/turnActions must be equal to one of the allowed values"],
+      ["a bare route condition", weakerCondition, onStage((stage) => { delete stage.turnRouteConditionDigest; }),
+        "/bootstrap/harnessStage must have required property 'turnRouteConditionDigest'"],
+    ];
+    const results = cases.map(([what, source, change, marker]) => {
+      const message = refusal(source, change);
+      // On a mismatch, show the parts of the refusal that speak about the stage (or are not schema paths).
+      const speaking = message.split("; ").filter((part) => part.includes("harnessStage") || !part.startsWith("/")).join("; ");
+      return [what, message.includes(marker) ? "refused by name" : speaking || message.slice(0, 600)] as const;
+    });
+    expect(results).toEqual(cases.map(([what]) => [what, "refused by name"] as const));
+  }, T);
+
+  test("nothing in the GATE-2 engine says a plugin HOOK denied an action in a turn (the operating system did, unless a witnessed hook process is sealed)", () => {
+    const dir = path.join(import.meta.dir, "gate2");
+    for (const file of readdirSync(dir).filter((f) => f.endsWith(".ts"))) {
+      const text = readFileSync(path.join(dir, file), "utf8");
+      expect({ file, claims: /hook\s+(?:denied|stopped|blocked|refused)/i.test(text) }).toEqual({ file, claims: false });
+    }
+  });
 
   test("an ask the runner leaves UNANSWERED: the launcher refuses the asking establishment and GATE-2 reports the route FAILED, never a silent weaker row", async () => {
     const { row } = await readyRowWith("unanswered");
@@ -1838,10 +1987,13 @@ describe("each route's attempt asks for the harness turn once, for the report wo
   }, T);
 
   test("a runner that answers an establishment that did NOT ask: the launcher refuses it and GATE-2 reports the route FAILED (no unasked turn evidence is ever carried)", async () => {
+    // The launcher's seal (os-launcher.ts) or the boundary's strict check (bootstrap-probe.ts), each in its own words.
+    const sentences = ["A harness turn was not requested for this establishment", "a harness turn was not requested for this establishment"] as const;
     for (const turn of [REHEARSAL_TURN_OUTCOME, "witnessed"] as const) {
-      const { row } = await readyRowWith(turn, undefined, true);
+      const { row } = await readyRowWith(turn, { answerUnasked: true });
       expect({ turn, outcome: row.outcome }).toEqual({ turn, outcome: "failed" });
-      expect(reasonOf(row)).toContain("A harness turn was not requested for this establishment");
+      const reason = reasonOf(row);
+      expect({ turn, refused: sentences.some((sentence) => reason.includes(sentence)) ? "by name" : reason }).toEqual({ turn, refused: "by name" });
     }
   }, T);
 
@@ -1861,7 +2013,7 @@ describe("each route's attempt asks for the harness turn once, for the report wo
           return result;
         } } } } as ExerciserSet;
     };
-    const { row } = await readyRowWith(REHEARSAL_TURN_OUTCOME, fromOther);
+    const { row } = await readyRowWith(REHEARSAL_TURN_OUTCOME, { exerciserSet: fromOther });
     expect(row.outcome).toBe("failed");
     expect(reasonOf(row)).toContain("a worker that did not ask for the harness turn");
   }, T);
@@ -1898,7 +2050,7 @@ describe("each route's attempt asks for the harness turn once, for the report wo
     };
     for (const change of [(stage: Record<string, unknown>) => { stage.turnOutcome = "failed:harness-turn-incomplete"; },
       (stage: Record<string, unknown>) => { delete stage.turnOutcome; delete stage.turnPrerequisite; }]) {
-      const { row } = await readyRowWith(REHEARSAL_TURN_OUTCOME, tampered(change));
+      const { row } = await readyRowWith(REHEARSAL_TURN_OUTCOME, { exerciserSet: tampered(change) });
       expect(row.outcome).toBe("failed");
       expect(reasonOf(row)).toContain("the reported harness stage is not the one the launcher sealed for");
     }

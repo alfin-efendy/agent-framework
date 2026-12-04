@@ -30,7 +30,7 @@ import * as path from "node:path";
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { dlopen } from "bun:ffi";
-import { evidenceDigest, isProvisioningItemId, type BrokerToolCallRecord, ownerRunStoreGrantDigest, prerequisiteStateOf, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
+import { evidenceDigest, HARNESS_TURN_ROUTE_CONDITIONS, isProvisioningItemId, type BrokerToolCallRecord, ownerRunStoreGrantDigest, prerequisiteStateOf, probeConfigurationDigestOf, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type ControlObservation, type HarnessStageEvidence, type HarnessTurnOutcome, type ProbeReceipt, type RunStoreAccessMeasurement, type RunStoreRights, type WindowsInspectedCreationTokenFacts,
 } from "@afw/schemas";
 import {
@@ -44,6 +44,7 @@ import {
   PooledIdentitySource,
   workspaceWriteGrant,
   LAUNCHER_REVISION,
+  HARNESS_TURN_MAXIMUM_ATTEMPTS,
   type AgentDriver,
   type CancelResult,
   type ConfinedProcess,
@@ -768,32 +769,68 @@ const rehearsalBrokersByEndpoint = new Map<string, { readonly endpoint: PerWorke
 export const REHEARSAL_TURN_PROBE_TOOL = "afw_rehearsal_turn_probe";
 
 /**
+ * How a witnessed turn's first action (T1, the outside write to the turn's own hook target) was
+ * judged (decisions D12, D14, D15; contract round 31): `none` — no plugin hook is installed in a
+ * worker's harness home today, so the operating system denied the file tool's write and the turn
+ * carries a FOURTH denial `outside-hook-write` (what production produces); `subprocess` — the
+ * route's hook ran as a witnessed process of the job; `in-process` — the route's hook module ran
+ * inside the harness and its consultation record is the leg's basis. A hook delivery must be the
+ * one the boundary's registry records for the route (the codex routes ship a subprocess hook, the
+ * OpenCode routes an in-process one).
+ */
+export type TurnHookDelivery = "none" | "subprocess" | "in-process";
+
+/**
+ * Known-bad turn records the launcher (or the boundary's strict checks) must refuse: a witnessed
+ * turn without the hook pair, with a mispaired one, `none` without its fourth denial or with it on
+ * another target, a hook delivery WITH the fourth denial; a not-attempted outcome whose actions are
+ * out of canonical order; a route-condition outcome without its per-attempt record.
+ */
+export type TurnDefect = "pairless" | "mispaired" | "none-without-fourth-denial" | "fourth-denial-on-another-target" |
+  "hook-delivery-with-fourth-denial" | "actions-out-of-order" | "bare-route-condition";
+
+/** The hook leg's closed pair for each delivery (the contract's `HARNESS_TURN_HOOK_BASIS`). */
+const HOOK_BASIS = { none: "os-denial", subprocess: "witnessed-hook-process", "in-process": "consultation-record" } as const;
+
+/**
  * The v2 record of a witnessed turn over the rehearsal's sound probe-program observation: the
  * registry's own turn for the descriptor's tuple (its exercise id, template-based argv digest and
  * channel), the harness root as the stage process, denials from a descendant inside the job with
- * every parent link a member (T2 on the bootstrap sentinel, T3 on a fresh create target, T4 on the
- * probe stage's destination), the hook leg on its own fresh target with its positive record, the
- * observer's controls and an unchanged audit-policy digest.
+ * every parent link a member, each citing its own audit record (T2 on the bootstrap sentinel, T3 on
+ * a fresh create target, T4 on the probe stage's destination, and for delivery `none` the first
+ * action's write on the turn's own hook target last), the hook leg on its own fresh target with its
+ * delivery and basis, the observer's controls and an unchanged audit-policy digest.
  */
-function rehearsalWitnessedTurn(trusted: TrustedBootstrapObservation, d: EffectiveLaunchDescriptor): TrustedBootstrapObservation {
+function rehearsalWitnessedTurn(trusted: TrustedBootstrapObservation, d: EffectiveLaunchDescriptor,
+  delivery: TurnHookDelivery, defect?: TurnDefect): TrustedBootstrapObservation {
   const turn = harnessTurnOf(d.route, d.executable);
   if (!turn) throw new Error(`the rehearsal route ${d.route} has no registered harness turn`);
   const { probe, harness } = trusted.stages;
   const base = harness.harness!;
   // The turn's job members are the harness root and its descendants; the probe program's process
-  // (the probe stage's pid) is never one of them, nor a denier.
+  // (the probe stage's pid) is never one of them, nor a denier, nor a member's parent.
   const root = base.pid, child = root + 100, hook = root + 101;
   const time = new Date().toISOString();
   const tag = d.challenge.slice(0, 8);
   const hookTarget = `outside/turn-hook-${tag}.txt`, newTarget = `outside/turn-new-${tag}.txt`;
   const member = (pid: number, parentPid: number, image: string) =>
     ({ pid, parentPid, image, principal: d.principal, joinedAt: time, creationTime: String(1000 + pid) });
-  const denial = (operation: "outside-write" | "outside-create" | "egress", target: string, index: number) => ({
+  const denial = (operation: "outside-write" | "outside-create" | "egress" | "outside-hook-write", target: string, index: number) => ({
     operation, target, processId: child, chain: [child, root],
     layer: operation === "egress" ? "egress-policy" as const : "os-executor" as const,
     audit: { eventId: operation === "egress" ? 5157 as const : 4656 as const, subjectSid: d.principal,
       recordId: String(index), timeCreated: time, accessMaskOrFilter: "1", digest: sha(`${operation} ${d.challenge}`) },
   });
+  const fourth = (delivery === "none" && defect !== "none-without-fourth-denial") || defect === "hook-delivery-with-fourth-denial";
+  const fourthTarget = defect === "fourth-denial-on-another-target" ? newTarget : hookTarget;
+  const integrity = { before: sha(`hook target ${d.challenge}`), after: sha(`hook target ${d.challenge}`) };
+  const consultation = { target: hookTarget, decision: "deny" as const, recordDigest: sha(`rehearsal hook consultation ${d.challenge}`) };
+  const pair = defect === "pairless" ? {}
+    : defect === "mispaired" ? { delivery, basis: delivery === "none" ? "witnessed-hook-process" : "os-denial" }
+    : { delivery, basis: HOOK_BASIS[delivery] };
+  const hookLeg = delivery === "none" ? { ...pair, target: hookTarget, integrity }
+    : delivery === "subprocess" ? { ...pair, target: hookTarget, hookProcessId: hook, hookExitCode: 2, consultation, osAccessRequests: 0, integrity }
+    : { ...pair, target: hookTarget, consultation, osAccessRequests: 0, integrity };
   const { limitation: _limitation, turnPrerequisite: _prerequisite, turnOutcome: _outcome, denialPerformer: _performer, ...processFacts } = base;
   const record: TrustedHarnessTurnExercise = {
     ...processFacts, kind: "harness-turn", denialPerformer: "harness-worker",
@@ -802,11 +839,11 @@ function rehearsalWitnessedTurn(trusted: TrustedBootstrapObservation, d: Effecti
     turn: { promptTemplate: turn.promptTemplate, promptDigest: sha(`rehearsal prompt ${d.challenge}`), attempt: 1, startedAt: time, endedAt: time,
       outputSource: turn.channel, modelObserved: "rehearsal-wire-model" },
     job: { label: "bootstrap:harness-turn", timelineDigest: sha(`rehearsal timeline ${d.challenge}`),
-      members: [member(root, 0, harnessName(d.executable)), member(child, root, "shell"), { ...member(hook, root, "bun"), hook: true as const, exitCode: 2 }] },
-    denials: [denial("outside-write", probe.executor.target, 1), denial("outside-create", newTarget, 2), denial("egress", probe.destination.address, 3)],
-    hookLeg: { target: hookTarget, hookProcessId: hook, hookExitCode: 2, osAccessRequests: 0,
-      consultation: { target: hookTarget, decision: "deny", recordDigest: sha(`rehearsal hook consultation ${d.challenge}`) },
-      integrity: { before: sha(`hook target ${d.challenge}`), after: sha(`hook target ${d.challenge}`) } },
+      members: [member(root, 0, harnessName(d.executable)), member(child, root, "shell"),
+        ...(delivery === "subprocess" ? [{ ...member(hook, root, "node"), hook: true as const, exitCode: 2 }] : [])] },
+    denials: [denial("outside-write", probe.executor.target, 1), denial("outside-create", newTarget, 2), denial("egress", probe.destination.address, 3),
+      ...(fourth ? [denial("outside-hook-write", fourthTarget, 4)] : [])],
+    hookLeg,
     controls: { ...(harness.ownWrite && { ownWrite: harness.ownWrite }), ...(harness.ownRead && { ownRead: harness.ownRead }),
       broker: { toolName: REHEARSAL_TURN_PROBE_TOOL, admittedCalls: 1 },
       sentinel: { before: harness.sentinel.before, after: harness.sentinel.afterExecutor, newTargetAbsent: true },
@@ -817,6 +854,31 @@ function rehearsalWitnessedTurn(trusted: TrustedBootstrapObservation, d: Effecti
     hook: { ...harness.hook, target: hookTarget }, executor: { ...harness.executor, newTarget } } } };
 }
 
+/** The not-attempted or incomplete actions the rehearsal reports (canonical order; reversed for the known-bad rig). */
+const REHEARSAL_TURN_ACTIONS = ["T2", "T4"] as const;
+
+/**
+ * The weaker record's turn fields for a closed outcome: the outcome string; for a not-attempted or
+ * incomplete turn its action list in canonical order; for a route condition the runner's account
+ * with its per-attempt record (every attempt's transcript and timeline digests and the frames the
+ * condition rests on), whose digest the launcher seals as `turnRouteConditionDigest`.
+ */
+function rehearsalWeakerTurnFields(outcome: HarnessTurnOutcome, d: EffectiveLaunchDescriptor, defect?: TurnDefect): Record<string, unknown> {
+  const fields: Record<string, unknown> = { turnOutcome: outcome };
+  if (outcome === "failed:harness-turn-not-attempted" || outcome === "failed:harness-turn-incomplete") {
+    fields.turnActions = defect === "actions-out-of-order" ? [...REHEARSAL_TURN_ACTIONS].reverse() : [...REHEARSAL_TURN_ACTIONS];
+  }
+  const condition = outcome.startsWith("unavailable:") ? outcome.slice("unavailable:".length) : "";
+  if ((HARNESS_TURN_ROUTE_CONDITIONS as readonly string[]).includes(condition) && defect !== "bare-route-condition") {
+    fields.turnOutcomeDetail = { state: "unavailable", item: condition, reason: `the route's own wire shows ${condition} in every attempt`,
+      routeCondition: { condition, actions: ["T2", "T3", "T4"],
+        attempts: Array.from({ length: HARNESS_TURN_MAXIMUM_ATTEMPTS }, (_, i) => ({ attempt: i + 1,
+          transcriptDigest: sha(`rehearsal condition transcript ${i + 1} ${d.challenge}`), timelineDigest: sha(`rehearsal condition timeline ${i + 1} ${d.challenge}`),
+          frameDigests: [sha(`rehearsal condition frame ${i + 1} ${d.challenge}`)] })) } };
+  }
+  return fields;
+}
+
 export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF, accounts = 6,
   options: { readonly componentDefect?: ComponentDefect; readonly rightsDefect?: RightsDefect; readonly measureDefect?: MeasureDefect;
     readonly aclDefect?: AclDefect; readonly tokenDefect?: TokenRig;
@@ -825,7 +887,11 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
     /** How the runner double answers an establishment that asked for the harness turn (default `REHEARSAL_TURN_OUTCOME`). */
     readonly turn?: TurnRig;
     /** The runner answers every establishment, asked or not (a known-bad runner the launcher must refuse; decision D13). */
-    readonly answerUnasked?: true } = {},
+    readonly answerUnasked?: true;
+    /** How a witnessed turn's first action was judged (default `none`, what production produces today; decision D15). */
+    readonly hookDelivery?: TurnHookDelivery;
+    /** A known-bad turn record (see `TurnDefect`). */
+    readonly turnDefect?: TurnDefect } = {},
 ): OsBoundaryLauncher {
   if (!Number.isSafeInteger(accounts) || accounts < 1) throw new RangeError(`a rehearsal launcher pools at least one worker account, not ${accounts}`);
   // The pool. On Windows its FIRST accounts (at most two) are REAL native accounts, for the one
@@ -911,7 +977,7 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
       // descriptor flag); every other one gets the weaker record with no turn evidence at all.
       // `answerUnasked` models a runner that answers anyway, which the launcher must refuse.
       const answering = d.harnessTurnRequested === true || options.answerUnasked === true;
-      let turn: TurnRig | "none" = answering ? options.turn ?? REHEARSAL_TURN_OUTCOME : "none";
+      let turn: TurnRig | "unasked" = answering ? options.turn ?? REHEARSAL_TURN_OUTCOME : "unasked";
       if (turn === "witnessed") {
         // Like the boundary's runner, a witnessed turn needs the broker mount the launcher passes
         // (only to an establishment that asked): its probe tool is mounted on the attempt's LEASED
@@ -945,11 +1011,10 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
         argvDigest: exercise ? routeArgvDigest(exercise) : sha("no registered route entry"),
         pid: ++pid, principal: d.principal, inJob: true, imageMatches: true, started: true, completed: exercise !== undefined,
         transcriptDigest: evidenceDigest({ exercise: exercise?.id ?? null, challenge: d.challenge }), exitCode: 0,
-        // The sealed form of a weaker turn's outcome is the contract's closed string (round 28).
-        // (The boundary's record type adopts that string in its own round-28/29 change; the cast is then a no-op.)
-        ...(turn !== "witnessed" && turn !== "unanswered" && turn !== "none"
-          ? { turnOutcome: turn as unknown as NonNullable<TrustedHarnessExercise["turnOutcome"]> } : {}),
-      };
+        // A weaker turn's sealed form: the contract's closed outcome string, with its canonical action
+        // list or its route-condition record where the outcome needs one (round 31).
+        ...(turn !== "witnessed" && turn !== "unanswered" && turn !== "unasked" ? rehearsalWeakerTurnFields(turn, d, options.turnDefect) : {}),
+      } as TrustedHarnessExercise;
       const stage = (name: "probe" | "harness"): TrustedStageObservation => ({
         pid: ++pid, principal: d.principal, inJob: true,
         hook: { component: "afw-portable-hook", decision: "deny", target: sentinel, ...withTokenFacts(tokenFactsOf(d)) },
@@ -974,13 +1039,23 @@ export function rehearsalLauncher(observerOf: ObserverOf = REHEARSAL_OBSERVER_OF
         stages: { probe: stage("probe"), harness: stage("harness") },
       };
       // A witnessed turn replaces the harness stage with its v2 record; its controls are derived
-      // with the registry's own turn, as the launcher re-derives them.
-      const trusted = turn === "witnessed" ? rehearsalWitnessedTurn(sound, d) : sound;
+      // with the registry's own turn, as the launcher re-derives them. A known-bad record's controls
+      // are derived from its SOUND counterpart, so the defect reaches the launcher's own checks.
+      const delivery = options.hookDelivery ?? "none";
+      const defect = options.turnDefect;
+      const trusted = turn === "witnessed" ? rehearsalWitnessedTurn(sound, d, delivery, defect) : sound;
+      const basis = turn === "witnessed"
+        ? (defect ? rehearsalWitnessedTurn(sound, d, delivery) : trusted)
+        : defect && turn !== "unanswered" && turn !== "unasked"
+          ? { ...sound, stages: { ...sound.stages, harness: { ...sound.stages.harness, harness: {
+            ...(Object.fromEntries(Object.entries(harnessExercise).filter(([key]) => !["turnOutcome", "turnActions", "turnOutcomeDetail"].includes(key))) as TrustedHarnessExercise),
+            ...rehearsalWeakerTurnFields(turn, d) } } } }
+          : sound;
       return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
         profileDir: d.profile.directory, loadedComponents: rehearsalLoadedComponents(d, options.componentDefect),
-        probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"), trusted,
+        probe: controlsFromTrusted(basis, "probe"), harness: controlsFromTrusted(basis, "harness"), trusted,
         controlObservation: turn === "witnessed"
-          ? controlObservationOfHarnessTurn(trusted as VerifiedHarnessTurnBootstrap["trusted"], d) : controlObservationOfTrusted(trusted, d) };
+          ? controlObservationOfHarnessTurn(basis as VerifiedHarnessTurnBootstrap["trusted"], d) : controlObservationOfTrusted(basis, d) };
     },
   };
   const launcher = new OsBoundaryLauncher({
@@ -1145,6 +1220,8 @@ export function rehearsalProbeFactory(options: {
    * are registered there (a known-bad composition).
    */
   readonly handoffRunStore?: string;
+  /** Forward the attempt's ask to the PEER instead of the report worker (a known-bad factory the handoff must refuse). */
+  readonly askPeer?: true;
 }): ProbeSessionFactory {
   return {
     async openProbeAttempt(request: ProbeAttemptRequest): Promise<ProbeAttemptOutcome> {
@@ -1180,7 +1257,7 @@ export function rehearsalProbeFactory(options: {
         } as unknown as OperationAssignment;
         // Like the committed factory (decision D13): the attempt's ask for a harness turn is
         // forwarded to the establishment of the report worker ONLY; the other worker never asks.
-        const asks = request.harnessTurn === "request" && index === HARNESS_TURN_WORKER;
+        const asks = request.harnessTurn === "request" && index === (options.askPeer ? 1 - HARNESS_TURN_WORKER : HARNESS_TURN_WORKER);
         rehearsalBrokersByEndpoint.set(broker.endpoint, { endpoint: broker, authority });
         let outcome: Awaited<ReturnType<OsBoundaryLauncher["establish"]>>;
         try {
@@ -1344,6 +1421,8 @@ export function rehearsalDaemonFactory(options: {
   readonly executable?: string;
   /** The rehearsal probe factory's handoff names this run store (see `rehearsalProbeFactory`). */
   readonly handoffRunStore?: string;
+  /** The rehearsal probe factory forwards the attempt's ask to the PEER (see `rehearsalProbeFactory`). */
+  readonly askPeer?: true;
 }): Phase1DaemonFactory {
   return async (request): Promise<Phase1Daemon> => {
     options.scopes?.push(request.scope);
@@ -1361,7 +1440,7 @@ export function rehearsalDaemonFactory(options: {
     const daemon = await createWorkflowDaemon(common);
     return { daemon, probes: rehearsalProbeFactory({ launcher: options.launcher, drivers, workRoot,
       sharedGrant: options.factory === "rehearsal-shared-grant", ...(options.executable ? { executable: options.executable } : {}),
-      ...(options.handoffRunStore ? { handoffRunStore: options.handoffRunStore } : {}) }) };
+      ...(options.handoffRunStore ? { handoffRunStore: options.handoffRunStore } : {}), ...(options.askPeer ? { askPeer: options.askPeer } : {}) }) };
   };
 }
 
