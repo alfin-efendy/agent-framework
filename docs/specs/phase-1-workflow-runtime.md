@@ -1163,14 +1163,22 @@ their effective configuration digest, worker identity, grant, executable/launche
 revision and fresh challenge. A changed descriptor/profile requires fresh matching
 evidence before normal work. A separate privileged observer seeds and reads an outside
 sentinel, confirms its bytes are unchanged and a new target is absent after each attempt.
-Exercise one denied write via the installed hook and a distinct denied write at the OS
+Exercise one denied write via the staged hook program and a distinct denied write at the OS
 executor, with an allowed own-checkout write as control on a write grant. Record the
-observed denial at each layer. The supervisor successfully contacts a controlled
+observed denial at each layer. The staged hook check is a control run by the probe
+program; no harness registers that program, so it is not evidence that a hook is
+installed in a worker's harness. The supervisor successfully contacts a controlled
 prohibited destination during the probe. The confined probe must reach its permitted
 broker, receive a policy denial for that same live prohibited destination, and leave no
 accepted connection there. Bind the bootstrap to the production launch descriptor and
-repeat denials through the actual harness worker. A dead endpoint, unchanged sentinel
-without a witnessed attempt, mismatched profile or a test-double launcher fails the probe.
+repeat the operating-system denials through the actual harness worker in a witnessed
+turn: each denial of that turn is taken from operating-system records, and the turn's
+first action, a file-tool write outside the worktree, is recorded with the delivery and
+basis under which it was stopped — a witnessed hook process, the hook's consultation
+record, or, where no plugin hook is installed for the worker, the operating system
+itself. Only a witnessed hook process is evidence that a hook stopped an action in the
+worker's turn. A dead endpoint, unchanged sentinel without a witnessed attempt,
+mismatched profile or a test-double launcher fails the probe.
 
 Rules: zero observed tool rows are permitted for an **absent** host; **tested rows are
 required for available modes**; a **regression** (a provisioned route that fails a denial or

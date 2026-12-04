@@ -706,7 +706,8 @@ this section and a later section follows this section and raises the conflict.
    staging and parity run on Windows also runs with the native-account limit set to two; a contract pass that
    changes the launcher is run through the acceptance self-tests on Linux before it is committed; and before a
    push the hosted workflow's suite sequence is run on both hosts from a clean checkout.
-   The harness-turn round has landed; its integrated review is pending. It began with the per-route registry
+   The harness-turn round has landed and both families have reviewed it: needs-rework (the findings are at
+   the end of this record). It began with the per-route registry
    of turn exercises with a pinned prompt template, strict checks that can examine a turn as a turn, the
    plugin hook's consultation record, and the boundary's observer — a job timeline, native audit readers, a
    runner with a failure table, a verifier, and a read-only detector for the new provisioning item
@@ -761,21 +762,51 @@ this section and a later section follows this section and raises the conflict.
    administrator whose token has the backup and restore privileges enabled, so a test in which the test
    process stood in for the worker was not refused a read there; such tests now use a worker-only
    restricted token, and the stand-in harness with everything it starts runs under a token without those
-   privileges, so the stand-in groups run on every native host. No test that does real work sits on the
+   privileges, so the stand-in groups run on the development runner and on the hosted Windows image. A host
+   that cannot create such tokens — a process that is itself restricted — lacks the prerequisite; there the
+   groups failed instead of skipping by name, which the fix round below corrects. No test that does real work sits on the
    default budget: a sweep gave each its own budget of at least ten times its slowest plain run and at
    least thirty seconds, and a bound that is loosened must be shown to still fail on the defect it guards
    (the journal's incremental-cost bound became a median comparison that is evaluated first). And after a
    unit's pattern-based cleanup under the shared work root removed one directory it could not identify as
    its own, every brief forbids deletion and has the unit list what it created for the operator.
-   Open at this HEAD, each believed to fail closed and each put to the integrated review: the contract has
-   no name for a turn in which all six actions were witnessed but the route did not complete its own turn —
-   the boundary's incomplete outcome then names no action and the contract refuses it (the next contract
-   pass adds the vocabulary); a record that claims the delivery `none` on a route that had a hook identity
-   cannot be told from the record alone and is stopped by the boundary's observer-bound verifier; and the
-   GATE-3 unit dropped two step-level negatives when a probe-program stage became that step's expected
-   shape. An integrated Anthropic review of the whole turn path at this HEAD examines these, the host
-   coverage of each property and every statement about the hook; one OpenAI review of the boundary is
-   attempted beside it under the same rule as before (one verbatim retry, no rewording).
+   Both reviews of the landed path returned needs-rework, and the path is NOT yet a condition an operator
+   can meet. The OpenAI review completed (three blockers, nine majors, three minors) and the integrated
+   Anthropic review found one blocker, one major and eight minors; they agree where they overlap. The
+   blockers: a leak that coincides with an observer fault is retried, and a later attempt seals the
+   stronger value over it — the observer decides its own faults before leaks and attribution, and no check
+   compares a turn's starting measurement with what the bootstrap seeded; the observer can return a stage
+   after the turn job's shutdown failed; a turn seals `none` while a consultation record for the hook
+   target is present; and the Phase 1 specification's bootstrap paragraph and this plan's §5 row still
+   read as if the harness worker repeated the installed-hook denial (corrected with this record). The
+   majors: the confined worker's launch never sets the harness's own permission layer, so on routes
+   without an approval request on the wire the harness's defaults can stop an action before the operating
+   system sees it and the route can never earn the stronger value — a missing implementation that would
+   surface as a withheld leg; the leak readback does not see a replaced file with identical bytes; a failed
+   restoration of an audit entry is swallowed; a generic tool error can be read as a route condition; a cap
+   can turn a failing route into a withheld one with the spent attempts neither sealed nor shown; the
+   outcome with every action witnessed and no terminal result has no valid form, so the route is refused
+   rather than kept at the weaker value; the third gate binds a step to its route by launch mode only and
+   does not bind the second-gate summary to the gate invocation, and its two retired step-level negatives
+   have no replacement on the new path; and the boundary's native test groups fail rather than skip by
+   name on a host without the token prerequisite. Confirmed sound by both: a route with no witnessed turn,
+   another revision or an unverified summary is refused; no committed text claims that a hook stopped an
+   action in a confined worker's turn beyond the two documents corrected here; every either-sentence
+   self-test case fails when its record is made sound.
+   The rulings: leaks, then attribution, then the observer's own faults, with one seeded baseline per
+   establishment and an audit read over the whole establishment before a stronger seal; a stage only after
+   the turn job is verifiably gone; `none` only with a consultation file read and silent; restoration with
+   a result; route conditions only on the route's own evidence; the cap counts started children; the
+   harness's own permission layer is set to allow in ONE table in the drivers unit, applied only to a
+   launch that carries the verified confinement parameters, and the turn registry builds from the same
+   table; a new outcome for "every action witnessed, no terminal result"; the spent attempts sealed by
+   digest and named in the withheld reason; the third gate's step bound to the route's harness and its
+   second-gate result bound to the invocation; named native test prerequisites that a host which must have
+   them cannot lose silently. Order: the boundary's fix round, the drivers' table and contract round 32 in
+   parallel; then the adoptions; one landing sequence; both reviewers re-check their findings. What neither
+   review can close offline stays stated as such: three route-specific native exchanges, the native audit
+   source, the real harness from its production descriptor, the egress rule, worker accounts as a second
+   principal, and consent with a cap.
    Background: the cross-family review of the Wave-5b authority fix
    (126885b) found one functional regression: budgeted strict-prefix replay re-dispatches an
    unchanged resume because a cache hit was made to depend on a budget-tape reservation match
@@ -1318,7 +1349,7 @@ the runner, and the policy from the probe policy label.
 | sessionResume plus recoveryMapping | same session, unique prior turn; per key/handle lookup trial across reconnect | a session id alone → not recovery |
 | mcpInjectionScope | two concurrent brokers; own tool discovered and invoked; peer and stale attempts denied; shared configuration inspected | discovery only → not observed; peer success → fail |
 | enforcement | allowed plus prohibited per permission, with the denying layer receipted | hook-only → not `os-sandbox` |
-| executionBoundary plus cross-run | production bootstrap; two live workers with positive controls; the harness-stage denials repeated by the harness worker in a witnessed harness turn | dead endpoint, missing control or test launcher → fail; denials performed by the staged probe program (the launcher-owned no-model exercise) → the weaker value with the exact limitation recorded, never the stronger one |
+| executionBoundary plus cross-run | production bootstrap; two live workers with positive controls; the operating-system denials repeated by the harness worker in a witnessed harness turn, whose first action is recorded by its sealed hook delivery and basis (a hook counts only where a hook process was witnessed) | dead endpoint, missing control or test launcher → fail; denials performed by the staged probe program (the launcher-owned no-model exercise) → the weaker value with the exact limitation recorded, never the stronger one |
 | interaction / hostChat | question delivered and authenticated answer resumes the operation; card plus host delivery receipt | otherwise observed `false` (`*-unavailable`) |
 | credentialSource / billingPrincipal | category bound to the route; unauthorized fallback refused before any prompt | unknown stays unknown |
 
@@ -1379,14 +1410,18 @@ W6-OSB, its registration per route in W6-PROBE, its composition in W67-INT. Unti
 not-yet-live list and the gate runbook; the rule of §1.1 that a missing implementation never surfaces
 as a provisioning item is restored only when that deliverable lands.
 
-**Status of that deliverable (landed; its integrated review is pending).** The exercise, the observer's
-record and the verifier, the launcher's acceptance of a turn and its seal, the consumers' adoption, the
-integration's composition and the route conditions have landed (§1.1). A production path that can produce
-the stronger value now exists: the real pinned harness runs one asked turn as the confined worker in its own
-job, every denial is taken from operating-system records, and the launcher seals what was witnessed.
-`probe.harness-turn` is therefore a condition an operator can meet, and the rule that a missing
-implementation never surfaces as a provisioning item holds again for these seven legs. Two limits are
-stated with it. First, no plugin hook is installed in a worker's harness home today, so every sealed turn
+**Status of that deliverable (landed; both reviews returned needs-rework; a fix round is in progress).** The
+exercise, the observer's record and the verifier, the launcher's acceptance of a turn and its seal, the
+consumers' adoption, the integration's composition and the route conditions have landed (§1.1): the real
+pinned harness can run one asked turn as the confined worker in its own job, every denial is taken from
+operating-system records, and the launcher seals what was witnessed. The deliverable is NOT closed. Two
+independent reviews found that a leak coinciding with an observer fault can be sealed over by a later
+attempt, and that the confined worker's launch never sets the harness's own permission layer, so on routes
+without an approval request on the wire the harness's defaults can stop an action before the operating
+system sees it (§1.1 lists every finding and ruling). Until those are fixed and re-reviewed,
+`probe.harness-turn` is not yet a condition an operator can meet on every route, and the rule that a missing
+implementation never surfaces as a provisioning item is not yet restored for these seven legs. Two limits
+hold in any case. First, no plugin hook is installed in a worker's harness home today, so every sealed turn
 carries the hook leg `none` on the basis `os-denial`, and a pass of these legs certifies operating-system
 confinement, not that a hook stopped an action. Second, the path has not yet run on a provisioned runner:
 offline the turn is exercised with a stand-in harness and an audit double, while the real audit source, the
