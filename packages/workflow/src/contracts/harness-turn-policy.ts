@@ -29,6 +29,7 @@ export function createHarnessTurnPolicy(declaration: ProvisioningDeclaration, de
   const cap = declaration.harnessTurnCap;
   let turnsStarted = 0;
   let paidTurnsStarted = 0;
+  const permittedEstablishments = new WeakSet<object>();
   return {
     get turnsStarted() { return turnsStarted; },
     get paidTurnsStarted() { return paidTurnsStarted; },
@@ -46,7 +47,9 @@ export function createHarnessTurnPolicy(declaration: ProvisioningDeclaration, de
       if (cap === undefined || !Number.isSafeInteger(cap) || cap < 0) {
         return { permitted: false, prerequisite: spend, reason: "no harness-turn cap declared as a nonnegative whole number" };
       }
-      if (paidTurnsStarted >= cap) return { permitted: false, prerequisite: spend, reason: "harness-turn cap reached" };
+      if (paidTurnsStarted >= cap) return { permitted: false, prerequisite: spend,
+        reason: permittedEstablishments.has(descriptor) ? "harness-turn cap reached" : "harness-turn cap reached before the first attempt" };
+      permittedEstablishments.add(descriptor);
       paidTurnsStarted++;
       turnsStarted++;
       return { permitted: true };

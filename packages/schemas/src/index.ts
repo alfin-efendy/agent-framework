@@ -28,7 +28,7 @@ export {
 export { BudgetState, PER_TREE_AGENT_CAP, budgetOperationKey, budgetStateError, replayBudgetObservations } from "./budget-state.ts";
 export {
   verifyCapabilityEvidence, verifyHarnessToolsEvidence, verifyDriverInventoryEvidence, evidenceDigest, requiredActions, weakerObservationReceiptMatchesDimension,
-  gate2ExercisedError, harnessTurnOutcomeOf, hasHarnessWorkerDenials, hasWitnessedHarnessHookProcess, verifyRouteEvidence, gate3LegArtifactError, verifyLegEvidence, verifyCodexPortableDecision, reportRouteInventory,
+  gate2ExercisedError, harnessTurnOutcomeOf, harnessTurnSpentAttemptsOf, hasHarnessWorkerDenials, hasWitnessedHarnessHookProcess, verifyRouteEvidence, gate3LegArtifactError, verifyLegEvidence, verifyCodexPortableDecision, reportRouteInventory,
   type Gate2EvidenceBundle, type Gate3Artifacts, type Phase1CandidateEvidence,
 } from "./evidence.ts";
 export { canonicalJson, isEvidenceDigest } from "./digest.ts";
@@ -78,6 +78,11 @@ export {
   HARNESS_TURN_FAILURE_REASONS,
   HARNESS_TURN_HOOK_BASIS,
   isHarnessTurnActionList,
+  harnessTurnActionsError,
+  allowsHarnessTurnSpentAttempts,
+  isHarnessTurnSpentAttempts,
+  isRetryableHarnessTurnOutcome,
+  harnessTurnSpentAttemptsError,
   isHarnessTurnDenialOperations,
   isHarnessTurnHookPair,
   isHarnessTurnOutcome,
@@ -171,6 +176,8 @@ export {
   gate3SelectionPrerequisites,
   gate3TurnFailure,
   gate3TurnSpendWithheld,
+  gate3TurnCapHistoryOf,
+  gate3TurnWithholdingReason,
   gate3TurnWithholdingError,
   DISTINCT_MODEL_FAMILIES,
   HARNESS_TURN_PREREQUISITE,
@@ -262,6 +269,7 @@ export type {
   ControlObservation,
   HarnessStageEvidence,
   HarnessTurnActionId,
+  HarnessTurnSpentAttempts,
   HarnessTurnDenialOperation,
   LaunchIssuanceReader,
   CodexPortableConformance,

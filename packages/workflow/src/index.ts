@@ -294,6 +294,7 @@ export {
   launcherIssuanceOf,
   createHarnessTurnPolicy,
   deriveSealedHarnessStage,
+  gate3StepHarnessError,
   HARNESS_TURN_MAXIMUM_ATTEMPTS,
   readLauncherControlObservation,
   readLauncherIssuance,

@@ -8,9 +8,10 @@ import { isRunId } from "./ipc.ts";
 import {
   aggregateOutcome, canonicalPrerequisites, checkRouteList, CODEX_PORTABLE_INSTALL_ROUTE, codexDecisionRefOf, CONDITIONAL_INVENTORY, declaredItems,
   DEFERRED_INVENTORY, deriveDriverState, detectedMissing, disqualifiesHarnessTurnRoute, fixtureLeg, formatPrerequisiteReason, gate3EvidenceContextOf, gate3EvidenceErrors,
-  gate3PrerequisiteAdmissible, gate3TurnSpendWithheld, gate3TurnWithholdingError, HARNESS_TURN_PREREQUISITE, INVENTORY_LEG, isApplicablePrerequisite, isHarnessTurnActionList,
-  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isHarnessTurnDenialOperations, isHarnessTurnHookPair, isHarnessTurnOutcome,
-  isHarnessTurnRouteConditionOutcome, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf, osConfinementControlsOf, osControlChallengeOf, requiresHarnessTurnActions,
+  gate3PrerequisiteAdmissible, gate3TurnSpendWithheld, gate3TurnWithholdingError, HARNESS_TURN_PREREQUISITE, INVENTORY_LEG, isApplicablePrerequisite, harnessTurnActionsError, harnessTurnSpentAttemptsError,
+  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isGate3TurnWithholdingReasonShape, isHarnessTurnDenialOperations, isHarnessTurnHookPair, isHarnessTurnOutcome,
+  gate3TurnWithholdingReason,
+  isHarnessTurnRouteConditionOutcome, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf, osConfinementControlsOf, osControlChallengeOf,
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS, PHASE1_INVENTORY_ITEMS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_ITEMS, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
@@ -50,6 +51,9 @@ function checkHarnessStage(report: Exercised, boundary: Extract<Exercised["dimen
   check(isRealDigest(stage.argvDigest) && isRealDigest(stage.transcriptDigest) && stage.completed === true &&
     stage.imageMatches === true && stage.inJob === true && Number.isSafeInteger(stage.pid) && stage.pid > 0,
   "missing completed harness-stage transcript for the pinned image in its job");
+  const spentError = harnessTurnSpentAttemptsError(stage.denialPerformer === "probe-program" ? stage.turnOutcome : undefined,
+    stage.turnSpentAttempts, stage.turnSpentAttemptsDigest);
+  check(!spentError, spentError ?? "");
   if (stage.denialPerformer === "harness-worker") {
     check(stage.kind === "harness-turn" && boundary.limitation === undefined, "harness-worker denials require a completed harness-turn transcript");
     const turn = stage.turn;
@@ -69,9 +73,8 @@ function checkHarnessStage(report: Exercised, boundary: Extract<Exercised["dimen
       "probe-program denials may carry only a closed turn outcome with its turn prerequisite");
     check(stage.turnOutcome === undefined || !disqualifiesHarnessTurnRoute(stage.turnOutcome),
       "the observed harness turn failure disqualifies the route: " + stage.turnOutcome);
-    check(!(requiresHarnessTurnActions(stage.turnOutcome) || stage.turnActions !== undefined) ||
-      isHarnessTurnActionList(stage.turnActions, stage.turnOutcome),
-    "turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn");
+    const actionError = harnessTurnActionsError(stage.turnActions, stage.turnOutcome);
+    check(!actionError, actionError ?? "");
     check(isHarnessTurnRouteConditionOutcome(stage.turnOutcome)
       ? isRealDigest(stage.turnRouteConditionDigest)
       : stage.turnRouteConditionDigest === undefined,
@@ -495,7 +498,8 @@ function reportGate3Context(report: Pick<Phase1Report, "revision" | "drivers">, 
     detection: snapshot.detection,
     ...(modelFamilies ? { modelFamilies } : {}),
     ...(probes ? { harnessWorkerDenials: probeId => hasHarnessWorkerDenials(byId.get(probeId)),
-      turnOutcome: probeId => harnessTurnOutcomeOf(byId.get(probeId)) } : {}),
+      turnOutcome: probeId => harnessTurnOutcomeOf(byId.get(probeId)),
+      turnSpentAttempts: probeId => harnessTurnSpentAttemptsOf(byId.get(probeId)) } : {}),
     routes: PHASE1_DRIVER_IDS.flatMap(id => routesOf(report, id)).filter(
       route => route.outcome === "exercised" && probeLegOf(route, snapshot, true).outcome === "pass",
     ),
@@ -551,7 +555,9 @@ function checkGateLegs(report: Omit<Phase1Report, "independentVerification">, sn
         if (isGate3DerivedPrerequisite(id)) {
           check(gate.id === "GATE-3" && (structuralOnly ? isApplicablePrerequisite(gate.id, leg.name, id)
             : gate3PrerequisiteAdmissible(leg.name, id, context)), "the " + id + " prerequisite is not applicable to " + leg.name);
-          check(leg.reason === formatPrerequisiteReason(leg.prerequisites as ProvisioningItemId[]), "the " + id + " prerequisite reason is not exact");
+          const items = leg.prerequisites as ProvisioningItemId[];
+          check(structuralOnly ? isGate3TurnWithholdingReasonShape(leg.reason, items)
+            : leg.reason === gate3TurnWithholdingReason(leg.name, items, context), "the " + id + " prerequisite reason is not exact");
           continue;
         }
         const applicable = gate.id === "GATE-3"
@@ -863,6 +869,11 @@ export function hasHarnessWorkerDenials(probe: ProbeReport | undefined): boolean
 export function hasWitnessedHarnessHookProcess(probe: ProbeReport | undefined): boolean {
   const turn = probe?.outcome === "exercised" ? probe.bootstrap?.harnessStage?.turn : undefined;
   return turn?.hookDelivery === "subprocess" && turn.hookBasis === "witnessed-hook-process" && hasHarnessWorkerDenials(probe);
+}
+
+/** Read the canonical spent history only from a verified probe. */
+export function harnessTurnSpentAttemptsOf(probe: ProbeReport | undefined) {
+  return probe?.outcome === "exercised" ? probe.bootstrap?.harnessStage?.turnSpentAttempts : undefined;
 }
 
 /** Read the weaker stage's outcome after verifying the probe and its launcher issuance. */

@@ -81,7 +81,8 @@ export { bindProbeAttemptDispatch, probeHandoffDigest, launcherIssuedSpawn, isVe
 export { confirmProbeDispatch, verifiesProbeConfirmation } from "./probe-handoff.ts";
 // The launcher-owned issuance check (the real launcher's records; finalize reads the durable ones).
 export { awaitLauncherCrossRunSeal, awaitLauncherGitAdminSeal, bindLauncherCrossRunObservations, bindLauncherGitAdminObservations,
-  controlObservationOfHarnessTurn, createTrustedRegistryRoot, deriveSealedHarnessStage, launcherIssuanceOf, probeRunController, readLauncherControlObservation, readLauncherIssuance } from "../boundary/os-launcher.ts";
+  controlObservationOfHarnessTurn, createTrustedRegistryRoot, deriveSealedHarnessStage, gate3StepHarnessError,
+  launcherIssuanceOf, probeRunController, readLauncherControlObservation, readLauncherIssuance } from "../boundary/os-launcher.ts";
 export type { LauncherCrossRunControlEntry as CrossRunControlEntry } from "../boundary/os-launcher.ts";
 export type { CreationTokenHookReport, InspectCreationToken, LauncherIssuance, InstanceIssuanceView, IssuedFenceResult, GitAdminTrustedObservation, GitAdminTrialObservation, TrustedHarnessTurnExercise, TrustedProbeProgramHarnessExercise, VerifiedHarnessTurnBootstrap } from "../boundary/os-launcher.ts";
 export { observeIssuedFenceResult } from "../boundary/os-launcher.ts";

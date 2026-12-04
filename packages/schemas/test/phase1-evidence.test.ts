@@ -22,7 +22,7 @@ import {
   reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, trailerFamiliesOf, validate, validateGateReportCandidate, validateGateReportCandidateShape,
   verifyCapabilityEvidence, verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyHarnessToolsEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type ConfinementRecord, type EvidencedLeg, type ModelFamily, type PhaseCommit, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
-  type Gate3EvidenceContext, type Gate3ExercisedRoute, type Phase1GateReport, type Phase1ReviewRecord, type ProvisioningItemId, type ReviewVerification, type RouteInventory,
+  type Gate3EvidenceContext, type Gate3ExercisedRoute, type HarnessTurnSpentAttempts, type Phase1GateReport, type Phase1ReviewRecord, type ProvisioningItemId, type ReviewVerification, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
 import unsupportedFixture from "../test-fixtures/gate-report/phase1-unsupported.json";
@@ -133,6 +133,9 @@ test("Round 31 turn action lists are required and canonical for matching weaker 
     ["failed:harness-turn-incomplete", ["T2"], true],
     ["failed:harness-turn-incomplete", [], false],
     ["failed:harness-turn-incomplete", ["T2", "T2"], false],
+    ["failed:harness-turn-terminal-incomplete", undefined, true],
+    ["failed:harness-turn-terminal-incomplete", [], false],
+    ["failed:harness-turn-terminal-incomplete", ["T1"], false],
     ["failed:harness-turn-not-attempted", ["T7"], false],
     ["unavailable:os.denial-audit", ["T1"], false],
     [true, ["T1"], false],
@@ -140,8 +143,15 @@ test("Round 31 turn action lists are required and canonical for matching weaker 
   ] as const) {
     const pair = genuinePair("claude-cli", "stream", "claude", undefined,
       undefined, undefined, outcome === true ? undefined : outcome ?? true, actions);
-    expect(validate("probe-report", pair.probe).ok).toBe(accepted);
-    expect(gate2ExercisedError(pair.probe, undefined, digest => pair.issuances.get(digest)) === undefined).toBe(accepted);
+    const structural = validate("probe-report", pair.probe);
+    const linked = gate2ExercisedError(pair.probe, undefined, digest => pair.issuances.get(digest));
+    expect(structural.ok).toBe(accepted);
+    expect(linked === undefined).toBe(accepted);
+    if (outcome === "failed:harness-turn-terminal-incomplete" && actions !== undefined) {
+      const reason = outcome + " cannot carry turn actions";
+      expect(formatErrors(structural.errors)).toContain(reason);
+      expect(linked).toContain(reason);
+    }
   }
 });
 
@@ -158,6 +168,36 @@ test("Round 31 turn evidence requires the ask on its report worker alone", () =>
       const error = gate2ExercisedError(unasked.probe, undefined, digest => unasked.issuances.get(digest));
       expect(error).toContain(askPeer ? "non-report worker" : "was not requested");
     }
+  }
+});
+
+test("D17 the schema and evidence accept only canonical spent histories on a provisioning-unavailable stage", () => {
+  const history = { count: 2, attempts: [
+    { outcome: "failed:harness-turn-incomplete", actions: ["T2", "T6"] },
+    { outcome: "failed:harness-turn-terminal-incomplete" },
+  ] } satisfies HarnessTurnSpentAttempts;
+  const cap = "unavailable:operator.live-spend-consent";
+  const valid = genuinePair("claude-cli", "stream", "claude", undefined, undefined, undefined, cap, undefined, history);
+  expect(validate("probe-report", valid.probe).ok).toBe(true);
+  expect(validate("capability-record", valid.record).ok).toBe(true);
+  expect(gate2ExercisedError(valid.probe, undefined, digest => valid.issuances.get(digest))).toBeUndefined();
+  for (const [name, change] of [
+    ["missing body", (stage: Report) => { delete stage.turnSpentAttempts; }],
+    ["missing digest", (stage: Report) => { delete stage.turnSpentAttemptsDigest; }],
+    ["wrong count", (stage: Report) => { stage.turnSpentAttempts.count = 1; }],
+    ["wrong action order", (stage: Report) => { stage.turnSpentAttempts.attempts[0].actions = ["T6", "T2"]; }],
+    ["missing actions", (stage: Report) => { delete stage.turnSpentAttempts.attempts[0].actions; }],
+    ["terminal actions", (stage: Report) => { stage.turnSpentAttempts.attempts[1].actions = ["T1"]; }],
+    ["disqualifying spent outcome", (stage: Report) => { stage.turnSpentAttempts.attempts[1].outcome = "failed:harness-turn-leak"; }],
+    ["history on terminal outcome", (stage: Report) => { stage.turnOutcome = "failed:harness-turn-terminal-incomplete"; }],
+  ] as const) {
+    const pair = genuinePair("claude-cli", "stream", "claude", (probe, record) => {
+      change(probe.bootstrap.harnessStage);
+      change(record.executionBoundary.harnessStage);
+    }, undefined, undefined, cap, undefined, history);
+    expect(validate("probe-report", pair.probe).ok, name).toBe(false);
+    expect(validate("capability-record", pair.record).ok, name).toBe(false);
+    expect(gate2ExercisedError(pair.probe, undefined, digest => pair.issuances.get(digest)), name).toContain("spent-attempt history");
   }
 });
 

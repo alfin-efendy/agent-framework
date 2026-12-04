@@ -8,8 +8,9 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } 
 import * as path from "node:path";
 import { decodeIpcFrame, encodeIpcFrame, IPC_PROTOCOL, loadSchema, validate, evidenceDigest, formatErrors, launchChallengeOf,
   loadFixture, phase1GateExit, PROVISIONING_ITEM_IDS, probeConfigurationDigestOf, validateGateReportCandidate,
-  verifyLegEvidence, verifyRouteEvidence, pinKeyOf, routePinChecks, gate3SelectionOf, routeMissingItems, requiresHarnessTurn,
-  type ConfinementRecord, type OsControlConfinementRecord, type SupervisorHandlerRequest } from "@afw/schemas";
+  verifyLegEvidence, verifyRouteEvidence, pinKeyOf, routePinChecks, gate3SelectionOf, gate3TurnCapHistoryOf, routeMissingItems, requiresHarnessTurn,
+  HARNESS_TURN_FAILURE_REASONS, type ConfinementRecord, type HarnessTurnOutcome, type HarnessTurnSpentAttempts,
+  type OsControlConfinementRecord, type SupervisorHandlerRequest } from "@afw/schemas";
 import type { Grant, HarnessToolsRegistry, IpcRequestEnvelope } from "@afw/schemas";
 import * as workflow from "@afw/workflow";
 import type { EffectiveLaunchDescriptor } from "../src/boundary/os-launcher.ts";
@@ -66,7 +67,7 @@ import {
   ACCEPTANCE_SELFTEST_FILES, acceptanceSelftestArgs, aggregatePhase1, collectLegs, CONDITIONAL, DEFERRED, MUST_DELIVER,
   normalizeLeg, parsePhase1Pins, pinChecks, PROBE_DIMENSIONS, readPhase1Pins, redactWorkRoot, REQUIRED_REAL_LEGS,
   toReportGate, gateEvidenceDir, printableEvidencePath, liveSpendGranted, liveSpendCheck,
-  probeLegOf, probeLegsOf, PHASE1_DRIVER_IDS, probeSessionFromAttempt, gate3EvidenceContextOf, gate3EvidenceContextFromSummary,
+  probeLegOf, probeLegsOf, PHASE1_DRIVER_IDS, probeSessionFromAttempt, gate3EvidenceContextOf, gate3EvidenceContextFromSummary, runGate2ForInvocation,
   DISTINCT_MODEL_FAMILIES, HARNESS_TURN_PREREQUISITE, formatPrerequisiteReason, gate3SelectionPrerequisites, inspectedTools, phase1ProbePolicy, requiredActions,
   type LegProvider, type Phase1Context, type Phase1Leg, type Gate2Summary, type RouteOutcome, type RouteEnumerator,
   type LegRecord, type ProvisioningDeclaration, type ProvisioningItemId, type ProvisioningSnapshot, type ProbeLegRoute, type RouteRequirements,
@@ -1275,6 +1276,51 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
     expect(context.exercised.size).toBe(0);
     expect(aggregatePhase1("GATE-3", gate3Of(PASS), undefined, { gate3: context }).outcome).toBe("fail");
   });
+  test("D17 a same-revision historical GATE-2 summary cannot supply this invocation's context", async () => {
+    const { summary: input, issuanceOf, runner, inventory, candidateEvidence, report, bundle } = standaloneFixture();
+    const summary: Gate2Summary = { ...input, evidenceRoot: "gate-2", routeInventory: inventory,
+      registry: bundle.registry as HarnessToolsRegistry, registryPath: "registry.json" };
+    const historical = structuredClone(summary);
+    const result = aggregatePhase1("GATE-2", []);
+    const { invocation } = await runGate2ForInvocation(async () => ({ summary, result }));
+    const verify = (input: Gate2Summary, binding?: typeof invocation) =>
+      gate3EvidenceContextFromSummary(input, issuanceOf, runner, inventory, candidateEvidence.provisioning, binding);
+    expect(verify(summary, invocation).exercised.size).toBe(15);
+    expect(verify(historical, invocation).exercised.size).toBe(0);
+    expect(verify(summary, {} as typeof invocation).exercised.size).toBe(0);
+    expect(verify(historical).exercised.size).toBe(15);
+    const { independentVerification: _review, ...candidate } = report;
+    expect(validateGateReportCandidate(candidate, candidateEvidence).ok).toBe(true);
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 0 });
+    Object.assign(summary.drivers["claude-cli"].routes[0]!, { reportPath: "changed" });
+    expect(verify(summary, invocation).exercised.size).toBe(0);
+  });
+
+  test("D17 an OS-denial step must use the selected harness even when the launch mode is shared", () => {
+    const exercise = (harness: string) => workflow.routeExerciseOf("stream-json", harness)!;
+    const stage = (harness: string) => ({ route: "stream-json", exercise: exercise(harness).id, kind: exercise(harness).kind,
+      denialPerformer: "probe-program", argvDigest: workflow.routeArgvDigest(exercise(harness)) });
+    const claude = { mode: "stream-json", harness: "claude" };
+    const agy = { mode: "stream-json", harness: "agy" };
+    const check = workflow.gate3StepHarnessError;
+    expect(check(stage("claude"), claude)).toBeUndefined();
+    expect(check(stage("agy"), agy)).toBeUndefined();
+    expect(check(stage("agy"), claude)).toContain("registered exercise");
+    expect(check({ ...stage("agy"), exercise: stage("claude").exercise }, claude)).toContain("registered exercise");
+    expect(check({ ...stage("agy"), argvDigest: stage("claude").argvDigest }, claude)).toContain("registered exercise");
+  });
+
+  test("D17 generated retry outcome and action types agree with the closed vocabulary", () => {
+    type Failed = `failed:${typeof HARNESS_TURN_FAILURE_REASONS[number]}`;
+    expectTypeOf<Extract<HarnessTurnOutcome, `failed:${string}`>>().toEqualTypeOf<Failed>();
+    type Spent = HarnessTurnSpentAttempts["attempts"][number];
+    expectTypeOf<{ outcome: "failed:harness-turn-terminal-incomplete" }>().toMatchTypeOf<Spent>();
+    expectTypeOf<{ outcome: "failed:harness-turn-terminal-incomplete"; actions: ["T1"] }>().not.toMatchTypeOf<Spent>();
+    expectTypeOf<{ outcome: "failed:harness-turn-incomplete" }>().not.toMatchTypeOf<Spent>();
+    expectTypeOf<{ outcome: "failed:harness-turn-incomplete"; actions: ["T6", "T1"] }>().not.toMatchTypeOf<Spent>();
+    expectTypeOf<{ outcome: "failed:harness-turn-not-attempted"; actions: ["T1", "T6"] }>().toMatchTypeOf<Spent>();
+    expectTypeOf<{ outcome: "failed:harness-turn-leak" }>().not.toMatchTypeOf<Spent>();
+  });
   test("standalone GATE-3 cannot select an exercised paid route with missing live-spend consent", () => {
     const { summary, issuanceOf, report, inventory, snapshot, runner, context } = standaloneFixture();
     const detection = snapshot.detection.map(item => item.id === "operator.live-spend-consent" ? { ...item, present: false } : item);
@@ -1457,6 +1503,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
   });
   test.each([
     ["failed:harness-turn-not-attempted", [HARNESS_TURN_PREREQUISITE], "fail"],
+    ["failed:harness-turn-terminal-incomplete", [HARNESS_TURN_PREREQUISITE], "fail"],
     ["unavailable:no-os-executor-tool", [HARNESS_TURN_PREREQUISITE], "unsupported"],
     ["unavailable:operator.live-spend-consent", ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE], "unsupported"],
   ] as const)("Round D applies sealed outcome %s in aggregation, candidate verification, bundle verification and finalize",
@@ -1464,7 +1511,8 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
       const base = structuredClone(PASS);
       base.provisioning.declaration.items.push("operator.live-spend-consent");
       const { report, context, candidateEvidence, bundle, inventory, issuanceOf, runner } =
-        standaloneFixture({ base, staged: true, turnOutcome, ...(expected === "fail" && { turnActions: ["T1", "T6"] }) });
+        standaloneFixture({ base, staged: true, turnOutcome,
+          ...(turnOutcome === "failed:harness-turn-not-attempted" && { turnActions: ["T1", "T6"] }) });
       const kind = "real";
       const legs = gate3Of(report).map<Phase1Leg>(leg => requiresHarnessTurn(leg.name)
         ? { name: leg.name, kind, outcome: "unsupported" as const, prerequisites: [...prerequisites], reason: formatPrerequisiteReason(prerequisites) }
@@ -1492,6 +1540,65 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
         expect(phase1GateExit(laundered, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
       }
     });
+  test("D17 cap withholding exposes issued attempts and refuses changed history and reasons at every gate", () => {
+    const base = structuredClone(PASS);
+    base.provisioning.declaration.items.push("operator.live-spend-consent");
+    const spentAttempts = { count: 1, attempts: [{ outcome: "failed:harness-turn-terminal-incomplete" }] } satisfies HarnessTurnSpentAttempts;
+    const turnOutcome = "unavailable:operator.live-spend-consent";
+    const scenario = { base, staged: true, turnOutcome, spentAttempts } as const;
+    const { report, context, candidateEvidence, bundle, inventory, issuanceOf, runner } = standaloneFixture(scenario);
+    const prerequisites = ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE] as const;
+    const legs = gate3Of(report).map<Phase1Leg>(leg => requiresHarnessTurn(leg.name)
+      ? { name: leg.name, kind: "real", outcome: "unsupported", prerequisites }
+      : leg);
+    const legName = "narrowed-grant-os-denial";
+    expect(gate3TurnCapHistoryOf(legName, context.gate3)).toEqual([spentAttempts]);
+    expect(gate3TurnCapHistoryOf("cross-run-denials", context.gate3)).toEqual([]);
+    const withheld = aggregatePhase1("GATE-3", legs, undefined, context);
+    expect(withheld.outcome).toBe("unsupported");
+    expect(withheld.legs.find(leg => leg.name === legName)?.reason)
+      .toBe(formatPrerequisiteReason(prerequisites) + " (cap reached after 1 spent attempts: failed:harness-turn-terminal-incomplete)");
+    const candidateOf = (rows: readonly Phase1Leg[]) => {
+      const { independentVerification: _review, evidenceDigest: _previous, ...body } = report;
+      const payload = { ...body, aggregateUnsupported: true, gates: body.gates.map((gate: Fixture) =>
+        gate.id === "GATE-3" ? { ...gate, outcome: "unsupported", legs: rows, reason: "harness turn selection" } : gate) };
+      return { ...payload, evidenceDigest: evidenceDigest(payload) };
+    };
+    const candidate = candidateOf(withheld.legs);
+    const verifyBundle = (input: ReturnType<typeof candidateOf>, bodies = bundle, read = issuanceOf) => verifyLegEvidence({
+      ...input, independentVerification: { ...report.independentVerification, boundEvidenceDigest: input.evidenceDigest },
+    } as never, bodies, candidateEvidence.gate3Artifacts.verifiers, read, inventory, runner, candidateEvidence.provisioning);
+    expect(validateGateReportCandidate(candidate, candidateEvidence).ok).toBe(true);
+    expect(() => verifyBundle(candidate)).not.toThrow();
+    expect(phase1GateExit(candidate, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 3 });
+
+    const revisedLegs = withheld.legs.map(leg => leg.name === legName
+      ? { ...leg, reason: leg.reason!.replace("failed:harness-turn-terminal-incomplete", "failed:harness-turn-not-attempted") }
+      : leg);
+    const changedReason = candidateOf(revisedLegs);
+    expect(aggregatePhase1("GATE-3", revisedLegs, undefined, context).outcome).toBe("fail");
+    expect(formatErrors(validateGateReportCandidate(changedReason, candidateEvidence).errors)).toContain("prerequisite reason is not exact");
+    expect(() => verifyBundle(changedReason)).toThrow("prerequisite reason is not exact");
+    expect(phase1GateExit(changedReason, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
+
+    const changed = standaloneFixture({ ...scenario, mutate: { "claude-cli": (probe, record) => {
+      for (const stage of [probe.bootstrap.harnessStage, record.executionBoundary.harnessStage]) {
+        delete stage.turnSpentAttempts;
+        delete stage.turnSpentAttemptsDigest;
+      }
+    } } });
+    expect(aggregatePhase1("GATE-3", legs, undefined, changed.context).outcome).toBe("fail");
+    const changedLegs = withheld.legs.map(leg => requiresHarnessTurn(leg.name) ? leg : gate3Of(changed.report).find(row => row.name === leg.name)!);
+    const altered = { ...candidate,
+      drivers: changed.report.drivers,
+      gates: candidate.gates.map((gate: Fixture) => gate.id === "GATE-3" ? { ...gate, legs: changedLegs }
+        : changed.report.gates.find((row: Fixture) => row.id === gate.id)) };
+    const { evidenceDigest: _previous, ...alteredPayload } = altered;
+    const changedBody = { ...alteredPayload, evidenceDigest: evidenceDigest(alteredPayload) } as typeof candidate;
+    expect(formatErrors(validateGateReportCandidate(changedBody, changed.candidateEvidence).errors)).toContain("serialized bootstrap controls differ");
+    expect(() => verifyBundle(changedBody, changed.bundle, changed.issuanceOf)).toThrow("serialized bootstrap controls differ");
+    expect(phase1GateExit(changedBody, { stage: "finalize", review: "accepted" }, changed.candidateEvidence)).toEqual({ exit: 2 });
+  });
   test("Round 31 provider collection uses only the verification of its own GATE-2 summary", async () => {
     const base = structuredClone(PASS);
     base.provisioning.declaration.items.push("operator.live-spend-consent");

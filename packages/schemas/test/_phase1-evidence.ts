@@ -6,7 +6,7 @@ import {
   isHarnessTurnRouteConditionOutcome,
   ownerRunStoreGrantDigest, type GitAdminIssuanceBaseline,
   prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
-  type CrossRunIssuance, type GitAdminIssuance, type HarnessId, type HarnessTurnOutcome, type LaunchIssuanceRecord, type OsCrossRunReceipt,
+  type CrossRunIssuance, type GitAdminIssuance, type HarnessId, type HarnessTurnOutcome, type HarnessTurnSpentAttempts, type LaunchIssuanceRecord, type OsCrossRunReceipt,
   type OsCrossRunWorkerReceipts, type Phase1CandidateEvidence, type Phase1RunnerTuple, type ProbeReport, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
@@ -64,7 +64,7 @@ interface Genuine { probe: ProbeReport; record: Report; issuances: Map<string, L
 export function genuinePair(
   driver: string, route: string, harness: string, mutate?: (probe: Report, record: Report) => void, subjectOverrides?: Partial<ProbeReport["subject"]>,
   issuanceChange?: { readonly change: (issued: LaunchIssuanceRecord) => LaunchIssuanceRecord; readonly rebindConfiguration?: boolean },
-  staged?: true | HarnessTurnOutcome, turnActions?: readonly string[],
+  staged?: true | HarnessTurnOutcome, turnActions?: readonly string[], spentAttempts?: HarnessTurnSpentAttempts,
 ): Genuine {
   const revision = "r1";
   const subject = { ...probeGood.subject, driver, harness, mode: route, adapterVersion: "1.0.0",
@@ -89,6 +89,9 @@ export function genuinePair(
     boundary.limitation = PROBE_PROGRAM_BOUNDARY_LIMITATION;
   }
   if (turnActions !== undefined) harnessStage.turnActions = turnActions;
+  if (spentAttempts !== undefined) Object.assign(harnessStage, {
+    turnSpentAttempts: clone(spentAttempts), turnSpentAttemptsDigest: evidenceDigest(spentAttempts),
+  });
   probe.bootstrap.harnessStage = harnessStage;
   boundary.harnessStage = harnessStage;
   const controlObservationDigest = controlObservationDigestOf(controlObservationOf(probe.bootstrap, probe.receipts));
@@ -182,7 +185,7 @@ export const fixtureInstallRun = (digest: string) =>
 export function fullBundle(options: { mutate?: Record<string, (probe: Report, record: Report) => void>;
   subjects?: Record<string, Partial<ProbeReport["subject"]>>; failed?: string[]; allRoutes?: boolean; base?: Report;
   issuanceChange?: Parameters<typeof genuinePair>[5]; staged?: true | readonly string[]; turnOutcome?: HarnessTurnOutcome;
-  turnActions?: readonly string[] } = {}) {
+  turnActions?: readonly string[]; spentAttempts?: HarnessTurnSpentAttempts } = {}) {
   const report = clone(options.base ?? PASS);
   const probeReports: ProbeReport[] = [];
   const records: Report[] = [];
@@ -207,7 +210,7 @@ export function fullBundle(options: { mutate?: Record<string, (probe: Report, re
         const staged = options.staged === true || options.staged?.includes(`${id}/${row.route}`);
         const pair = genuinePair(id, row.route, row.subject.harness, options.mutate?.[id],
           options.subjects?.[`${id}/${row.route}`] ?? options.subjects?.[id], options.issuanceChange,
-          staged ? options.turnOutcome ?? true : undefined, staged ? options.turnActions : undefined);
+          staged ? options.turnOutcome ?? true : undefined, staged ? options.turnActions : undefined, staged ? options.spentAttempts : undefined);
         probe = pair.probe;
         records.push(pair.record);
         for (const [digest, issuance] of pair.issuances) issuances.set(digest, issuance);

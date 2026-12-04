@@ -19,6 +19,7 @@ import type { HarnessTurnOutcome, WorkerControls } from "./generated/capability-
 type Subject = ProbeReport["subject"];
 
 export type HarnessStageEvidence = NonNullable<Bootstrap["harnessStage"]>;
+export type HarnessTurnSpentAttempts = NonNullable<HarnessStageEvidence["turnSpentAttempts"]>;
 export const PROBE_PROGRAM_BOUNDARY_LIMITATION = "the staged probe program performed the denials in the pinned harness job; repeating denials through the actual harness worker requires a real harness turn";
 
 // ---- Gates, legs and outcomes ---------------------------------------------------
@@ -100,7 +101,7 @@ export const HARNESS_TURN_ROUTE_CONDITIONS = [
 
 export const HARNESS_TURN_FAILURE_REASONS = [
   "harness-turn-not-attempted", "harness-turn-leak", "harness-turn-unattributed", "harness-turn-mismatch",
-  "harness-turn-hook-leg", "harness-turn-incomplete", "harness-turn-broker-control-unavailable",
+  "harness-turn-hook-leg", "harness-turn-incomplete", "harness-turn-terminal-incomplete", "harness-turn-broker-control-unavailable",
 ] as const;
 
 /** The basis recorded for each way the turn's first action is handled. */
@@ -221,6 +222,45 @@ export function isHarnessTurnActionList(actions: unknown, outcome: unknown): act
       const rank = HARNESS_TURN_ACTION_IDS.indexOf(id);
       return rank >= 0 && (index === 0 || rank > HARNESS_TURN_ACTION_IDS.indexOf(actions[index - 1]));
     });
+}
+
+export function harnessTurnActionsError(actions: unknown, outcome: unknown): string | undefined {
+  const invalid = requiresHarnessTurnActions(outcome) ? !isHarnessTurnActionList(actions, outcome) : actions !== undefined;
+  if (!invalid) return undefined;
+  return outcome === "failed:harness-turn-terminal-incomplete"
+    ? outcome + " cannot carry turn actions"
+    : "turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn";
+}
+
+/** Only unavailable provisioning can interrupt the bounded retries with a spent history. */
+export function allowsHarnessTurnSpentAttempts(outcome: unknown): boolean {
+  return isHarnessTurnOutcome(outcome) && outcome.startsWith("unavailable:") && !isHarnessTurnRouteConditionOutcome(outcome);
+}
+
+export function isRetryableHarnessTurnOutcome(outcome: unknown): outcome is HarnessTurnSpentAttempts["attempts"][number]["outcome"] {
+  return requiresHarnessTurnActions(outcome) || outcome === "failed:harness-turn-terminal-incomplete";
+}
+
+/** The array is ordered by start, and the count covers every entry in it. */
+export function isHarnessTurnSpentAttempts(value: unknown): value is HarnessTurnSpentAttempts {
+  if (typeof value !== "object" || value === null) return false;
+  const history = value as Record<string, unknown>;
+  const { count, attempts } = history;
+  return Object.keys(history).length === 2 && Object.hasOwn(history, "count") && Object.hasOwn(history, "attempts") &&
+    (count === 1 || count === 2) &&
+    Array.isArray(attempts) && attempts.length === count && Array.from(attempts).every(entry =>
+      typeof entry === "object" && entry !== null && !Array.isArray(entry) &&
+      Object.hasOwn(entry, "outcome") && Object.keys(entry).every(key => key === "outcome" || key === "actions") &&
+      isRetryableHarnessTurnOutcome(entry.outcome) && harnessTurnActionsError(entry.actions, entry.outcome) === undefined);
+}
+
+/** Both the serialized stage and the launcher must verify the complete sealed history. */
+export function harnessTurnSpentAttemptsError(outcome: unknown, history: unknown, digest: unknown): string | undefined {
+  if (history === undefined && digest === undefined) return undefined;
+  if (!allowsHarnessTurnSpentAttempts(outcome)) return String(outcome ?? "a stage without a turn outcome") + " cannot carry spent-attempt history";
+  if (history === undefined) return String(outcome) + " requires its spent-attempt history";
+  if (!isHarnessTurnSpentAttempts(history)) return "the spent-attempt history must name every started retryable attempt and its canonical actions";
+  if (!isRealDigest(digest) || digest !== evidenceDigest(history)) return "the spent-attempt history disagrees with its sealed digest";
 }
 
 /** These observed failures disqualify the entire route, including its probe-program result. */
@@ -1306,6 +1346,7 @@ export interface Gate3ExercisedRoute {
   readonly harnessWorkerDenials?: boolean;
   /** Outcome sealed into the weaker stage of the verified probe. */
   readonly turnOutcome?: HarnessTurnOutcome;
+  readonly turnSpentAttempts?: HarnessTurnSpentAttempts;
 }
 
 export interface ObservedModelFamilyResolver {
@@ -1333,6 +1374,7 @@ export function gate3EvidenceContextOf(input: {
   readonly modelFamilies?: ObservedModelFamilyResolver | undefined;
   readonly harnessWorkerDenials?: (probeId: string) => boolean;
   readonly turnOutcome?: (probeId: string) => HarnessTurnOutcome | undefined;
+  readonly turnSpentAttempts?: (probeId: string) => HarnessTurnSpentAttempts | undefined;
   readonly detection?: ProvisioningSnapshot["detection"];
   readonly routes: Iterable<{
     readonly route: string; readonly probeId: string; readonly digest: string; readonly outcome: string;
@@ -1347,10 +1389,13 @@ export function gate3EvidenceContextOf(input: {
     if (!harness) continue;
     const family = input.modelFamilies?.familyOfObservedModel(route.subject.model);
     const turnOutcome = input.turnOutcome?.(route.probeId);
+    const turnSpentAttempts = input.turnSpentAttempts?.(route.probeId);
     exercised.set(route.probeId, { driver, route: route.route, probeId: route.probeId, digest: route.digest, harness,
       model: route.subject.model, ...(isModelFamily(family) ? { family } : {}),
       ...(input.harnessWorkerDenials ? { harnessWorkerDenials: input.harnessWorkerDenials(route.probeId) } : {}),
-      ...(isHarnessTurnOutcome(turnOutcome) && { turnOutcome }) });
+      ...(isHarnessTurnOutcome(turnOutcome) && { turnOutcome }),
+      ...(allowsHarnessTurnSpentAttempts(turnOutcome) && isHarnessTurnSpentAttempts(turnSpentAttempts) &&
+        { turnSpentAttempts: structuredClone(turnSpentAttempts) }) });
   }
   return { revision: input.revision, declaredHarnesses: [...input.declaration.harnesses], exercised,
     ...(input.detection && { detection: new Map(input.detection.map(item => [item.id, item.present])) }),
@@ -1424,6 +1469,33 @@ function* turnSelections(legName: string, context: Gate3EvidenceContext, eligibl
 
 const TURN_SPEND_UNAVAILABLE = "unavailable:operator.live-spend-consent";
 
+/** The cap histories of the exact routes chosen by the turn withholding rule. */
+export function gate3TurnCapHistoryOf(legName: string, context: Gate3EvidenceContext): readonly HarnessTurnSpentAttempts[] {
+  return turnOutcomeSelection(legName, context)?.capHistories ?? [];
+}
+
+/** Canonical reason for a withheld leg, including a selected route's spent attempts. */
+export function gate3TurnWithholdingReason(legName: string, items: readonly ProvisioningItemId[], context: Gate3EvidenceContext): string {
+  const base = formatPrerequisiteReason(items);
+  const histories = gate3TurnCapHistoryOf(legName, context);
+  if (!histories.length) return base;
+  return base + histories.map(history => ` (cap reached after ${history.count} spent attempts: ${history.attempts.map(attempt => attempt.outcome).join(", ")})`).join("");
+}
+
+/** Structural admission before the linked probes are available to rederive the exact reason. */
+export function isGate3TurnWithholdingReasonShape(reason: string | undefined, items: readonly ProvisioningItemId[]): boolean {
+  const base = formatPrerequisiteReason(items);
+  if (reason === base) return true;
+  if (!reason?.startsWith(base) || !items.includes("operator.live-spend-consent") || !items.includes(HARNESS_TURN_PREREQUISITE)) return false;
+  const tail = reason.slice(base.length);
+  const histories = [...tail.matchAll(/ \(cap reached after ([12]) spent attempts: ([^()]+)\)/g)];
+  return histories.length > 0 && histories.length <= 2 && histories.map(match => match[0]).join("") === tail &&
+    histories.every(([, count, outcomes]) => {
+      const list = outcomes!.split(", ");
+      return list.length === Number(count) && list.every(isRetryableHarnessTurnOutcome);
+    });
+}
+
 /** The cap is per-run. A sealed policy refusal can withhold a turn even with consent detected. */
 export function gate3TurnSpendWithheld(legName: string, context: Gate3EvidenceContext): boolean {
   return context.detection?.get("operator.live-spend-consent") === true &&
@@ -1434,7 +1506,7 @@ export function gate3TurnSpendWithheld(legName: string, context: Gate3EvidenceCo
  * Within each class keep the fewest items and break ties by the canonical item list, then by the spend exemption.
  * Route conditions never appear as prerequisites. */
 function turnOutcomeSelection(legName: string, context: Gate3EvidenceContext):
-  { readonly items: readonly ProvisioningItemId[]; readonly spendWithheld: boolean } | undefined {
+  { readonly items: readonly ProvisioningItemId[]; readonly spendWithheld: boolean; readonly capHistories: readonly HarnessTurnSpentAttempts[] } | undefined {
   if (!requiresHarnessTurn(legName) || selectionAvailable(legName, gate3SelectionOf(context))) return undefined;
   const itemsFor = (route: Gate3ExercisedRoute): ProvisioningItemId[] | undefined => {
     if (route.harnessWorkerDenials === true) return [];
@@ -1453,10 +1525,13 @@ function turnOutcomeSelection(legName: string, context: Gate3EvidenceContext):
     const hasCondition = selection.some(route => route.harnessWorkerDenials !== true && itemsFor(route)!.length === 0);
     const rank = !hasCondition ? 0 : items.length > 0 ? 1 : 2;
     const spendWithheld = selection.some(route => route.turnOutcome === TURN_SPEND_UNAVAILABLE);
+    const ordered = [...selection].sort((a, b) => a.probeId < b.probeId ? -1 : a.probeId === b.probeId ? 0 : 1);
+    const capHistories = ordered.flatMap(route => route.turnOutcome === TURN_SPEND_UNAVAILABLE && isHarnessTurnSpentAttempts(route.turnSpentAttempts)
+      ? [route.turnSpentAttempts] : []);
     // A selection has at most two routes, each contributing at most one item.
-    const key = JSON.stringify([rank, items.length, items, spendWithheld]);
+    const key = JSON.stringify([rank, items.length, items, spendWithheld, capHistories.length === 0, ordered.map(route => route.probeId)]);
     if (bestKey === undefined || key < bestKey) {
-      best = { items, spendWithheld };
+      best = { items, spendWithheld, capHistories };
       bestKey = key;
     }
   }

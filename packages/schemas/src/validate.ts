@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import { budgetStateError } from "./budget-state.ts";
 import { candidateSubjectError, phase1ReportError, routeEvidenceError, verifyPhase1CandidateEvidence, type Phase1CandidateEvidence } from "./evidence.ts";
+import { disqualifiesHarnessTurnRoute, harnessTurnActionsError, harnessTurnSpentAttemptsError, isHarnessTurnOutcome, type HarnessStageEvidence } from "./phase1-gate.ts";
 import type { JournalRecord, Phase1GateReport } from "./types.ts";
 import { compileAuthorValidator } from "./author-validator.ts";
 import type { ErrorObject } from "ajv";
@@ -105,6 +106,28 @@ function catalogUniquenessErrors(instance: unknown): ErrorObject[] {
   return errors;
 }
 
+/** Keep the named refusal when a harness-stage field also fails a structural rule. */
+function harnessStageDiagnostics(key: "probe-report" | "capability-record", instance: unknown): ErrorObject[] {
+  type Staged = { readonly harnessStage?: Partial<HarnessStageEvidence> };
+  const body = instance as null | {
+    readonly bootstrap?: Staged;
+    readonly dimensions?: { readonly executionBoundary?: { readonly value?: Staged } };
+    readonly executionBoundary?: Staged;
+  };
+  const stages = key === "probe-report"
+    ? [[body?.bootstrap?.harnessStage, "/bootstrap/harnessStage"],
+      [body?.dimensions?.executionBoundary?.value?.harnessStage, "/dimensions/executionBoundary/value/harnessStage"]] as const
+    : [[body?.executionBoundary?.harnessStage, "/executionBoundary/harnessStage"]] as const;
+  return stages.flatMap(([stage, instancePath]) => {
+    if (!stage) return [];
+    const { turnOutcome, turnActions, turnSpentAttempts, turnSpentAttemptsDigest } = stage;
+    const error = isHarnessTurnOutcome(turnOutcome) && disqualifiesHarnessTurnRoute(turnOutcome)
+      ? "the observed harness turn failure disqualifies the route: " + turnOutcome
+      : harnessTurnActionsError(turnActions, turnOutcome) ?? harnessTurnSpentAttemptsError(turnOutcome, turnSpentAttempts, turnSpentAttemptsDigest);
+    return error ? [syntheticError("harnessStage", instancePath, error)] : [];
+  });
+}
+
 /**
  * Validate `instance` against the schema identified by its canonical
  * short-stem key. Example: `validate('plugin', instance)`.
@@ -114,7 +137,8 @@ export function validate(schemaId: SchemaKey, instance: unknown): ValidationResu
   const validateFn = getValidator(key);
   const structurallyOk = validateFn(instance) as boolean;
   if (!structurallyOk) {
-    return { ok: false, errors: validateFn.errors ?? [] };
+    const named = key === "probe-report" || key === "capability-record" ? harnessStageDiagnostics(key, instance) : [];
+    return { ok: false, errors: [...(validateFn.errors ?? []), ...named] };
   }
 
   let extra: ErrorObject[] = [];

@@ -56,8 +56,10 @@ import {
   gate3SelectionPrerequisites,
   gate3TurnSpendWithheld,
   gate3TurnWithholdingError,
+  gate3TurnWithholdingReason,
   HARNESS_TURN_PREREQUISITE,
   harnessTurnOutcomeOf,
+  harnessTurnSpentAttemptsOf,
   evidenceDigest,
   hasHarnessWorkerDenials,
   isGate3DerivedPrerequisite,
@@ -471,8 +473,11 @@ export function aggregatePhase1(
         !(capped && item === "operator.live-spend-consent") && !missing.has(item)) : [];
       if (inapplicable.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) not applicable to this leg: ${inapplicable.join(", ")}`);
       else if (undetected.length > 0) normalized = failLeg(normalized.name, normalized.kind, `withheld on item(s) detection did not find missing: ${undetected.join(", ")}`);
-      else if (ids.some(isGate3DerivedPrerequisite) && normalized.reason !== formatPrerequisiteReason(ids)) {
-        normalized = failLeg(normalized.name, normalized.kind, "the derived prerequisite reason is not exact");
+      else if (ids.some(isGate3DerivedPrerequisite)) {
+        const base = formatPrerequisiteReason(ids);
+        const reason = verified ? gate3TurnWithholdingReason(normalized.name, ids, verified.context) : base;
+        if (normalized.reason === base) normalized = { ...normalized, reason };
+        else if (normalized.reason !== reason) normalized = failLeg(normalized.name, normalized.kind, "the derived prerequisite reason is not exact");
       }
     }
     const at = index.get(normalized.name);
@@ -554,6 +559,18 @@ const gate3Verified = new WeakMap<Gate3EvidenceContext, VerifiedGate3Summary | "
 const gate3BySummary = new WeakMap<Gate2SummaryInput, VerifiedGate3Summary>();
 type Gate2SummaryInput = Pick<Gate2Summary, "revision" | "drivers" | "provisioning" | "declaration">;
 
+declare const gate2InvocationBrand: unique symbol;
+export type Gate2InvocationBinding = { readonly [gate2InvocationBrand]: true };
+const invocationSummaries = new WeakMap<Gate2InvocationBinding, { readonly summary: Gate2SummaryInput; readonly digest: string }>();
+
+/** The composition runs GATE-2 here and passes its invocation binding to the live GATE-3 evaluator. */
+export async function runGate2ForInvocation(run: () => Promise<Gate2Run>): Promise<Gate2Run & { readonly invocation: Gate2InvocationBinding }> {
+  const result = await run();
+  const invocation = Object.freeze({}) as Gate2InvocationBinding;
+  invocationSummaries.set(invocation, { summary: result.summary, digest: gate2SummaryDigest(result.summary) });
+  return { ...result, invocation };
+}
+
 function gate2SummaryDigest(summary: Gate2SummaryInput): string {
   const { revision, drivers, provisioning, declaration } = summary;
   return evidenceDigest({ revision, drivers, provisioning, declaration });
@@ -576,12 +593,19 @@ export function gate3EvidenceContextFromSummary(
   runner: Phase1RunnerTuple,
   inventory: RouteInventory,
   trustedSnapshot: RevisionBoundProvisioning,
+  invocation?: Gate2InvocationBinding,
 ): Gate3EvidenceContext {
   const verified: RouteOutcome[] = [];
   const probes = new Map<string, ProbeReport>();
   const ids = new Set<string>();
   const launches = new Set<string>();
   try {
+    if (invocation !== undefined) {
+      const expected = invocationSummaries.get(invocation);
+      if (expected?.summary !== summary || expected.digest !== gate2SummaryDigest(summary)) {
+        throw new Error("the GATE-2 summary was not minted in this gate invocation");
+      }
+    }
     if (runner?.revision !== summary.revision || runner.hostOS !== "windows" || inventory?.revision !== summary.revision) {
       throw new Error("unverified runner or route inventory");
     }
@@ -624,6 +648,7 @@ export function gate3EvidenceContextFromSummary(
     const context = gate3EvidenceContextOf({ revision: summary.revision, declaration: snapshot.declaration, detection: snapshot.detection, routes: verified,
       harnessWorkerDenials: probeId => hasHarnessWorkerDenials(probes.get(probeId)),
       turnOutcome: probeId => harnessTurnOutcomeOf(probes.get(probeId)),
+      turnSpentAttempts: probeId => harnessTurnSpentAttemptsOf(probes.get(probeId)),
       ...(runner.modelFamilies ? { modelFamilies: runner.modelFamilies } : {}) });
     const verification = { context: structuredClone(context), snapshot, probes, issuanceOf, policy: runner.policy,
       summaryDigest: gate2SummaryDigest(summary) };

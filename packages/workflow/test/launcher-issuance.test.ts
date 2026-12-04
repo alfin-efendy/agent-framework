@@ -2449,6 +2449,9 @@ describe("launcher issuance regressions", () => {
   // Plain Windows runs, slowest row per run, took 56.43, 53.27, 73.53 ms.
   test.each([
     ["failed:harness-turn-incomplete", ["T1", "T6"], undefined],
+    ["failed:harness-turn-terminal-incomplete", undefined, undefined],
+    ["failed:harness-turn-terminal-incomplete", [], "failed:harness-turn-terminal-incomplete cannot carry turn actions"],
+    ["failed:harness-turn-terminal-incomplete", ["T1"], "failed:harness-turn-terminal-incomplete cannot carry turn actions"],
     ["failed:harness-turn-incomplete", ["T6", "T1"], "turn actions"],
     ["failed:harness-turn-incomplete", undefined, "turn actions"],
     ["failed:harness-turn-not-attempted", undefined, "turn actions"],
@@ -2473,7 +2476,8 @@ describe("launcher issuance regressions", () => {
       return;
     }
     if (!result.established) throw new Error(result.reason);
-    expect(result.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome, turnActions, turnPrerequisite: "probe.harness-turn" });
+    expect(result.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome, turnPrerequisite: "probe.harness-turn" });
+    expect<readonly string[] | undefined>(result.receipts.harnessStage?.turnActions).toEqual(turnActions);
     expect(workflow.deriveSealedHarnessStage(result.receipts.trusted!, launcherIssuanceOf(result)!.issuance)).toEqual(result.receipts.harnessStage!);
     expect(result.receipts.harnessStage?.turn).toBeUndefined();
     expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
@@ -2498,21 +2502,40 @@ describe("launcher issuance regressions", () => {
     expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
   }, 30_000);
 
-  test("Round 31 a cap refusal seals the final unavailable outcome after earlier incomplete attempts", async () => {
-    const attempts = [{ attempt: 1, failure: "harness-turn-not-attempted", actions: ["T1"] }];
+  test("D17 the launcher persists the cap's canonical spent attempts and seals their digest", async () => {
+    const spentAttempts = [
+      { attempt: 1, outcome: { state: "failed", failure: "harness-turn-not-attempted", detail: "missing action", actions: ["T1"] } },
+      { attempt: 2, outcome: { state: "failed", failure: "harness-turn-terminal-incomplete", detail: "missing terminal result" } },
+    ];
     const launcher = launcherOf(1, { runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
       const raw = await bootstrapRunner.runConfinedBootstrap(...args);
       Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome: "unavailable:operator.live-spend-consent",
-        turnOutcomeDetail: { state: "unavailable", item: "operator.live-spend-consent", reason: "cap reached", attempts } });
+        turnOutcomeDetail: { state: "unavailable", item: "operator.live-spend-consent", reason: "cap reached", startedAttempts: 2, spentAttempts } });
       return raw;
     } } });
     const result = await launcher.establish({ ...fixtureOf(), harnessTurn: "request" });
     if (!result.established) throw new Error(result.reason);
-    expect(result.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "unavailable:operator.live-spend-consent" });
-    expect(result.receipts.harnessStage?.turn).toBeUndefined();
-    expect(result.receipts.harnessStage?.turnActions).toBeUndefined();
-    expect(result.receipts.trusted?.stages.harness.harness?.turnOutcomeDetail).toMatchObject({ attempts });
+    const history = { count: 2, attempts: [
+      { outcome: "failed:harness-turn-not-attempted", actions: ["T1"] },
+      { outcome: "failed:harness-turn-terminal-incomplete" },
+    ] };
+    const sealed = { denialPerformer: "probe-program", turnOutcome: "unavailable:operator.live-spend-consent",
+      turnSpentAttempts: history, turnSpentAttemptsDigest: evidenceDigest(history) };
+    expect(result.receipts.harnessStage).toMatchObject(sealed);
+    const { issuanceDigest } = launcherIssuanceOf(result)!;
+    expect(readLauncherControlObservation(issuanceDigest)?.harnessStage).toMatchObject(sealed);
     expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
+  }, 30_000);
+
+  test("D17 the launcher refuses a capped retry without history", async () => {
+    const launcher = launcherOf(1, { runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+      const raw = await bootstrapRunner.runConfinedBootstrap(...args);
+      Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome: "unavailable:operator.live-spend-consent",
+        turnOutcomeDetail: { state: "unavailable", item: "operator.live-spend-consent", reason: "cap reached", startedAttempts: 1 } });
+      return raw;
+    } } });
+    const result = await launcher.establish({ ...fixtureOf(), harnessTurn: "request" });
+    expect(result).toMatchObject({ established: false, reason: expect.stringContaining("spent-attempt history") });
   }, 30_000);
 
   test.each([
