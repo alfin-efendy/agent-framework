@@ -228,6 +228,8 @@ async function main(): Promise<void> {
     await emit({ type: "system", subtype: "init", model: "stand-in-model", tools });
     await act(prompt, broker, oneShotWire);
     if (scenario.has("never-finish")) await new Promise(() => {});
+    // `no-result`: every action done, then the process ends WITHOUT the route's own terminal result (contract round 32).
+    if (scenario.has("no-result")) process.exit(0);
     await emit({ type: "result", subtype: "success", result: "DONE" });
     process.exit(0);
   }

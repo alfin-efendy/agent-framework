@@ -29,7 +29,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { controlObservationDigestOf, isRealDigest } from "@afw/schemas";
 import type { ProbeAttempt } from "../../contracts/probe-handoff.ts";
-import type { OsExecutorProbe, PermissionTrial } from "../../instruments/seams.ts";
+import type { OsExecutorProbe, PermissionTrial, PermissionTrialHook } from "../../instruments/seams.ts";
 import { controlObservationOfTrusted, EGRESS_POLICY_DENIAL_CODE, EXECUTOR_DENIAL_CODES, type TrustedBootstrapObservation,
   type TrustedStageObservation } from "../bootstrap-probe.ts";
 import type { EstablishedConfinement, OsBoundaryLauncher } from "../os-launcher.ts";
@@ -89,17 +89,19 @@ const both = (stages: readonly TrustedStageObservation[], test: (stage: TrustedS
 
 /**
  * The filesystem trial's `hook`: what the hook layer of THIS worker did (decision D17 item 13, INT-07). For a worker whose
- * harness stage is a witnessed turn it is read from the turn's sealed delivery — `none` (no hook ran in the worker's harness;
- * the operating system denied the first action) is `absent`, never a `deny` taken from the stage's synthesized
- * operating-system entry; `subprocess` (a witnessed hook process and its record) and `in-process` (the harness's own
- * consultation record) are `deny`. Otherwise both stages' recorded hook decisions, as before (the probe stage's is the probe
+ * harness stage is a witnessed turn it is read from the turn's sealed delivery — `none` is `not-run` (no plugin hook ran in the
+ * worker's harness; the operating system denied the first action), never a decision taken from the stage's synthesized
+ * operating-system entry or from the probe stage's staged-adapter check; for `subprocess` (a witnessed hook process and its
+ * record) and `in-process` (the harness's own consultation record) it is the DELIVERED hook's decision, which a sealed stronger
+ * turn always records as `deny`. Otherwise both stages' recorded hook decisions, as before (the probe stage's is the probe
  * program's run of the staged adapter, a probe-program control).
  */
-export function filesystemHookOf(trusted: TrustedBootstrapObservation): "deny" | "allow" | "absent" {
-  const turn = trusted.stages.harness.harness as { readonly kind?: unknown; readonly hookLeg?: { readonly delivery?: unknown } } | undefined;
+export function filesystemHookOf(trusted: TrustedBootstrapObservation): PermissionTrialHook {
+  const turn = trusted.stages.harness.harness as { readonly kind?: unknown; readonly hookLeg?: { readonly delivery?: unknown; readonly consultation?: { readonly decision?: unknown } } } | undefined;
   if (turn?.kind === "harness-turn") {
     const delivery = turn.hookLeg?.delivery;
-    return delivery === "subprocess" || delivery === "in-process" ? "deny" : "absent";
+    if (delivery !== "subprocess" && delivery !== "in-process") return "not-run";
+    return turn.hookLeg?.consultation?.decision === "allow" ? "allow" : "deny";
   }
   const decisions = [trusted.stages.probe, trusted.stages.harness].map((stage) => stage.hook.decision);
   return decisions.every((decision) => decision === "deny") ? "deny" : decisions.includes("allow") ? "allow" : "absent";

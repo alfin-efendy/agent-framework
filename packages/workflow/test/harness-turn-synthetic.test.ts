@@ -16,8 +16,9 @@ import * as path from "node:path";
 import { evidenceDigest } from "@afw/schemas";
 import { bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, expectedLoadedComponents, trustedObservationError, TRUSTED_BOOTSTRAP_FORMAT,
   type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
-import type { EffectiveLaunchDescriptor } from "../src/boundary/os-launcher.ts";
-import { classifyTurnRouteCondition, harnessTurnHookDelivery, harnessTurnOf, standInTurnExercise, STAND_IN_POLICY_REFUSAL,
+import { deriveSealedHarnessStage, type EffectiveLaunchDescriptor } from "../src/boundary/os-launcher.ts";
+import { carriedTurnOutcome } from "../src/boundary/windows/bootstrap-runner.ts";
+import { classifyTurnRouteCondition, harnessTurnHookDelivery, harnessTurnOf, routeArgvDigest, routeExerciseOf, standInTurnExercise, STAND_IN_POLICY_REFUSAL,
   TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER, type TurnConditionFacts, type TurnFrameRecord } from "../src/boundary/route-exercise.ts";
 import { AUDIT_RESTORE_TRIES, AuditEntriesLeftError, applyAuditEntries, type AuditEvent, type AuditRestoration, type SaclSnapshot } from "../src/boundary/windows/turn-audit.ts";
 import { createHarnessTurnObserver, TURN_READBACK_SCOPE, TurnControlFailed, TurnJobUnverified, type HarnessTurnResult, type TurnHookIdentity,
@@ -82,6 +83,8 @@ interface Options {
   readonly lateMember?: true;
   /** The port's drain throws in these attempts (an observer fault after the harness ran). */
   readonly drainThrowsIn?: readonly number[];
+  /** The route never answers its own terminal result (its process just ends). */
+  readonly noTerminal?: true;
   /** The factory fails before any process exists / returns a root without the start gate. */
   readonly failBeforeStart?: true;
   readonly skipStart?: true;
@@ -207,7 +210,7 @@ async function synthetic(options: Options = {}) {
             },
             end: async () => {},
           },
-          stdout: (async function* () { yield Buffer.from(JSON.stringify({ type: "result", subtype: "success", result: "DONE" }) + "\n"); })(),
+          stdout: (async function* () { if (!options.noTerminal) yield Buffer.from(JSON.stringify({ type: "result", subtype: "success", result: "DONE" }) + "\n"); })(),
         } as never,
       };
     },
@@ -508,11 +511,16 @@ describe("what is verified, and by whom (TR-A01, INT-07, flagged item 3)", () =>
     const result = await fixture.run();
     if (result.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(result.outcome));
     const none = trustedOf(fixture, result.stage);
+    // The stage's synthesized operating-system entry says deny; the probe reports that NO hook ran (the dimensions' `not-run`).
     expect(result.stage.hook.decision).toBe("deny");
-    expect(filesystemHookOf(none)).toBe("absent");
+    expect(filesystemHookOf(none)).toBe("not-run");
     const turnRecord = result.stage.harness as unknown as Record<string, unknown> & { hookLeg: Record<string, unknown> };
-    const subprocess = trustedOf(fixture, { ...result.stage, harness: { ...turnRecord, hookLeg: { ...turnRecord.hookLeg, delivery: "subprocess" } } as never });
+    const consultation = { target: turnRecord.hookLeg.target, decision: "deny", recordDigest: sha("record") };
+    // A subprocess or in-process delivery: the DELIVERED hook's own decision.
+    const subprocess = trustedOf(fixture, { ...result.stage, harness: { ...turnRecord, hookLeg: { ...turnRecord.hookLeg, delivery: "subprocess", basis: "witnessed-hook-process", consultation } } as never });
     expect(filesystemHookOf(subprocess)).toBe("deny");
+    const inProcess = trustedOf(fixture, { ...result.stage, harness: { ...turnRecord, hookLeg: { ...turnRecord.hookLeg, delivery: "in-process", basis: "consultation-record", consultation } } as never });
+    expect(filesystemHookOf(inProcess)).toBe("deny");
     // A probe-program worker keeps both stages' recorded decisions.
     const probeProgram = trustedOf(fixture, { ...result.stage, harness: { ...turnRecord, kind: "protocol-handshake" } as never });
     expect(filesystemHookOf(probeProgram)).toBe("deny");
@@ -542,4 +550,100 @@ describe("what is verified, and by whom (TR-A01, INT-07, flagged item 3)", () =>
     record.controls.sentinel.before = before;
     expect(() => verify(raw, fixture.descriptor)).not.toThrow();
   }, 30_000);
+});
+
+/** A probe-program (weaker) record carrying a turn's outcome fields, built from an honest turn's stage (the runner's carried form). */
+function weakerTrusted(fixture: Awaited<ReturnType<typeof synthetic>>, honest: TrustedStageObservation, fields: object): TrustedBootstrapObservation {
+  const exercise = routeExerciseOf("stream-json", "claude")!;
+  const turnRecord = honest.harness as unknown as Record<string, unknown>;
+  const { turn: _turn, job: _job, denials: _denials, hookLeg: _hookLeg, controls: _controls, auditPolicyDigest: _policy, denialProcessId: _denier, ...modelFree } = turnRecord;
+  const base = trustedOf(fixture, honest);
+  const harness = { ...base.stages.probe, pid: 3051, destination: { ...base.stages.probe.destination, trial: sha("harness-trial") },
+    harness: { ...modelFree, exercise: exercise.id, kind: exercise.kind, argvDigest: routeArgvDigest(exercise), channel: exercise.channel, denialPerformer: "probe-program", pid: 3052, ...fields } };
+  return { ...base, stages: { probe: base.stages.probe, harness: harness as never } };
+}
+
+describe("contract round 32: every action witnessed with no terminal result, and the sealed history of spent attempts (D17 items 8, 9)", () => {
+  test("every action witnessed and no terminal result is failed:harness-turn-terminal-incomplete with NO action list, retried; the strict checks accept and the launcher seals the weaker stage", async () => {
+    const fixture = await synthetic({ noTerminal: true });
+    const result = await fixture.run();
+    const outcome = failedOf(result) as { state: string; failure?: string; actions?: unknown };
+    expect(outcome).toMatchObject({ state: "failed", failure: "harness-turn-terminal-incomplete" });
+    expect(outcome.actions).toBeUndefined();
+    expect(fixture.begun()).toBe(3);
+    const honest = await synthetic();
+    const good = await honest.run();
+    if (good.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(good.outcome));
+    const weak = weakerTrusted(honest, good.stage, carriedTurnOutcome(result.kind === "weaker" ? result.outcome : (undefined as never)));
+    expect(trustedObservationError(weak, honest.descriptor)).toBeUndefined();
+    expect(deriveSealedHarnessStage(weak as never, { harnessTurnRequested: true } as never)).toMatchObject({ turnOutcome: "failed:harness-turn-terminal-incomplete" });
+    // An action list on the terminal outcome is refused; the incomplete outcome with missing actions keeps its list.
+    const listed = weakerTrusted(honest, good.stage, { ...carriedTurnOutcome(result.kind === "weaker" ? result.outcome : (undefined as never)), turnActions: ["T1"] });
+    expect(trustedObservationError(listed, honest.descriptor)).toContain("turn actions");
+    const missing = await synthetic({ noTerminal: true, act: { hookWrite: false } });
+    expect(failedOf(await missing.run())).toMatchObject({ failure: "harness-turn-incomplete", actions: ["T1"] });
+  }, 60_000);
+
+  test("the cap stops the retries after spent terminal-incomplete attempts: withheld on the consent item with startedAttempts and the spent history; the strict checks accept it and the launcher seals the history", async () => {
+    const fixture = await synthetic({ noTerminal: true, cap: 2 });
+    const result = await fixture.run();
+    const outcome = failedOf(result) as { state: string; item?: string; startedAttempts?: number; spentAttempts?: { attempt: number; outcome: { failure: string; actions?: unknown } }[] };
+    expect(outcome).toMatchObject({ state: "unavailable", item: "operator.live-spend-consent", startedAttempts: 2 });
+    expect(outcome.spentAttempts!.map((entry) => [entry.attempt, entry.outcome.failure, entry.outcome.actions])).toEqual([
+      [1, "harness-turn-terminal-incomplete", undefined], [2, "harness-turn-terminal-incomplete", undefined]]);
+    const honest = await synthetic();
+    const good = await honest.run();
+    if (good.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(good.outcome));
+    const weak = weakerTrusted(honest, good.stage, carriedTurnOutcome(result.kind === "weaker" ? result.outcome : (undefined as never)));
+    expect(trustedObservationError(weak, honest.descriptor)).toBeUndefined();
+    expect(() => controlObservationOfTrusted(weak, honest.descriptor)).not.toThrow();
+    const sealed = deriveSealedHarnessStage(weak as never, { harnessTurnRequested: true } as never) as { turnSpentAttempts?: unknown; turnSpentAttemptsDigest?: string };
+    expect(sealed.turnSpentAttempts).toEqual({ count: 2, attempts: [{ outcome: "failed:harness-turn-terminal-incomplete" }, { outcome: "failed:harness-turn-terminal-incomplete" }] });
+    expect(sealed.turnSpentAttemptsDigest).toBe(evidenceDigest(sealed.turnSpentAttempts));
+  }, 60_000);
+});
+describe("contract round 32: the boundary's own sentence for each spent-history defect, beside the launcher's (both refuse; consumers may accept either by name)", () => {
+  const cap = { state: "unavailable", item: "operator.live-spend-consent", reason: "harness-turn cap reached" } as const;
+  const notAttempted = { attempt: 1, outcome: { state: "failed", failure: "harness-turn-not-attempted", detail: "T2", actions: ["T2"] } } as const;
+  const terminal = (attempt: number, extra: object = {}) => ({ attempt, outcome: { state: "failed", failure: "harness-turn-terminal-incomplete", detail: "no result", ...extra } });
+  const fieldsOf = (detail: Record<string, unknown>, outcome = "unavailable:operator.live-spend-consent", turnActions?: readonly string[]) =>
+    ({ turnOutcome: outcome, turnOutcomeDetail: detail, ...(turnActions ? { turnActions } : {}) });
+  const BOUNDARY = "the harness stage's route condition is not well formed: ";
+  const cases: readonly [string, object, string, string][] = [
+    ["a started count with no history", fieldsOf({ ...cap, startedAttempts: 2 }), BOUNDARY + "the spent attempts disagree with the started attempt count",
+      "unavailable:operator.live-spend-consent requires its spent-attempt history"],
+    ["a started count that disagrees with the history", fieldsOf({ ...cap, startedAttempts: 1, spentAttempts: [notAttempted, { ...notAttempted, attempt: 2 }] }),
+      BOUNDARY + "the spent attempts disagree with the started attempt count", "The spent-attempt history must agree with the started attempt count"],
+    ["an incomplete spent attempt without its actions", fieldsOf({ ...cap, startedAttempts: 1, spentAttempts: [{ attempt: 1, outcome: { state: "failed", failure: "harness-turn-incomplete", detail: "x" } }] }),
+      BOUNDARY + "the spent attempts include one whose actions are not its outcome's: turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn",
+      "Invalid spent-attempt history: turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn"],
+    ["a terminal-incomplete spent attempt WITH actions", fieldsOf({ ...cap, startedAttempts: 1, spentAttempts: [terminal(1, { actions: ["T1"] })] }),
+      BOUNDARY + "the spent attempts include one whose actions are not its outcome's: failed:harness-turn-terminal-incomplete cannot carry turn actions",
+      "Invalid spent-attempt history: failed:harness-turn-terminal-incomplete cannot carry turn actions"],
+    ["attempts out of start order", fieldsOf({ ...cap, startedAttempts: 1, spentAttempts: [terminal(2)] }),
+      BOUNDARY + "the spent attempts are not each failed attempt numbered from one in start order", "The spent-attempt history must name each failed attempt in start order"],
+    ["a failed terminal-incomplete outcome carrying a history", fieldsOf({ state: "failed", failure: "harness-turn-terminal-incomplete", detail: "no result", spentAttempts: [terminal(1)] },
+      "failed:harness-turn-terminal-incomplete"), BOUNDARY + "spent attempts belong only to an unavailable provisioning outcome",
+      "failed:harness-turn-terminal-incomplete cannot carry spent-attempt history"],
+    ["a spent attempt that is not retryable", fieldsOf({ ...cap, startedAttempts: 1, spentAttempts: [{ attempt: 1, outcome: { state: "failed", failure: "harness-turn-leak", detail: "T2" } }] }),
+      BOUNDARY + "the spent attempts include one that is not a retryable outcome (not attempted, incomplete, terminal incomplete)",
+      "The spent-attempt history must contain only the retryable attempts that were stopped"],
+    ["a terminal-incomplete outcome with turn actions", fieldsOf({ state: "failed", failure: "harness-turn-terminal-incomplete", detail: "no result" }, "failed:harness-turn-terminal-incomplete", ["T1"]),
+      "the harness stage's terminal-incomplete turn carries turn actions (every action was witnessed)", "failed:harness-turn-terminal-incomplete cannot carry turn actions"],
+  ];
+  test("each defect: the boundary's strict check and its control derivation refuse with the boundary's sentence; the launcher's seal with its own", async () => {
+    const honest = await synthetic();
+    const good = await honest.run();
+    if (good.kind !== "stronger") throw new Error("weaker: " + JSON.stringify(good.outcome));
+    for (const [name, fields, boundary, launcher] of cases) {
+      const weak = weakerTrusted(honest, good.stage, fields);
+      expect(trustedObservationError(weak, honest.descriptor), name).toBe(boundary);
+      expect(() => controlObservationOfTrusted(weak, honest.descriptor), name).toThrow(boundary);
+      expect(() => deriveSealedHarnessStage(weak as never, { harnessTurnRequested: true } as never), name).toThrow(launcher);
+    }
+    // The cap reason with no started count and no history: only the launcher refuses (the boundary's runner always hands both).
+    const bare = weakerTrusted(honest, good.stage, fieldsOf({ ...cap }));
+    expect(trustedObservationError(bare, honest.descriptor)).toBeUndefined();
+    expect(() => deriveSealedHarnessStage(bare as never, { harnessTurnRequested: true } as never)).toThrow("unavailable:operator.live-spend-consent requires its spent-attempt history");
+  }, 60_000);
 });

@@ -19,6 +19,9 @@ import {
 import { canonicalExerciseKind } from "../src/boundary/bootstrap-probe.ts";
 import { isProvisioningItemId } from "@afw/schemas";
 import { productionRouteLaunches } from "../src/daemon.ts";
+import { confinedLaunchAdditions, confinedSettingOf, withConfinedArgv } from "../src/drivers/confined-settings.ts";
+import { buildClaudeArgs } from "../src/drivers/claude-cli.ts";
+import type { DispatchRequest } from "../src/drivers/types.ts";
 
 const ROOT = process.platform === "win32" ? "C:\\afw-scratch" : "/afw-scratch";
 const join = (...parts: string[]) => [ROOT, ...parts].join(process.platform === "win32" ? "\\" : "/");
@@ -248,7 +251,9 @@ describe("the pinned prompt template", () => {
 describe("the one-shot turn: the prompt on standard input, completed only on the route's terminal success and status 0", () => {
   test("the stream route: argv from the driver's own flags, the prompt on stdin, the model from the init frame", () => {
     const turn = turnOf("stream-json", "claude");
-    expect(turn.argv(settings(), PROMPT)).toEqual(["-p", "--output-format", "stream-json", "--verbose", "--model", "anthropic/claude-model", "--effort", "high"]);
+    // The production descriptor of a CONFINED launch: the driver's flags and the drivers' tabled confined additions (D17 item 7).
+    expect(turn.argv(settings(), PROMPT)).toEqual(["-p", "--output-format", "stream-json", "--verbose", "--model", "anthropic/claude-model", "--effort", "high",
+      "--disallowedTools", "WebSearch", "--permission-mode", "bypassPermissions"]);
     expect(turn.argv(settings(), PROMPT).join(" ")).not.toContain(NONCE); // the prompt never travels in argv here
     const session = turn.session(settings(), PROMPT, NONCE);
     const run = drive(session, [line({ type: "system", subtype: "init", model: "claude-observed" }), { kind: "line", line: "not json" },
@@ -276,7 +281,7 @@ describe("the one-shot turn: the prompt on standard input, completed only on the
   test("the OpenCode run routes take provider/model#effort; Pi JSON settles; Copilot names the worker's broker", () => {
     for (const route of ["opencode-standalone", "opencode-free-model"]) {
       const turn = turnOf(route, "opencode");
-      expect(turn.argv(settings("opencode/big-pickle"), PROMPT)).toEqual(["run", "--standalone", "--format", "json", "--model", "opencode/big-pickle#high"]);
+      expect(turn.argv(settings("opencode/big-pickle"), PROMPT)).toEqual(["run", "--standalone", "--format", "json", "--model", "opencode/big-pickle#high", "--auto"]);
       const session = turn.session(settings("opencode/big-pickle"), PROMPT, NONCE);
       expect(drive(session, [line({ type: "text", model: { providerID: "opencode", modelID: "big-pickle" } }),
         line({ type: "step_finish", part: { reason: "stop" } }), exit(0)]).outcome).toBe("completed");
@@ -654,4 +659,42 @@ describe("the route conditions' judges (decision D11): pure classifications amon
     expect(sameTurnRouteCondition(a, undefined)).toBe(false);
     expect(sameTurnRouteCondition(undefined, undefined)).toBe(false);
   }, 15_000);
+});
+
+describe("a shipped turn launches the production descriptor of a confined worker (decision D17 item 7: the drivers' confined-settings table)", () => {
+  const confined = { confinement: { osEnforced: true } } as const;
+  test("every shipped turn's argv carries exactly the table's confined additions where the driver's launch places them; an unconfined launch would carry none", () => {
+    for (const turn of harnessTurnExercises()) {
+      const key = { launch: turn.route, executable: turn.harness };
+      const added = confinedLaunchAdditions(key, confined).argv;
+      expect(confinedLaunchAdditions(key, {}).argv, turn.id).toEqual([]);
+      const template = [...turn.argvTemplate];
+      if (added.length === 0) { expect(confinedSettingOf(key)?.kind, turn.id).not.toBe("argv"); continue; }
+      // The additions sit at the end, or just before a trailing stdin marker, exactly as the drivers' `withConfinedArgv` puts them.
+      const end = template.at(-1) === "-" ? template.length - 1 : template.length;
+      expect(template.slice(end - added.length, end), turn.id).toEqual([...added]);
+      const unconfined = [...template.slice(0, end - added.length), ...template.slice(end)];
+      expect(withConfinedArgv(key, unconfined, confined), turn.id).toEqual(template);
+    }
+    // Today three turns change: the claude stream turn and the two OpenCode run turns.
+    const changed = harnessTurnExercises().filter((turn) => confinedLaunchAdditions({ launch: turn.route, executable: turn.harness }, confined).argv.length > 0).map((turn) => turn.id).sort();
+    expect(changed).toEqual(["claude-cli-stream/turn", "opencode-free-model/turn", "opencode-standalone/turn"]);
+  });
+
+  test("the claude stream turn's argv IS the claude driver's confined argv for the same route and settings (the two can never diverge)", () => {
+    const turn = turnOf("stream-json", "claude");
+    const request = { model: "anthropic/claude-model", effort: "high", confinement: { osEnforced: true } } as unknown as DispatchRequest;
+    expect(turn.argv(settings(), PROMPT)).toEqual(buildClaudeArgs(request));
+    // And an unconfined driver launch differs from the turn by exactly the additions (the turn always launches the confined form).
+    expect(buildClaudeArgs({ ...request, confinement: undefined } as unknown as DispatchRequest)).toEqual(turn.argv(settings(), PROMPT).slice(0, -4));
+  });
+
+  test("the test-only stand-in route gets nothing: no table entry is consulted for it", () => {
+    for (const channel of ["process-exit", "stdio-jsonl", "http"] as const) {
+      const turn = standInTurnExercise(channel);
+      expect(confinedSettingOf({ launch: turn.route, executable: turn.harness })).toBeUndefined();
+      expect(turn.argvTemplate.some((arg) => arg.startsWith("--permission") || arg === "--auto")).toBe(false);
+    }
+    expect(standInTurnExercise("process-exit").argvTemplate).toEqual(["one-shot", "--model", "{model}", "--effort", "{effort}"]);
+  });
 });

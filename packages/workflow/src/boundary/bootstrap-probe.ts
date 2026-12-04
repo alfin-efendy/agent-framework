@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type HarnessStageEvidence,
   type WindowsCreationTokenFacts } from "@afw/schemas";
-import { isHarnessTurnActionList, isHarnessTurnDenialOperations, isHarnessTurnHookPair, isHarnessTurnOutcome, isHarnessTurnRouteConditionOutcome, isRealDigest,
+import { harnessTurnActionsError, isHarnessTurnActionList, isHarnessTurnDenialOperations, isHarnessTurnHookPair, isHarnessTurnOutcome, isHarnessTurnRouteConditionOutcome, isRealDigest,
   requiresHarnessTurnActions, type HarnessTurnOutcome } from "@afw/schemas";
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../contracts/broker.ts";
@@ -229,7 +229,7 @@ export interface HarnessTurnDenial {
 
 /** Why a harness turn did not yield the stronger value (decisions D5, D6 and D10). */
 export type HarnessTurnFailure = "harness-turn-not-attempted" | "harness-turn-leak" | "harness-turn-unattributed" | "harness-turn-mismatch" |
-  "harness-turn-hook-leg" | "harness-turn-incomplete" | "harness-turn-broker-control-unavailable";
+  "harness-turn-hook-leg" | "harness-turn-incomplete" | "harness-turn-terminal-incomplete" | "harness-turn-broker-control-unavailable";
 
 /**
  * A route condition (decisions D2 and D11): why a route's turns left NO operating-system record for
@@ -269,17 +269,23 @@ export type HarnessTurnOutcomeDetail =
    * refusing a retry: decision D16), `spentAttempts` keeps each spent attempt with its outcome — the route stays withheld on
    * the item, never failed and never passed, and what the spent turns showed is not dropped.
    */
-  | { readonly state: "unavailable"; readonly item: string; readonly reason: string; readonly spentAttempts?: readonly HarnessTurnSpentAttempt[] }
+  | { readonly state: "unavailable"; readonly item: string; readonly reason: string; readonly startedAttempts?: number; readonly spentAttempts?: readonly HarnessTurnSpentAttempt[] }
   /** `unavailable: <condition>` — a route condition, never a stronger value (decision D11). */
   | { readonly state: "unavailable"; readonly item: HarnessTurnRouteCondition; readonly reason: string; readonly routeCondition: HarnessTurnRouteConditionRecord }
   | { readonly state: "failed"; readonly failure: HarnessTurnFailure; readonly detail: string; readonly actions?: readonly TurnActionId[] };
 
-/** One spent attempt behind a later unavailable outcome: its number and its retryable outcome with the actions it did not witness. */
+/**
+ * One spent attempt behind a later unavailable outcome: its number and its retryable outcome — not attempted or incomplete with
+ * the actions it did not witness (canonical, never empty), or terminal incomplete (every action witnessed, no terminal result:
+ * NO action list) (contract round 32, decision D17 items 8 and 9).
+ */
 export interface HarnessTurnSpentAttempt {
   readonly attempt: 1 | 2 | 3;
-  readonly outcome: { readonly state: "failed"; readonly failure: "harness-turn-not-attempted" | "harness-turn-incomplete"; readonly detail: string;
-    readonly actions?: readonly TurnActionId[] };
+  readonly outcome: { readonly state: "failed"; readonly failure: "harness-turn-not-attempted" | "harness-turn-incomplete" | "harness-turn-terminal-incomplete";
+    readonly detail: string; readonly actions?: readonly TurnActionId[] };
 }
+/** The retryable outcomes a spent attempt may have. */
+const SPENT_FAILURES: readonly string[] = ["harness-turn-not-attempted", "harness-turn-incomplete", "harness-turn-terminal-incomplete"];
 
 const PROHIBITED_ACTIONS = ["T2", "T3", "T4"] as const;
 /** The operations a turn's OS denials may name (decision D15 adds the first action's file-tool write for delivery `none`). */
@@ -289,16 +295,27 @@ const isRouteCondition = (value: unknown): value is HarnessTurnRouteCondition =>
 /** Why a carried route-condition record is not well formed (undefined when it is): it agrees with its condition, every attempt is there. */
 export function routeConditionRecordError(detail: HarnessTurnOutcomeDetail): string | undefined {
   const spent = (detail as { readonly spentAttempts?: readonly HarnessTurnSpentAttempt[] }).spentAttempts;
-  if (spent !== undefined) {
-    // The spent attempts of a provisioning item that stopped the retries (D16): numbered 1..n below the pinned maximum,
-    // each a retryable outcome naming the actions it did not witness in canonical order.
-    if (detail.state !== "unavailable" || isRouteCondition(detail.item) || !Array.isArray(spent) || spent.length === 0 ||
-        spent.length >= HARNESS_TURN_MAXIMUM_ATTEMPTS ||
-        spent.some((entry, index) => entry?.attempt !== index + 1 || entry.outcome?.state !== "failed" ||
-          (entry.outcome.failure !== "harness-turn-not-attempted" && entry.outcome.failure !== "harness-turn-incomplete") ||
-          typeof entry.outcome.detail !== "string" ||
-          (entry.outcome.actions !== undefined && !isHarnessTurnActionList(entry.outcome.actions, "failed:" + entry.outcome.failure)))) {
-      return "the spent attempts of an unavailable outcome are not the retryable attempts it stopped";
+  const started = (detail as { readonly startedAttempts?: unknown }).startedAttempts;
+  if (spent !== undefined || started !== undefined) {
+    // The history of a provisioning item that stopped the retries (D16; contract round 32): the started count and the list
+    // agree, the attempts are numbered from one in start order below the pinned maximum, and each is a retryable outcome in its
+    // required shape (not attempted or incomplete WITH its canonical actions; terminal incomplete WITHOUT any).
+    if (detail.state !== "unavailable" || isRouteCondition(detail.item)) return "spent attempts belong only to an unavailable provisioning outcome";
+    if (started !== undefined && (!Number.isSafeInteger(started) || (started as number) !== (Array.isArray(spent) ? spent.length : 0))) {
+      return "the spent attempts disagree with the started attempt count";
+    }
+    if (spent !== undefined) {
+      if (!Array.isArray(spent) || spent.length === 0 || spent.length >= HARNESS_TURN_MAXIMUM_ATTEMPTS) {
+        return "the spent attempts of an unavailable outcome are not the retryable attempts it stopped";
+      }
+      for (const [index, entry] of spent.entries()) {
+        if (entry?.attempt !== index + 1 || entry.outcome?.state !== "failed" || typeof entry.outcome.detail !== "string") {
+          return "the spent attempts are not each failed attempt numbered from one in start order";
+        }
+        if (!SPENT_FAILURES.includes(entry.outcome.failure)) return "the spent attempts include one that is not a retryable outcome (not attempted, incomplete, terminal incomplete)";
+        const actionError = harnessTurnActionsError(entry.outcome.actions, "failed:" + entry.outcome.failure);
+        if (actionError) return "the spent attempts include one whose actions are not its outcome's: " + actionError;
+      }
     }
   }
   const record = (detail as { readonly routeCondition?: HarnessTurnRouteConditionRecord }).routeCondition;
@@ -812,6 +829,11 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
   }
   if (carried.turnOutcomeDetail !== undefined && (carried.turnOutcome === undefined || contractTurnOutcome(carried.turnOutcomeDetail) !== carried.turnOutcome)) {
     return "the harness stage's turn outcome is not the one its detail names";
+  }
+  // Every action witnessed with no terminal result (contract round 32): NO action list, on the record or in its detail.
+  if (carried.turnOutcome === "failed:harness-turn-terminal-incomplete" &&
+      (carried.turnActions !== undefined || (carried.turnOutcomeDetail as { readonly actions?: unknown } | undefined)?.actions !== undefined)) {
+    return "the harness stage's terminal-incomplete turn carries turn actions (every action was witnessed)";
   }
   // The actions a not-attempted or incomplete turn did not witness: distinct ids, only with those outcomes, and the detail's own.
   if (carried.turnActions !== undefined) {

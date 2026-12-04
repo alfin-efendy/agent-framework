@@ -825,7 +825,9 @@ async function runHarnessTurns(ctx: HarnessTurnContext, witnesses: WeakMap<objec
     const attempt = TURN_ATTEMPTS[begun]!;
     const prepared = await prepareAttempt(ctx, attempt);
     if (prepared.kind === "decided") {
-      return { kind: "weaker", attempts: begun, outcome: prepared.outcome.state === "unavailable" && spent.length ? { ...prepared.outcome, spentAttempts: Object.freeze([...spent]) } : prepared.outcome };
+      // An unavailable item that stops the retries carries the started count and the spent history (contract round 32).
+      return { kind: "weaker", attempts: begun, outcome: prepared.outcome.state === "unavailable"
+        ? { ...prepared.outcome, startedAttempts: begun, ...(spent.length ? { spentAttempts: Object.freeze([...spent]) } : {}) } : prepared.outcome };
     }
     // The policy is asked at the start gate, while the root is suspended in its job (TR-D03): a slot is spent only by a root
     // that is about to run, never by a failure before any process exists.
@@ -834,7 +836,7 @@ async function runHarnessTurns(ctx: HarnessTurnContext, witnesses: WeakMap<objec
     if (turned.kind === "refused") {
       // The cap (or another prerequisite) stopped the retries (D16): withheld on its item, and the spent attempts KEPT with their outcomes.
       return { kind: "weaker", attempts: begun, outcome: { state: "unavailable", item: turned.prerequisite, reason: turned.reason + unstartedNote(),
-        ...(spent.length ? { spentAttempts: Object.freeze([...spent]) } : {}) } };
+        startedAttempts: begun, ...(spent.length ? { spentAttempts: Object.freeze([...spent]) } : {}) } };
     }
     if (turned.kind === "unstarted") {
       unstarted.push("start " + (tries + 1) + ": " + turned.detail);
@@ -844,10 +846,12 @@ async function runHarnessTurns(ctx: HarnessTurnContext, witnesses: WeakMap<objec
     last = turned;
     if (last.kind === "stronger") return { kind: "stronger", stage: last.stage, attempts: begun };
     if (last.failure === "harness-turn-not-attempted" && last.evidence) silent.push({ attempt, ...last.evidence });
-    if (last.failure === "harness-turn-not-attempted" || last.failure === "harness-turn-incomplete") {
-      spent.push(Object.freeze({ attempt, outcome: Object.freeze({ state: "failed" as const, failure: last.failure, detail: last.detail, ...(last.actions ? { actions: last.actions } : {}) }) }));
+    const retryable = last.failure === "harness-turn-not-attempted" || last.failure === "harness-turn-incomplete" || last.failure === "harness-turn-terminal-incomplete";
+    if (retryable) {
+      spent.push(Object.freeze({ attempt, outcome: Object.freeze({ state: "failed" as const, failure: last.failure as HarnessTurnSpentAttempt["outcome"]["failure"], detail: last.detail,
+        ...(last.actions ? { actions: last.actions } : {}) }) }));
     }
-    if (last.failure !== "harness-turn-not-attempted" && last.failure !== "harness-turn-incomplete") break;
+    if (!retryable) break;
   }
   const failed = last as Extract<AttemptResult, { kind: "failed" }>;
   // A route condition only when EVERY attempt of the pinned maximum was begun, not attempted, and classified the same.
@@ -1291,7 +1295,12 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     if (admitted !== 1) missing.push("T6");
     // The actions the turn did not witness travel with an incomplete or not-attempted attempt (decision D5).
     const unwitnessed = missing.length ? { actions: Object.freeze([...missing]) } : {};
-    if (wire.outcome !== "completed") return { ...fail("harness-turn-incomplete", wire.reason ?? "the route did not complete its turn"), ...unwitnessed } as AttemptResult;
+    // The route did not complete its own turn: incomplete WITH the actions it did not witness, or — every action witnessed —
+    // terminal incomplete, with NO action list (contract round 32, decision D17 item 8). Both are retried within the bound.
+    if (wire.outcome !== "completed") {
+      return missing.length ? { ...fail("harness-turn-incomplete", wire.reason ?? "the route did not complete its turn"), ...unwitnessed } as AttemptResult
+        : fail("harness-turn-terminal-incomplete", wire.reason ?? "every action was witnessed and the route did not complete its own turn");
+    }
     if (missing.length) {
       // The route-condition facts (decision D11): the OS side from the observer's own records, the wire side from its frames.
       const consoleHost = process.env.SystemRoot ? path.resolve(process.env.SystemRoot, "System32", "conhost.exe").toLowerCase() : undefined;

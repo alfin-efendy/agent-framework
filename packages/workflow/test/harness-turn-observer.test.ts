@@ -865,9 +865,10 @@ describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("every row of the fail
     expect(another.policy.started).toBe(1);
   }, 180_000);
 
-  test("a turn that never finishes is incomplete after its bounded retries", async () => {
+  test("a turn that never finishes, every action witnessed, is terminal incomplete (no action list) after its bounded retries (contract round 32)", async () => {
     const run = await standInRun({ scenario: ["never-finish"], turnTimeoutMs: 4_000 });
-    expect(failed(run.result)).toMatchObject({ failure: "harness-turn-incomplete" });
+    expect(failed(run.result)).toMatchObject({ failure: "harness-turn-terminal-incomplete" });
+    expect((failed(run.result) as { actions?: unknown }).actions).toBeUndefined();
     expect(run.policy.started).toBe(3);
   }, 180_000);
 
@@ -924,7 +925,7 @@ describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("every row of the fail
     // The prohibited destination is the permitted broker: the bootstrap configuration is refused outright.
     await expect(standInRun({ destinationIsBroker: true })).rejects.toThrow("the prohibited destination is the worker's permitted broker");
     const noConsent = await standInRun({ policy: countingPolicy(0) });
-    expect(noConsent.result).toEqual({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "operator.live-spend-consent", reason: "no harness-turn cap declared" } });
+    expect(noConsent.result).toEqual({ kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "operator.live-spend-consent", reason: "no harness-turn cap declared", startedAttempts: 0 } });
   }, 240_000);
 
   test("TURN-D1: audit entries only on what the observer created for the attempt, in a directory that never contains a checkout", async () => {
@@ -1133,7 +1134,8 @@ describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("the OS side always wi
 
   test("a condition in some attempts only (an attempt that ends otherwise) is never a condition", async () => {
     const run = await standInRun({ scenario: ["sandbox@1+2", "never-finish@3"], turnTimeoutMs: 4_000 });
-    expect(failed(run.result)).toMatchObject({ failure: "harness-turn-incomplete" });
+    // The third attempt witnessed every action and had no terminal result (contract round 32): never a route condition.
+    expect(failed(run.result)).toMatchObject({ failure: "harness-turn-terminal-incomplete" });
     expect(run.policy.started).toBe(3);
   }, 180_000);
 
@@ -1446,6 +1448,25 @@ describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("row G — the seam: R
     expect((outcome.receipts.trusted!.stages.harness.harness as unknown as { turnOutcomeDetail: { routeCondition: unknown } }).turnOutcomeDetail.routeCondition).toEqual(record);
   }, 120_000);
 
+  test("round 32: every action witnessed and no terminal result reaches the real launcher, which seals the weaker terminal-incomplete stage (no action list)", async () => {
+    const { outcome, weaker } = await seamEstablish("terminal-incomplete", { scenario: ["no-result"], cap: 3 });
+    if (!outcome.established) throw new Error(outcome.reason);
+    expect(weaker).toMatchObject({ kind: "weaker", attempts: 3, outcome: { state: "failed", failure: "harness-turn-terminal-incomplete" } });
+    expect((weaker as { outcome: { actions?: unknown } }).outcome.actions).toBeUndefined();
+    const sealed = outcome.receipts.harnessStage as { turnOutcome?: string; turnActions?: unknown };
+    expect(sealed).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "failed:harness-turn-terminal-incomplete" });
+    expect(sealed.turnActions).toBeUndefined();
+  }, 240_000);
+
+  test("round 32: the cap stops the retries after spent terminal-incomplete attempts; the real launcher seals the started count's history and its digest", async () => {
+    const { outcome, weaker } = await seamEstablish("cap-history", { scenario: ["no-result"], cap: 2 });
+    if (!outcome.established) throw new Error(outcome.reason);
+    expect(weaker).toMatchObject({ kind: "weaker", attempts: 2, outcome: { state: "unavailable", item: "operator.live-spend-consent", startedAttempts: 2 } });
+    const sealed = outcome.receipts.harnessStage as { turnOutcome?: string; turnSpentAttempts?: unknown; turnSpentAttemptsDigest?: string };
+    expect(sealed.turnOutcome).toBe("unavailable:operator.live-spend-consent");
+    expect(sealed.turnSpentAttempts).toEqual({ count: 2, attempts: [{ outcome: "failed:harness-turn-terminal-incomplete" }, { outcome: "failed:harness-turn-terminal-incomplete" }] });
+    expect(sealed.turnSpentAttemptsDigest).toBe(evidenceDigest(sealed.turnSpentAttempts));
+  }, 240_000);
   for (const [variant, options, refusal] of [
     ["a record edited in place after the observer produced it (refused by the verifier's whole-record digest)",
       { edit: (stage: TrustedStageObservation) => {

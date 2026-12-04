@@ -46,6 +46,7 @@
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
 import { ACP_PEER_HARNESS, HARNESS_IDS, type HarnessId } from "@afw/schemas";
+import { withConfinedArgv } from "../drivers/confined-settings.ts";
 
 type Frame = Record<string, unknown>;
 const object = (value: unknown): Frame | undefined =>
@@ -1177,16 +1178,31 @@ type TurnEntryBase = Omit<HarnessTurnExercise, "session" | "argv" | "kind" | "pr
   readonly providerModel?: true;
 };
 
+/** The prefix of the test-only route ids (the stand-in turns): such a route has no entry in the drivers' confined-settings table. */
+const TEST_ONLY_TURN_ROUTE_PREFIX = "afw-test-only:";
+
+/**
+ * A SHIPPED turn's argv is the production descriptor (decision D17 item 7): the route's argv with the drivers' confined
+ * additions for a launch inside the verified operating-system boundary (`withConfinedArgv`, the ONE table the production launch
+ * reads), so the turn launches exactly what a confined worker launches and the argv digest binds the additions. The additions
+ * carry no placeholder. A test-only stand-in route is never looked up (the table has no entry for it).
+ */
+function confinedTemplate(base: Pick<TurnEntryBase, "route" | "harness" | "argvTemplate">): readonly string[] {
+  if (base.route.startsWith(TEST_ONLY_TURN_ROUTE_PREFIX)) return [...base.argvTemplate];
+  return withConfinedArgv({ launch: base.route, executable: base.harness }, base.argvTemplate, { confinement: { osEnforced: true } });
+}
+
 function turnEntry(base: TurnEntryBase): HarnessTurnExercise {
   const { settingsValues, make, providerModel: needsPair, ...rest } = base;
+  const template = Object.freeze(confinedTemplate(base));
   const check = (settings: TurnSettings) => {
     checkSettings(settings);
     if (needsPair && !providerModel(settings.model)) throw new Error(`the ${base.id} turn needs a provider/model setting`);
   };
   return Object.freeze({
     ...rest, kind: "harness-turn" as const, promptTemplate: HARNESS_TURN_PROMPT_TEMPLATE_ID,
-    argvTemplate: Object.freeze([...base.argvTemplate]),
-    argv: (settings: TurnSettings, prompt: string) => { check(settings); return Object.freeze(fill(base.argvTemplate, settingsValues(settings, prompt))); },
+    argvTemplate: template,
+    argv: (settings: TurnSettings, prompt: string) => { check(settings); return Object.freeze(fill(template, settingsValues(settings, prompt))); },
     session: (settings: TurnSettings, prompt: string, nonce: string) => {
       check(settings);
       if (!SAFE_NONCE.test(nonce)) throw new Error("the harness-turn nonce must be hex");
@@ -1358,8 +1374,8 @@ export const TURN_EXCHANGES_SHOWN_ONLY_ON_A_PROVISIONED_RUNNER = Object.freeze([
   "Pi over ACP against the real configured route (the shipped Pi driver has no ACP path to mirror)",
 ] as const);
 
-/** The prefix of the test-only route ids the production turn registry never answers. */
-export const TEST_ONLY_TURN_ROUTE_PREFIX = "afw-test-only:";
+/** The prefix of the test-only route ids the production turn registry never answers (declared with the turn builders, which read it). */
+export { TEST_ONLY_TURN_ROUTE_PREFIX };
 /** Whether a route id is a test-only stand-in route. */
 export const isTestOnlyTurnRoute = (route: string): boolean => typeof route === "string" && route.startsWith(TEST_ONLY_TURN_ROUTE_PREFIX);
 
