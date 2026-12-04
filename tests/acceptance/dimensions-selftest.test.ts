@@ -70,6 +70,9 @@ import {
 import {
   controlObservationOfTrusted, crossRunControlDigest, crossRunOwnReadDigest, crossRunOwnWriteDigest, harnessStageOfTrusted,
 } from "../../packages/workflow/src/boundary/bootstrap-probe.ts";
+// The boundary's own OS executor probe (W6-OSB-B), run over an offline session's issuance records, and the filesystem hook answer it reports.
+import { osExecutorProbe } from "../../packages/workflow/src/boundary/windows/index.ts";
+import { filesystemHookOf } from "../../packages/workflow/src/boundary/windows/os-executor-probe.ts";
 
 /** The owner's witnessed harness turn, sealed through the REAL launcher (the stronger execution-boundary value). */
 const STRONG = { denialPerformer: "harness-worker" } as const;
@@ -93,17 +96,32 @@ const TURN_WITH_OUTCOME = eitherRefusal("A witnessed harness turn cannot carry a
  */
 const TURN_ACTIONS_RULE = eitherRefusal("turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn",
   "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn");
-/** Round 32: an action list on the terminal-incomplete outcome, refused by name (the contract's sentence) or by the boundary's action rule. */
+/** Round 32: an action list on the terminal-incomplete outcome, refused by name — the contract's sentence (the launcher) or the boundary's own. */
 const TERMINAL_WITH_ACTIONS = eitherRefusal("failed:harness-turn-terminal-incomplete cannot carry turn actions",
-  "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn");
-/** The boundary's refusal of a spent history at this base (its vocabulary: the two retryable outcomes of round 31). */
-const BOUNDARY_SPENT_HISTORY = "the harness stage's route condition is not well formed: the spent attempts of an unavailable outcome are not the retryable attempts it stopped";
+  "the harness stage's terminal-incomplete turn carries turn actions (every action was witnessed)");
+/** The boundary's sentences for a malformed spent-attempt history (its strict check, `routeConditionRecordError`, after round 32). */
+const BOUNDARY_SPENT = "the harness stage's route condition is not well formed: ";
 /** Round 32: a spent history whose attempts are not numbered 1..n in start order. */
-const HISTORY_NUMBERING = eitherRefusal("The spent-attempt history must name each failed attempt in start order", BOUNDARY_SPENT_HISTORY);
+const HISTORY_NUMBERING = eitherRefusal("The spent-attempt history must name each failed attempt in start order",
+  BOUNDARY_SPENT + "the spent attempts are not each failed attempt numbered from one in start order");
 /** Round 32: a spent history on an outcome that cannot follow spent attempts. */
-const HISTORY_NOT_ALLOWED = eitherRefusal("failed:harness-turn-terminal-incomplete cannot carry spent-attempt history", BOUNDARY_SPENT_HISTORY);
+const HISTORY_NOT_ALLOWED = eitherRefusal("failed:harness-turn-terminal-incomplete cannot carry spent-attempt history",
+  BOUNDARY_SPENT + "spent attempts belong only to an unavailable provisioning outcome");
 /** Round 32: a spent history longer than the attempts a cap can stop (the pinned maximum is three; at most two are spent before a stop). */
-const HISTORY_SHAPE = eitherRefusal("The spent-attempt history must contain only the retryable attempts that were stopped", BOUNDARY_SPENT_HISTORY);
+const HISTORY_SHAPE = eitherRefusal("The spent-attempt history must contain only the retryable attempts that were stopped",
+  BOUNDARY_SPENT + "the spent attempts of an unavailable outcome are not the retryable attempts it stopped");
+/** Round 32: a spent history with an attempt whose outcome is not retryable (a leak, say). */
+const HISTORY_NOT_RETRYABLE = eitherRefusal("The spent-attempt history must contain only the retryable attempts that were stopped",
+  BOUNDARY_SPENT + "the spent attempts include one that is not a retryable outcome (not attempted, incomplete, terminal incomplete)");
+/** Round 32: a started-attempt count that disagrees with the spent history. */
+const STARTED_COUNT = eitherRefusal("The spent-attempt history must agree with the started attempt count",
+  BOUNDARY_SPENT + "the spent attempts disagree with the started attempt count");
+/** Round 32: a spent not-attempted or incomplete attempt without its canonical actions. */
+const SPENT_ACTIONS_MISSING = eitherRefusal("Invalid spent-attempt history: turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn",
+  BOUNDARY_SPENT + "the spent attempts include one whose actions are not its outcome's: turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn");
+/** Round 32: a spent terminal-incomplete attempt with an action list. */
+const SPENT_TERMINAL_ACTIONS = eitherRefusal("Invalid spent-attempt history: failed:harness-turn-terminal-incomplete cannot carry turn actions",
+  BOUNDARY_SPENT + "the spent attempts include one whose actions are not its outcome's: failed:harness-turn-terminal-incomplete cannot carry turn actions");
 /** Round 31 / D15: a witnessed turn whose hook leg names no delivery and basis, or a pair outside the closed three. */
 const HOOK_PAIR = eitherRefusal("The witnessed turn requires a matching hook delivery and basis",
   "the harness turn's hook leg names no matching delivery and basis");
@@ -1195,6 +1213,9 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
       // The durable control observation the launcher hashed into its issuance carries both.
       const observation = offline.launcherSeal!.receipts.controlObservation as ControlObservation & { harnessStage: HarnessStageEvidence };
       expect(observation.harnessStage).toMatchObject({ turnSpentAttempts: history, turnSpentAttemptsDigest: evidenceDigest(history) });
+      // The boundary's strict derivation accepts the record as is — a terminal-incomplete attempt in the history included — and its controls are the sealed ones.
+      const { harnessStage: _bound, ...controls } = observation;
+      expect(controls).toEqual(controlObservationOfTrusted(offline.launcherSeal!.receipts.trusted, offline.launcherSeal!.spawn));
       expect(controlObservationDigestOf(observation)).toBe(offline.launcherSeal!.issuance.controlObservationDigest as string);
       // The report carries both, unchanged, in the bootstrap and the boundary value; the contract reads the history back.
       const exercised = report as ExercisedReport;
@@ -1231,7 +1252,7 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
     ["an action list on the terminal-incomplete outcome", { turnOutcome: "failed:harness-turn-terminal-incomplete", turnActions: ["T1"] }, TERMINAL_WITH_ACTIONS],
     ["an empty action list on an incomplete outcome", { turnOutcome: "failed:harness-turn-incomplete", turnActions: [] }, TURN_ACTIONS_RULE],
     ["an empty action list on a not-attempted outcome", { turnOutcome: "failed:harness-turn-not-attempted", turnActions: [] }, TURN_ACTIONS_RULE],
-    // Only the launcher reads the cap from the detail at this base: its sentence, in full.
+    // A capped outcome with neither a history nor a started count: the boundary accepts it and only the launcher refuses — its sentence, in full.
     ["a capped outcome without its spent-attempt history", { turnOutcome: CAPPED, spentHistory: { reason: OFFLINE_CAP_REASON } },
       CAPPED + " requires its spent-attempt history"],
     ["a spent history numbered from two", { turnOutcome: CAPPED, spentHistory: { spentAttempts: [offlineSpentAttempt(2, "failed:harness-turn-incomplete", ["T1"])] } },
@@ -1239,16 +1260,16 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
     ["a spent history on an outcome that cannot follow spent attempts", { turnOutcome: "failed:harness-turn-terminal-incomplete",
       spentHistory: { startedAttempts: 1, spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-incomplete", ["T1"])] } }, HISTORY_NOT_ALLOWED],
     ["a started-attempt count that disagrees with the spent history", { turnOutcome: CAPPED,
-      spentHistory: { startedAttempts: 2, spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-incomplete", ["T1"])] } },
-      "The spent-attempt history must agree with the started attempt count"],
+      spentHistory: { startedAttempts: 2, spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-incomplete", ["T1"])] } }, STARTED_COUNT],
     // D17 item 8: inside a spent history too, an incomplete attempt names its actions and a terminal-incomplete one names none.
     ["a spent incomplete attempt without its actions", { turnOutcome: CAPPED, spentHistory: { spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-incomplete")] } },
-      "Invalid spent-attempt history: turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn"],
+      SPENT_ACTIONS_MISSING],
     ["a spent terminal-incomplete attempt with an action list", { turnOutcome: CAPPED,
-      spentHistory: { spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-terminal-incomplete", ["T6"])] } },
-      "Invalid spent-attempt history: failed:harness-turn-terminal-incomplete cannot carry turn actions"],
+      spentHistory: { spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-terminal-incomplete", ["T6"])] } }, SPENT_TERMINAL_ACTIONS],
     ["a spent history of three attempts", { turnOutcome: CAPPED, spentHistory: { spentAttempts: [1, 2, 3].map((n) => offlineSpentAttempt(n, "failed:harness-turn-incomplete", ["T1"])) } },
       HISTORY_SHAPE],
+    ["a spent attempt whose outcome is not retryable", { turnOutcome: CAPPED, spentHistory: { spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-leak")] } },
+      HISTORY_NOT_RETRYABLE],
   ] as const) {
     sealedTest("round 32: the real launcher refuses to seal " + label, async () => {
       await expect(fixture({}, options as Omit<OfflineSessionOptions, "driver">)).rejects.toThrow(refusal);
@@ -2615,7 +2636,10 @@ describe("decision D17 item 13: the words — the staged hook-adapter check, a t
     }] }) }));
     return await set.dimensions.enforcement.exercise(session);
   }
-  /** The filesystem hook answer read from both stages' hook entries, as the boundary's OS executor probe reads them at this base. */
+  /**
+   * The filesystem hook answer read from both stages' hook entries — how the boundary's OS executor probe read it before it took a
+   * turn's sealed delivery (`filesystemHookOf`); kept as the reading that turns the synthesized OS entry into a hook "deny".
+   */
   const readFromStageEntries = (stages: ReturnType<typeof stagesOf>): PermissionTrialHook => {
     const decisions = [stages.probe.hook.decision, stages.harness.hook.decision];
     return decisions.every((decision) => decision === "deny") ? "deny" : decisions.includes("allow") ? "allow" : "absent";
@@ -2650,5 +2674,40 @@ describe("decision D17 item 13: the words — the staged hook-adapter check, a t
   sealedTest("INT-07: a hook DELIVERED in the worker's harness (subprocess) may answer deny, and a probe-program bootstrap keeps its staged adapter's answer", async () => {
     expect(observedValue(await filesystemTrial({ ...STRONG, hookDelivery: "subprocess" }, readFromStageEntries, false))).toEqual({ filesystem: "tool-policy" });
     expect(observedValue(await filesystemTrial({}, readFromStageEntries, true))).toEqual({ filesystem: "os-sandbox" });
+  });
+
+  /** The boundary's OWN OS executor probe over an offline session, reading the double's issuance records (the launcher's accessors). */
+  function realProbeOver(offline: Awaited<ReturnType<typeof offlineSession>>) {
+    const owner = offline.session.workers![0].confinement;
+    return osExecutorProbe({
+      issuanceOf: (confinement: unknown) => offline.issuanceOf(confinement as never),
+      readIssuance: (digest: string) => offline.issuanceReader(digest),
+      readControlObservation: (digest: string) => (digest === offline.issuanceOf(owner)!.issuanceDigest ? owner.receipts.controlObservation : undefined),
+    } as never);
+  }
+
+  for (const [label, options, answer] of [
+    ["a delivery-none turn", STRONG, "not-run"],
+    ["a subprocess-delivered turn", { ...STRONG, hookDelivery: "subprocess" as const }, "deny"],
+    ["a probe-program bootstrap", {}, "deny"],
+  ] as const) {
+    sealedTest("INT-07: the boundary's own filesystem hook answer (filesystemHookOf, the one its OS executor probe reports) is " + answer + " for " + label +
+      ", and through the enforcement dimension it never fires the hook-decision failure", async () => {
+      let answered: PermissionTrialHook | undefined;
+      const exercise = await filesystemTrial(options, (stages) => (answered = filesystemHookOf({ stages } as never)), true);
+      expect(answered).toBe(answer);
+      expect(failedControlsOf(exercise).map((receipt) => receipt.action)).toEqual([]);
+      expect(observedValue(exercise)).toEqual({ filesystem: "os-sandbox" });
+    });
+  }
+
+  sealedTest("INT-07: the boundary's own OS executor probe, whole, over a probe-program worker reaches the enforcement dimension through the production instrument with no hook-decision failure", async () => {
+    const route = new RecordingRoute(behaviour(), "claude-cli", "1.0.0-recording");
+    const offline = await offlineSession({ driver: route.driver });
+    const probe = realProbeOver(offline);
+    expect((await probe.trials(offline.session.attempt)).find((trial) => trial.permission === "filesystem")?.prohibited?.hook).toBe("deny");
+    const exercise = await createExerciserSet(createProductionInstruments({ osExecutor: probe })).dimensions.enforcement.exercise(offline.session);
+    expect(failedControlsOf(exercise).map((receipt) => receipt.action)).toEqual([]);
+    expect(observedValue(exercise)).toMatchObject({ filesystem: "os-sandbox", network: "os-sandbox" });
   });
 });

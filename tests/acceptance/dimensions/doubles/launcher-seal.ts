@@ -20,8 +20,8 @@
 //     the runner its broker mount only then, and for a witnessed turn the runner makes exactly the
 //     bootstrap broker calls the caller names (one admitted call on the tool the turn record names,
 //     by default) through THAT mount — the broker's own admission records them; a weaker record's
-//     controls come from the boundary's strict derivation, with the launcher's own round-32
-//     compatibility for a spent history that holds a terminal-incomplete attempt;
+//     controls come from the boundary's strict derivation, which refuses a malformed spent-attempt
+//     history first, in its own words (contract round 32);
 //   - for a witnessed turn, a PASS-THROUGH backend verifier. The native facts the boundary's
 //     production verifier establishes (the audit records, the job timeline, the observer's
 //     private witness) are out of reach offline; what this proves is the launcher's own checks
@@ -112,30 +112,6 @@ export function sealTokenFacts(principal: string): WindowsInspectedCreationToken
     ],
     privileges: [{ luid: "0000000000000017", attributes: 3 }],
   };
-}
-
-/** The boundary's refusal of a spent history at this base, whose vocabulary has the two retryable outcomes of round 31. */
-const TWO_OUTCOME_HISTORY = "the harness stage's route condition is not well formed: the spent attempts of an unavailable outcome are not the retryable attempts it stopped";
-
-/**
- * A weaker record's controls through the boundary's strict derivation. Contract round 32 made a terminal-incomplete attempt
- * valid in a spent history, which the boundary's check at this base does not know yet; exactly as the real launcher's own
- * compatibility path does (`verifyLauncherBootstrap` in os-launcher.ts), such a history is left to the launcher's seal, which
- * verifies it whole, and the controls — which never depend on the history — are derived from the record without it. Any other
- * refusal stands.
- */
-function weakerControlsOf(trusted: TrustedBootstrapObservation, d: EffectiveLaunchDescriptor): ControlObservation {
-  try {
-    return controlObservationOfTrusted(trusted, d);
-  } catch (error) {
-    const detail = (trusted.stages.harness.harness as { turnOutcomeDetail?: { state?: unknown; spentAttempts?: unknown } } | undefined)?.turnOutcomeDetail;
-    const spent = detail?.spentAttempts;
-    if (!(error instanceof Error) || !error.message.endsWith(TWO_OUTCOME_HISTORY) || detail?.state !== "unavailable" || !Array.isArray(spent) ||
-        !spent.some((entry) => (entry as { outcome?: { failure?: unknown } } | null)?.outcome?.failure === "harness-turn-terminal-incomplete")) throw error;
-    const compatible = structuredClone(trusted);
-    Reflect.deleteProperty((compatible.stages.harness.harness as unknown as { turnOutcomeDetail: object }).turnOutcomeDetail, "spentAttempts");
-    return controlObservationOfTrusted(compatible, d);
-  }
 }
 
 const idle = (): ConfinedProcess => ({
@@ -247,7 +223,7 @@ export async function sealThroughLauncher(request: LauncherSealRequest): Promise
       const loadedComponents = (expectedLoadedComponents(d) ?? []).map((name) =>
         ({ name, revision: name === d.executable ? d.executableRevision : sha("dimensions-seal-component:" + name) }));
       const kind = (trusted.stages.harness.harness as { kind?: string } | undefined)?.kind;
-      const controlObservation = kind === "harness-turn" ? controlObservationOfHarnessTurn(trusted as never, d) : weakerControlsOf(trusted, d);
+      const controlObservation = kind === "harness-turn" ? controlObservationOfHarnessTurn(trusted as never, d) : controlObservationOfTrusted(trusted, d);
       return {
         source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
         profileDir: d.profile.directory, loadedComponents, probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
