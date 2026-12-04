@@ -27,6 +27,11 @@ export interface InProcessServerConfig {
   readonly observeFrame?: (frame: Uint8Array) => void;
   /** The peer identity observed for connections that do not override it (defaults to same-user). */
   readonly peer?: IpcPeerIdentity;
+  /**
+   * The source of the transport's OWN wire correlation ids (default: a random UUID per request); it must
+   * return a fresh id on every call. A test supplies one to prove that no check reads generated material.
+   */
+  readonly wireIds?: () => string;
 }
 
 export interface InProcessClientOptions {
@@ -54,6 +59,30 @@ export interface InProcessServer extends IpcServerTransport {
   openClient(options?: InProcessClientOptions): IpcClientTransport;
 }
 
+/**
+ * Whether a bearer this client knows occurs in what the CALLER supplied: every string value and every
+ * key of the request message (its own correlation id included), decoded — so a JSON escape cannot hide
+ * one — as a substring. The inspection never covers material the transport generates itself (the wire
+ * correlation id it attaches afterwards): a short value of hex characters would otherwise collide with
+ * that random id. It is the OS-local transport's client rule, applied in the same order (the caller's
+ * message is checked before its wire id is attached).
+ */
+function carriesBearer(message: unknown, bearers: ReadonlySet<string>): boolean {
+  if (bearers.size === 0) return false;
+  const values = [message];
+  while (values.length > 0) {
+    const item = values.pop();
+    if (typeof item === "string") {
+      for (const bearer of bearers) if (item.includes(bearer)) return true;
+    } else if (Array.isArray(item)) {
+      for (const child of item) values.push(child);
+    } else if (item !== null && typeof item === "object") {
+      for (const [key, child] of Object.entries(item)) values.push(key, child);
+    }
+  }
+  return false;
+}
+
 interface Pending {
   readonly localId: string;
   resolve(reply: IpcReply): void;
@@ -76,6 +105,9 @@ export function createInProcessServer(config: InProcessServerConfig): InProcessS
     const decoder = new FrameDecoder();
     const pending = new Map<string, Pending>();
     const localIds = new Set<string>();
+    // Every bearer this client knows: each value it presented and each run capability handed to it on its
+    // private descriptor (the OS-local client keeps the same set). None may enter a public request.
+    const bearers = new Set<string>();
     let connected = false;
     let clientClosed = false;
 
@@ -86,6 +118,7 @@ export function createInProcessServer(config: InProcessServerConfig): InProcessS
       for (const entry of pending.values()) entry.reject(new Error("control connection is closed"));
       pending.clear();
       localIds.clear();
+      bearers.clear();
     }
 
     // Server -> client byte path: reassemble frames and route each by its id.
@@ -122,6 +155,7 @@ export function createInProcessServer(config: InProcessServerConfig): InProcessS
         prepareHandoff: async (): Promise<PrivateControlChannel | undefined> =>
           privateDescriptor ? { deliver: async (pair: RunHandoff) => {
             if (clientClosed || serverClosed) throw new Error("control connection is closed");
+            if (pair.runCapability) bearers.add(pair.runCapability);
             await privateDescriptor(pair);
           } } : undefined,
       };
@@ -148,14 +182,15 @@ export function createInProcessServer(config: InProcessServerConfig): InProcessS
         if (localIds.has(message.id)) return Promise.reject(new Error("duplicate request correlation id"));
         const localId = message.id;
         if (typeof localId !== "string" || !localId.trim()) return Promise.reject(new Error("invalid request correlation id"));
-        const wireId = randomUUID();
+        // The leak check covers what the caller supplied, BEFORE the transport attaches its own random
+        // wire id (which only the frame below carries).
+        for (const value of Object.values(presentation)) if (typeof value === "string" && value) bearers.add(value);
+        if (carriesBearer(message, bearers)) return Promise.reject(new Error("private presentation in public request"));
+        const wireId = config.wireIds?.() ?? randomUUID();
+        if (pending.has(wireId)) return Promise.reject(new Error("duplicate wire correlation id"));
         let frame: Uint8Array;
         try {
           frame = encodeIpcFrame({ ...message, id: wireId });
-          const publicText = new TextDecoder().decode(frame.subarray(4));
-          if (Object.values(presentation).some(value => value && (publicText.includes(value) || localId.includes(value)))) {
-            throw new Error("private presentation in public request");
-          }
           config.observeFrame?.(new Uint8Array(frame));
         } catch (error) {
           return Promise.reject(error);

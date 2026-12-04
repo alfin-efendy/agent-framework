@@ -187,6 +187,90 @@ describe("authenticated same-user control channel (spec 8.1)", () => {
   });
 });
 
+describe("the in-process client refuses a known bearer in what the CALLER supplied, never because of its own wire id", () => {
+  const BEARER_LEAK = "private presentation in public request";
+  /** A server whose handler records every request (by its wire id) it receives and answers ok; creation hands a capability over. */
+  async function recordingServer(config: { readonly wireIds?: () => string; readonly observeFrame?: (bytes: Uint8Array) => void } = {}) {
+    const seen: string[] = [];
+    const capability = mintRunCapability("run-1");
+    const server = createInProcessServer({ ...config,
+      authenticate: async (request, presentation) => request.op === "run" ? { kind: "creator", grant }
+        : { kind: "owner", runId: "run-1", grant, ...(presentation.humanEvidence ? { humanIdentity: presentation.humanEvidence } : {}) } });
+    await server.listen(async (request, context) => {
+      seen.push(request.id);
+      if (request.op === "run") {
+        await context.handoff!.deliver({ runId: capability.runId, runCapability: capability.token });
+        return { protocol: IPC_PROTOCOL, id: request.id, ok: true, result: { runId: capability.runId } };
+      }
+      return { protocol: IPC_PROTOCOL, id: request.id, ok: true, result: null };
+    });
+    return { server, seen, capability };
+  }
+  const approve = (id: string, extra: object = {}) =>
+    req("approve", id, { runId: "run-1", opId: "run-1-gate-0", revision: "r", decision: "approve", ...extra });
+
+  test("a presentation value in a public value, key or correlation id of the caller's message is refused before the receiver", async () => {
+    const { server, seen } = await recordingServer();
+    const client = server.openClient();
+    await client.connect();
+    for (const message of [approve("v1", { note: "approved by reviewer-7" }), approve("k1", { "reviewer-7": true }), approve("by-reviewer-7")]) {
+      await expect(client.request(message, { humanEvidence: "reviewer-7" })).rejects.toThrow(BEARER_LEAK);
+    }
+    expect(seen).toEqual([]);
+    // The same request without the value in any public field reaches the receiver.
+    expect(await client.request(approve("clean"), { humanEvidence: "reviewer-7" })).toMatchObject({ ok: true });
+    expect(seen).toHaveLength(1);
+    await server.close();
+  });
+
+  test("a capability presented out of band, or handed on the private descriptor, is refused in a public field", async () => {
+    const { server, seen, capability } = await recordingServer();
+    const presenter = server.openClient();
+    await presenter.connect();
+    await expect(presenter.request(approve("p1", { note: capability.token }), { runCapability: capability.token })).rejects.toThrow(BEARER_LEAK);
+    // A capability this client was HANDED (never presented by it) is a known bearer too.
+    const creator = server.openClient({ privateDescriptor: async () => {} });
+    await creator.connect();
+    expect(await creator.request(req("run", "c1", {}), {})).toMatchObject({ ok: true });
+    await expect(creator.request(req("status", "s1", { runId: "run-1", note: capability.token }), {})).rejects.toThrow(BEARER_LEAK);
+    expect(seen).toHaveLength(1); // only the creation reached the receiver
+    await server.close();
+  });
+
+  test("a presentation value of hex characters only is never refused because of the wire id: every generated id contains it", async () => {
+    let next = 0;
+    const frames: string[] = [];
+    const { server, seen } = await recordingServer({
+      wireIds: () => `00000000-0000-4ada-8ada-${(++next).toString(16).padStart(12, "0")}`,
+      observeFrame: (bytes) => frames.push(new TextDecoder().decode(bytes)),
+    });
+    const client = server.openClient();
+    await client.connect();
+    for (let i = 0; i < 50; i++) {
+      expect(await client.request(approve(`p-${i}`), { runCapability: "f".repeat(64), humanEvidence: "ada" })).toMatchObject({ ok: true });
+    }
+    expect(seen).toHaveLength(50);
+    // Every public request frame carried the value in its wire id, and none was refused for it.
+    const requests = frames.filter((text) => text.includes('"op":"approve"'));
+    expect(requests).toHaveLength(50);
+    expect(requests.every((text) => text.includes("ada"))).toBe(true);
+    await server.close();
+  });
+
+  // Plain: 32 / 28 / 29 ms on Windows, 36 ms on WSL2 (2000 requests in memory).
+  test("bounded repetition over random wire ids: 2000 requests presenting a hex-only value are all admitted", async () => {
+    const { server, seen } = await recordingServer();
+    const client = server.openClient();
+    await client.connect();
+    for (let i = 0; i < 2000; i++) {
+      const reply = await client.request(approve(`r-${i}`), { humanEvidence: "ada" });
+      if (!reply.ok) throw new Error(`request ${i} was refused`);
+    }
+    expect(seen).toHaveLength(2000);
+    await server.close();
+  }, 30_000);
+});
+
 describe("the one framing (spec 8.1)", () => {
   test("reassembles a frame split across stream chunks and preserves order", () => {
     const decoder = new FrameDecoder();
