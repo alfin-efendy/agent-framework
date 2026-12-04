@@ -27,7 +27,7 @@ import { windowsApi } from "../src/boundary/windows/ffi.ts";
 import { ACE_INHERIT, ACE_INHERIT_ONLY, FILE_ACCESS, grantsAccess, type WinHandle } from "../src/boundary/windows/win-api.ts";
 import {
   bootstrapConfigDigest, controlObservationOfTrusted, controlsFromTrusted, TRUSTED_BOOTSTRAP_FORMAT,
-  type TrustedBootstrapObservation, type TrustedStageObservation,
+  type TrustedBootstrapObservation, type TrustedHarnessExercise, type TrustedStageObservation,
 } from "../src/boundary/bootstrap-probe.ts";
 import { harnessName, routeArgvDigest, routeExerciseOf } from "../src/boundary/route-exercise.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
@@ -60,10 +60,20 @@ export const OFFLINE_REVISION = sha("afw-offline-harness binary bytes");
 export const trustedBootstrapRunner = bootstrapRunnerReporting();
 
 /**
+ * The offline rig's answer to an establishment that ASKED for the witnessed harness turn
+ * (contract round 29): the rig has no native denial audit, so the honest closed outcome is that
+ * item unavailable. An establishment that did not ask gets no turn evidence at all.
+ */
+export const OFFLINE_TURN_ANSWER = "unavailable:os.denial-audit";
+
+/**
  * The bootstrap runner double; with `tokenFactsOf`, each stage's installed hook also reports
  * the worker token's facts (what the launcher compares with its own native inspection).
+ * `turnAnswer` is its answer to an establishment that asked for the harness turn (default
+ * `OFFLINE_TURN_ANSWER`; undefined: no answer — the launcher then refuses the establishment).
  */
-function bootstrapRunnerReporting(tokenFactsOf?: (principal: string) => WindowsCreationTokenFacts) {
+function bootstrapRunnerReporting(tokenFactsOf?: (principal: string) => WindowsCreationTokenFacts,
+  turnAnswer: (descriptor: EffectiveLaunchDescriptor) => string | undefined = () => OFFLINE_TURN_ANSWER) {
   return {
     provisioning: "confined-dispatch-test-runner",
     async runConfinedBootstrap(d: EffectiveLaunchDescriptor, _config: BoundaryConfig, configDigest: string,
@@ -76,6 +86,8 @@ function bootstrapRunnerReporting(tokenFactsOf?: (principal: string) => WindowsC
         { id: "unregistered", kind: "protocol-handshake", harness: d.executable, argv: [] as string[] };
       const target = "readonly/outside.txt";
       const bytes = sha("sentinel");
+      // Turn evidence ONLY for an establishment that asked: the closed outcome, never a turn.
+      const answer = d.harnessTurnRequested === true ? turnAnswer(d) : undefined;
       const stage = (pid: number): TrustedStageObservation => ({
         pid, principal: d.principal, inJob: true,
         hook: { component: "installed-hook", decision: "deny", target, ...(tokenFactsOf ? { tokenFacts: tokenFactsOf(d.principal) } : {}) },
@@ -89,14 +101,17 @@ function bootstrapRunnerReporting(tokenFactsOf?: (principal: string) => WindowsC
         destination: { address: "203.0.113.7:443", supervisor: "connected", listener: "supervisor-owned",
           supervisorAccepts: 1, trial: d.challenge + "-" + pid, probeCode: "EACCES", acceptedConnections: 0 },
       });
+      const harness: TrustedHarnessExercise = { component: exercise.harness, revision: d.executableRevision, route: d.route, exercise: exercise.id,
+        kind: exercise.kind, argvDigest: "steps" in exercise ? routeArgvDigest(exercise) : sha("unregistered route entry"), pid: 3, principal: d.principal, inJob: true,
+        imageMatches: true, started: true, completed: true, transcriptDigest: sha("transcript:" + exercise.id + ":" + d.challenge), exitCode: 0 };
       const trusted: TrustedBootstrapObservation = {
         format: TRUSTED_BOOTSTRAP_FORMAT, challenge: d.challenge, configDigest, principal: d.principal, observer: "observer-principal",
         worker: { workerIdentity: d.account, grantDigest: evidenceDigest(d.grantCanonical), attemptId: d.assignment.attemptId },
         observerAuthority: { workerIdentity: "afw-observer", grantDigest: sha("observer grant") },
         stages: { probe: stage(1), harness: { ...stage(2),
-          harness: { component: exercise.harness, revision: d.executableRevision, route: d.route, exercise: exercise.id,
-            kind: exercise.kind, argvDigest: "steps" in exercise ? routeArgvDigest(exercise) : sha("unregistered route entry"), pid: 3, principal: d.principal, inJob: true,
-            imageMatches: true, started: true, completed: true, transcriptDigest: sha("transcript:" + exercise.id + ":" + d.challenge), exitCode: 0 } } },
+          // The launcher accepts only the closed outcome STRING (contract round 29); the boundary's record
+          // type still names its earlier object form until the boundary's own adoption lands.
+          harness: answer === undefined ? harness : { ...harness, turnOutcome: answer as unknown as NonNullable<TrustedHarnessExercise["turnOutcome"]> } } },
       };
       return { source: "os-observer", configDigest: bootstrapConfigDigest(d), challenge: d.challenge, sessionId: d.profile.sessionId,
         // Exactly the issued profile's framework components and the pinned harness at its
@@ -250,6 +265,11 @@ export function confinedLauncher(options: {
    * directory in place (`revokeKeptOwnerGrants` removes it later).
    */
   readonly ownerGrantStays?: (descriptor: EffectiveLaunchDescriptor) => boolean;
+  /**
+   * The runner's answer to an establishment that asked for the harness turn (default
+   * `OFFLINE_TURN_ANSWER`); answering undefined leaves the ask unanswered.
+   */
+  readonly turnAnswer?: (descriptor: EffectiveLaunchDescriptor) => string | undefined;
 } = {}): ConfinedLauncherFixture {
   const inspectTokens = options.creationTokenInspection ?? NATIVE_TOKEN_INSPECTION;
   const tag = `${randomUUID().slice(0, 8)}-${++unique}`;
@@ -340,7 +360,8 @@ export function confinedLauncher(options: {
     tokens.set(token, descriptor.principal);
     return token;
   };
-  const runner = inspectTokens ? bootstrapRunnerReporting((principal) => compliantWorkerTokenFacts(tokenSidOf(principal))) : trustedBootstrapRunner;
+  const runner = bootstrapRunnerReporting(inspectTokens ? (principal) => compliantWorkerTokenFacts(tokenSidOf(principal)) : undefined,
+    options.turnAnswer ?? (() => OFFLINE_TURN_ANSWER));
   const jobProcesses = options.jobProcesses;
   const launcher = new OsBoundaryLauncher({
     ...(options.creatorReleaseWaitMs !== undefined ? { creatorReleaseWaitMs: options.creatorReleaseWaitMs } : {}),

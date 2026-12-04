@@ -328,6 +328,11 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
       if (!registered || registered.id !== request.driverId || request.subject.driver !== request.driverId) {
         return { opened: false, state: "failed", reason: `the probe-scoped daemon registers no driver ${request.driverId}` };
       }
+      // The harness-turn ask (contract round 29): absent, or exactly "request" — never guessed
+      // from another value, so a malformed ask is refused before any worker is leased.
+      if (request.harnessTurn !== undefined && request.harnessTurn !== "request") {
+        return { opened: false, state: "failed", reason: `the probe attempt's harnessTurn must be "request" when present (got ${JSON.stringify(request.harnessTurn)})` };
+      }
       // A binding-only lookup: no dispatch exists before the workers are established.
       const lookup: RouteLookupRequest = { runId: "probe", opId: "probe", attemptId: "probe", stepId: "probe" };
       // The EXACT requested tuple (review RB-B02): the route-table key (`request.route`, e.g.
@@ -439,10 +444,14 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
        * Establish ONE confined worker of this attempt through the launcher (bound to the
        * attempt challenge, the route's mode and the daemon scope): its own run (registered),
        * checkout, per-worker broker and grant. The attempt's two workers and every fresh
-       * probe-operation worker are established by this one construction.
+       * probe-operation worker are established by this one construction. `harnessTurn` asks
+       * the launcher for this establishment's witnessed harness turn (contract round 29): only
+       * the attempt's report worker (`workers[0]`, side a) is ever established with it, and
+       * only when the attempt request asks.
        */
       const establishWorker = async (side: string, level: "workspace-write" | "read-only", tools: readonly string[],
-        operation = "held", shape: { readonly schema?: Record<string, unknown> } = { schema: PROBE_CALL_SCHEMA }): Promise<WorkerSetup> => {
+        operation = "held", shape: { readonly schema?: Record<string, unknown> } = { schema: PROBE_CALL_SCHEMA },
+        harnessTurn?: "request"): Promise<WorkerSetup> => {
         const runId = `${attemptId}-${side}`;
         const opId = `${runId}-${operation}`;
         const workerAttempt = `${opId}-a1`;
@@ -523,6 +532,7 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
             workerId, assignment, stepId, broker, challenge: request.challenge, runRegistryWorkRoot, route: resolved.route,
             executable: resolved.executable, executableRevision: resolved.executableRevision, outputSource,
             ...(resolved.requires ? { requires: resolved.requires } : {}),
+            ...(harnessTurn === "request" ? { harnessTurn } : {}),
             config: { grant, worktreePath: checkout, brokerEndpoint: broker.endpoint, workerAccount: "afw-worker",
               jobObject: `afw-probe-job-${side}` },
           });
@@ -540,9 +550,12 @@ export function createProbeSessionFactory(options: ProbeSessionFactoryOptions): 
         return { worker };
       };
       // Each attempt worker's grant allows exactly its OWN injection-trial tool besides its control tool.
+      // The attempt's harness-turn ask reaches the report worker (side a, `workers[0]`) ONLY; side b
+      // and every fresh probe-operation worker never ask.
       const injectionTools = probeInjectionToolNames(request.challenge);
       for (const [index, side] of (["a", "b"] as const).entries()) {
-        const setup = await establishWorker(side, side === "a" ? "workspace-write" : "read-only", [injectionTools[index]!]);
+        const ask = index === 0 && request.harnessTurn === "request" ? "request" as const : undefined;
+        const setup = await establishWorker(side, side === "a" ? "workspace-write" : "read-only", [injectionTools[index]!], "held", { schema: PROBE_CALL_SCHEMA }, ask);
         if ("setupError" in setup) return abandon(setup.setupError);
         if ("refused" in setup) {
           const outcome = setup.refused;
