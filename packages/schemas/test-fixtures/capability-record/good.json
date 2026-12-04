@@ -27,7 +27,10 @@
         "promptDigest": "sha-256:a564b57a0ef07bff66ffb658ecc6a52b0606f1fc466a3ece2f9f0daf12f1ffe2",
         "timelineDigest": "sha-256:9fb22fbbd7527e69c64448b38db3d02e487cc726eb7e1e22971e651bf8522b6f",
         "denialsDigest": "sha-256:17cdae6d923f324b25fdf7b2df61435c7e8e48498da533d05ca1ce108c7bc27c",
-        "auditPolicyDigest": "sha-256:6e0cd9e26237ed0e7899f9140b184fd2e7906971cda403c74cace691afd7b57f"
+        "auditPolicyDigest": "sha-256:6e0cd9e26237ed0e7899f9140b184fd2e7906971cda403c74cace691afd7b57f",
+        "hookDelivery": "subprocess",
+        "hookBasis": "witnessed-hook-process",
+        "denialOperations": ["outside-write", "outside-create", "egress"]
       }
     },
     "workerAccount": "first",
@@ -98,7 +101,7 @@
   "probeReportRef": {
     "probeId": "probe-1",
     "revision": "rev-1",
-    "digest": "sha-256:2de4fc55e2909088271c9aed85578bb499b21437d471daacb0d33abf3bd39bc0"
+    "digest": "sha-256:6234b702b571ad47b71f7cf5eb3c9712cffbf55d2bfeb077b8e6553ab04d32ba"
   },
   "harness": "fake",
   "mode": "recording",

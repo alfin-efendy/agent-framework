@@ -5,7 +5,8 @@ import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, disqualifiesHarnessTurnRoute, evidenceDigest, isRealDigest, isWindowsCreationTokenFacts, windowsWorkerTokenPolicyError,
   GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveName, gitAdminPositiveValue, gitAdminTrialTargetMatches, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf,
-  HARNESS_TURN_PREREQUISITE, isHarnessTurnActionList, isHarnessTurnOutcome, ownerRunStoreGrantDigest, verifiesRunStoreAccess,
+  HARNESS_TURN_HOOK_BASIS, HARNESS_TURN_PREREQUISITE, isHarnessTurnActionList, isHarnessTurnDenialOperations, isHarnessTurnHookPair,
+  isHarnessTurnOutcome, isHarnessTurnRouteConditionOutcome, ownerRunStoreGrantDigest, requiresHarnessTurnActions, verifiesRunStoreAccess,
   type GitAdminIssuanceBaseline, type RunStoreAccessMeasurement, type RunStoreRights,
   type BrokerToolCallRecord, type ControlObservation, type CrossRunIssuance, type GitAdminIssuance, type GitAdminTrialIssuance, type GitAdminTrialKind,
   type GitAdminTrialPositiveControl, type GitAdminWorkerIssuance, type HarnessStageEvidence, type HarnessTurnActionId, type HarnessTurnOutcome,
@@ -21,9 +22,9 @@ import type { FenceBinding, IssuedFenceWitness, OperationAssignment, WriterFence
 import type { ConfinedRouteRequirements } from "../contracts/route-enumeration.ts";
 import { registryRoot, runRegistryEntryPath, RUN_REGISTRY_ENTRY_FILENAME } from "../contracts/run-registry.ts";
 import { defaultIdentitySource, type WorkerIdentity, type WorkerIdentitySource } from "./identity.ts";
-import { bootstrapConfigDigest, controlObservationOfTrusted, crossRunEntriesError, expectedLoadedComponents, measuredRunStoreRead, verifyTrustedBootstrapObservation,
+import { bootstrapConfigDigest, controlObservationOfTrusted, crossRunEntriesError, expectedLoadedComponents, measuredRunStoreRead, routeConditionRecordError, verifyTrustedBootstrapObservation,
   type ConfinedBootstrapRunner, type CrossRunControlEntry as ProbeCrossRunEntry, type CrossRunObservedReply, type CrossRunTrustedObservation,
-  type HarnessTurnFields, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation,
+  type HarnessTurnFields, type HarnessTurnRouteConditionRecord, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type TrustedBootstrapObservation,
   type TrustedHarnessExercise } from "./bootstrap-probe.ts";
 import { fenceBindingDigest, LauncherFenceSource, type ProcessFenceObserver } from "./fence-witness.ts";
 import { claimWorkerBroker, PerWorkerBrokerEndpoint, type BrokerLease } from "./broker-endpoint.ts";
@@ -183,8 +184,11 @@ export type TrustedProbeProgramHarnessExercise = Omit<ProbeProgramHarnessExercis
   readonly turnActions?: readonly HarnessTurnActionId[];
 };
 
+type HookBasisByDelivery = typeof HARNESS_TURN_HOOK_BASIS;
+type TrustedHookPair = { [Delivery in keyof HookBasisByDelivery]: { readonly delivery: Delivery; readonly basis: HookBasisByDelivery[Delivery] } }[keyof HookBasisByDelivery];
+
 /** The privileged collector's OS-witnessed turn. The host audit pipeline is trusted. */
-export type TrustedHarnessTurnExercise = Omit<TrustedHarnessExercise, "kind" | "denialPerformer" | "limitation" | "turnPrerequisite" | "turnOutcome" | "turnActions"> & HarnessTurnFields & {
+export type TrustedHarnessTurnExercise = Omit<TrustedHarnessExercise, "kind" | "denialPerformer" | "limitation" | "turnPrerequisite" | "turnOutcome" | "turnActions" | "turnOutcomeDetail"> & HarnessTurnFields & {
   readonly kind: "harness-turn";
   readonly denialPerformer: "harness-worker";
   readonly channel: HarnessTurnFields["turn"]["outputSource"];
@@ -194,6 +198,8 @@ export type TrustedHarnessTurnExercise = Omit<TrustedHarnessExercise, "kind" | "
   readonly turnPrerequisite?: never;
   readonly turnOutcome?: never;
   readonly turnActions?: never;
+  readonly turnOutcomeDetail?: never;
+  readonly hookLeg: HarnessTurnFields["hookLeg"] & TrustedHookPair;
 };
 
 type HarnessStageRecord = Omit<TrustedHarnessExercise, "turnOutcome" | "turnActions"> & {
@@ -266,16 +272,53 @@ export type LauncherCrossRunObservation = Omit<CrossRunTrustedObservation, "repl
   readonly replies: readonly LauncherCrossRunObservedReply[];
 };
 
-/** Derive the report stage from a verified trusted observation and the issuance's request flag.
- * Callers verify the native observation and its binding to the issuance before deriving the stage. */
+function sealedTurnHookOf(record: TrustedHarnessTurnExercise) {
+  const { hookLeg, denials, job } = record;
+  if (!hookLeg || !isHarnessTurnHookPair(hookLeg.delivery, hookLeg.basis)) {
+    throw new Error("The witnessed turn requires a matching hook delivery and basis");
+  }
+  const denialOperations = Array.isArray(denials) ? denials.map(denial => denial?.operation) : undefined;
+  const { delivery: hookDelivery, basis: hookBasis } = hookLeg;
+  if (!isHarnessTurnDenialOperations(denialOperations, hookDelivery)) {
+    throw new Error("The turn requires the three OS denials and, only for delivery none, one outside-hook-write denial after them");
+  }
+  if (hookDelivery === "none") {
+    if (typeof hookLeg.target !== "string" || hookLeg.target.length === 0 ||
+        denials[3]!.target !== hookLeg.target || denials[3]!.layer !== "os-executor") {
+      throw new Error("The outside-hook-write denial must be on the hook leg's own target in the OS executor");
+    }
+    if (hookLeg.consultation !== undefined || hookLeg.osAccessRequests !== undefined ||
+        hookLeg.hookProcessId !== undefined || hookLeg.hookExitCode !== undefined || job?.members?.some(member => member.hook === true)) {
+      throw new Error("The turn's none hook delivery cannot carry a consultation or hook process");
+    }
+  } else if (hookLeg.consultation?.decision !== "deny" || hookLeg.consultation.target !== hookLeg.target ||
+      !isRealDigest(hookLeg.consultation.recordDigest)) {
+    throw new Error("The turn's hook delivery requires a deny consultation on the hook leg's own target");
+  }
+  const ids = new Set<string>();
+  for (const { audit } of denials) {
+    if (!audit?.recordId) throw new Error("The turn has a denial without an audit record id");
+    if (ids.has(audit.recordId)) throw new Error("Two denials of the turn cite the same audit record");
+    ids.add(audit.recordId);
+  }
+  return { hookDelivery, hookBasis, denialOperations };
+}
+
+/**
+ * Derive the report stage from the trusted observation and the issuance's request flag.
+ * The caller verifies the native observation and its issuance binding. The seal does not infer
+ * whether the route had a hook identity. The observer-bound verifier in windows/turn-verifier.ts
+ * binds the delivery to the identity supplied for the route through the observer's private witness.
+ */
 export function deriveSealedHarnessStage(trusted: { readonly stages: { readonly harness: { readonly harness?: HarnessStageRecord } } },
   issuance: Pick<LaunchIssuanceRecord, "harnessTurnRequested">): HarnessStageEvidence {
   const h = trusted.stages.harness.harness;
   if (!h) throw new Error("Missing launcher harness-stage transcript evidence");
   const denialPerformer = h.denialPerformer ?? "probe-program";
   const kind = h.kind === "no-model-interaction" || h.kind === "offline-handshake" ? "protocol-handshake" : h.kind;
-  const { turnOutcome, turnActions } = h;
-  if (issuance.harnessTurnRequested !== true && (kind === "harness-turn" || "turn" in h || turnOutcome !== undefined || turnActions !== undefined)) {
+  const { turnOutcome, turnActions, turnOutcomeDetail } = h;
+  if (issuance.harnessTurnRequested !== true && (kind === "harness-turn" || "turn" in h || turnOutcome !== undefined || turnActions !== undefined ||
+      turnOutcomeDetail !== undefined)) {
     throw new Error("A harness turn was not requested for this establishment");
   }
   if (issuance.harnessTurnRequested === true && kind !== "harness-turn" && turnOutcome === undefined) {
@@ -293,15 +336,19 @@ export function deriveSealedHarnessStage(trusted: { readonly stages: { readonly 
   // The summary is sealed with the control observation. The backend verifies the full
   // records, and the launcher derives the reportable digests from those same records.
   if (kind === "harness-turn") {
-    if (turnOutcome !== undefined || turnActions !== undefined) throw new Error("A witnessed harness turn cannot carry a weaker turn outcome or turn actions");
-    const { turn, job, denials, auditPolicyDigest } = h as TrustedHarnessTurnExercise;
-    if (![turn.promptDigest, job.timelineDigest, auditPolicyDigest.before].every(isRealDigest)) {
+    if (turnOutcome !== undefined || turnActions !== undefined || turnOutcomeDetail !== undefined) {
+      throw new Error("A witnessed harness turn cannot carry a weaker turn outcome or turn actions");
+    }
+    const record = h as TrustedHarnessTurnExercise;
+    const { turn, job, denials, auditPolicyDigest } = record;
+    if (![turn?.promptDigest, job?.timelineDigest, auditPolicyDigest?.before].every(isRealDigest)) {
       throw new Error("The witnessed harness turn carries a placeholder summary digest");
     }
     if (turn.modelObserved !== undefined && (typeof turn.modelObserved !== "string" || !turn.modelObserved.trim())) {
       throw new Error("The harness turn's observed model must be a nonempty wire model id");
     }
     harnessStage.turn = { promptDigest: turn.promptDigest, timelineDigest: job.timelineDigest,
+      ...sealedTurnHookOf(record),
       denialsDigest: evidenceDigest(denials), auditPolicyDigest: auditPolicyDigest.before,
       ...(turn.modelObserved !== undefined && { modelObserved: turn.modelObserved }) };
   } else {
@@ -310,9 +357,18 @@ export function deriveSealedHarnessStage(trusted: { readonly stages: { readonly 
       if (disqualifiesHarnessTurnRoute(turnOutcome)) throw new Error("The observed harness turn failure disqualifies the route: " + turnOutcome);
       harnessStage.turnOutcome = turnOutcome;
     }
-    if (turnActions !== undefined) {
+    if (isHarnessTurnRouteConditionOutcome(turnOutcome)) {
+      const detail = turnOutcomeDetail as (typeof turnOutcomeDetail & { readonly routeCondition?: HarnessTurnRouteConditionRecord });
+      if (detail?.state !== "unavailable" || turnOutcome !== `unavailable:${detail.item}` || !detail.routeCondition) {
+        throw new Error("An unavailable route condition requires its per-attempt record");
+      }
+      const error = routeConditionRecordError(detail);
+      if (error) throw new Error("The harness stage's route condition is not well formed: " + error);
+      harnessStage.turnRouteConditionDigest = evidenceDigest(detail.routeCondition);
+    }
+    if (requiresHarnessTurnActions(turnOutcome) || turnActions !== undefined) {
       if (!isHarnessTurnActionList(turnActions, turnOutcome)) {
-        throw new Error("The probe-program stage's turn actions require distinct T1 through T6 ids and a compatible weaker turn outcome");
+        throw new Error("The probe-program stage's turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn");
       }
       harnessStage.turnActions = [...turnActions];
     }
@@ -398,7 +454,8 @@ function verifyLauncherBootstrap(raw: unknown, descriptor: EffectiveLaunchDescri
   const carriedStages = [observation?.harnessStage, observation?.controlObservation?.harnessStage];
   if (descriptor.harnessTurnRequested !== true && (record?.kind === "harness-turn" || (record && "turn" in record) ||
       record?.turnOutcome !== undefined || (record && "turnActions" in record) || carriedStages.some(stage =>
-        stage && (stage.kind === "harness-turn" || stage.turn !== undefined || stage.turnOutcome !== undefined || stage.turnActions !== undefined)))) {
+        stage && (stage.kind === "harness-turn" || stage.turn !== undefined || stage.turnOutcome !== undefined || stage.turnActions !== undefined ||
+          stage.turnRouteConditionDigest !== undefined)))) {
     throw new Error("A harness turn was not requested for this establishment");
   }
   if (record?.kind !== "harness-turn") {
@@ -421,16 +478,21 @@ function verifyLauncherBootstrap(raw: unknown, descriptor: EffectiveLaunchDescri
   requireIssuanceComponents(verified, descriptor);
   const probePid = verified.trusted?.stages.probe.pid;
   const turnRecord = verified.trusted?.stages.harness.harness;
+  if (turnRecord?.kind !== "harness-turn") throw new Error("A probe-program record is never checked as a harness turn");
+  if (!turnRecord.turn) throw new Error("The harness stage did not run the registered harness turn");
   if (probePid !== undefined && (turnRecord?.job?.members?.some(member => member.pid === probePid) ||
       turnRecord?.denials?.some(denial => denial.processId === probePid) || turnRecord?.denialProcessId === probePid)) {
     throw new Error("The harness-turn job or denial includes the probe program's process");
+  }
+  if (probePid !== undefined && turnRecord?.job?.members?.some(member => member.parentPid === probePid)) {
+    throw new Error("A turn job member's parent is the probe program's process");
   }
   const { harnessStage: _stage, controlObservation, ...rest } = verified;
   const { harnessStage: _boundStage, ...controls } = controlObservation ?? {};
   // Strict OS checks take the original turn record. The launcher below verifies the
   // carried report summaries against its v2 derivation instead of the OS-only projection.
-  verifyTrustedBootstrapObservation({ ...rest, controlObservation: controlObservation && controls }, descriptor, { turn });
   const bound = bindHarnessStage(verified, descriptor);
+  verifyTrustedBootstrapObservation({ ...rest, controlObservation: controlObservation && controls }, descriptor, { turn });
   const { harnessStage: _observedStage, controlObservation: observedControl, ...observedFacts } = observed!;
   const { harnessStage: _observedBoundStage, ...observedControls } = observedControl ?? {};
   const factKeys = ["source", "configDigest", "challenge", "sessionId", "profileDir", "loadedComponents", "probe", "harness", "trusted"] as const;
@@ -2345,6 +2407,8 @@ export class OsBoundaryLauncher {
   }
 
   async establish(request: LaunchRequest): Promise<LaunchOutcome> {
+    const harnessTurn = request.harnessTurn;
+    if (harnessTurn !== undefined && harnessTurn !== "request") return refused("failed", 'harnessTurn must be "request" when supplied');
     const missing = this.missing();
     if (missing === NON_WINDOWS_BACKEND_PREREQUISITE) {
       return { established: false, state: "unsupported", prerequisite: missing, reason: NON_WINDOWS_BACKEND_REASON };
@@ -2479,7 +2543,7 @@ export class OsBoundaryLauncher {
         egress: { mode: "default-deny", allow: [config.brokerEndpoint] }, profile, route, executable, executableRevision,
         grantCanonical: grantCanonicalString(config.grant), launcherRevision, attemptChallenge,
         outputSource: request.outputSource ?? "text", challenge, ...(piBrokerDigest && { piBrokerDigest }),
-        ...(request.harnessTurn === "request" && { harnessTurnRequested: true as const }),
+        ...(harnessTurn === "request" && { harnessTurnRequested: true as const }),
       });
       if (this.#creator && !supervisor) {
         const directory = controlObservationDirectory(workRoot);
@@ -2509,12 +2573,14 @@ export class OsBoundaryLauncher {
       let raw: unknown;
       const mounts: Promise<BrokeredMount>[] = [];
       const beforeBootstrap = toolCallSnapshot(leasedBroker);
+      let bootstrapCalls: readonly BrokerToolCallRecord[];
       const bootstrapMountCalls = new Map<string, number>();
       const mountBootstrapTool = (tool: BrokeredToolDescriptor): Promise<BrokeredMount> => {
         if (!collecting) return Promise.reject(new Error("Invalid or closed bootstrap broker mount"));
         const name = tool.name;
         const invoke = tool.invoke.bind(tool);
         const mount = leasedBroker.mount({ ...tool, name, invoke(input, authority) {
+          if (!collecting) throw new Error("The bootstrap runner has returned and its broker admission window is closed");
           bootstrapMountCalls.set(name, (bootstrapMountCalls.get(name) ?? 0) + 1);
           return invoke(input, authority);
         } });
@@ -2528,6 +2594,7 @@ export class OsBoundaryLauncher {
           openBootstrap, descriptor.harnessTurnRequested === true ? mountBootstrapTool : undefined);
       } finally {
         collecting = false;
+        bootstrapCalls = toolCallsSince(WorkerBroker.readAdmittedToolCalls(leasedBroker), beforeBootstrap);
         try {
           const mounted = await Promise.allSettled(mounts);
           await Promise.all(mounted.flatMap(mount => mount.status === "fulfilled" ? [mount.value.unmount()] : []));
@@ -2538,7 +2605,6 @@ export class OsBoundaryLauncher {
           }
         }
       }
-      const bootstrapCalls = toolCallsSince(WorkerBroker.readAdmittedToolCalls(leasedBroker), beforeBootstrap);
       const receipts = immutable(verifyLauncherBootstrap(raw, descriptor, this.backends.verifyHarnessTurnBootstrap, bootstrapCalls, bootstrapMountCalls));
       if (!this.#creator || !this.backends.fenceObserver) return refused("unsupported", missing ?? CONFINED_CREATION_PREREQUISITE);
       if (!observedStages.has("probe") || !observedStages.has("harness")) return refused("failed", "Both controls must use the confined child creator");

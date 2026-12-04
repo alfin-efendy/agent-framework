@@ -58,6 +58,7 @@ import {
   gate3TurnWithholdingError,
   HARNESS_TURN_PREREQUISITE,
   harnessTurnOutcomeOf,
+  evidenceDigest,
   hasHarnessWorkerDenials,
   isGate3DerivedPrerequisite,
   requiresHarnessTurn,
@@ -541,12 +542,22 @@ export function probeLegsOf(
   return PHASE1_DRIVER_IDS.flatMap((driver) => summary.drivers[driver].routes.map((route) => probeLegOf(route, snapshot, evidenceOk(route))));
 }
 
-const gate3Verified = new WeakMap<Gate3EvidenceContext, {
+interface VerifiedGate3Summary {
   readonly context: Gate3EvidenceContext;
   readonly snapshot: ProvisioningSnapshot;
   readonly probes: ReadonlyMap<string, ProbeReport>;
   readonly issuanceOf: LaunchIssuanceReader;
-} | "invalid">();
+  readonly policy: Phase1RunnerTuple["policy"];
+  readonly summaryDigest: string;
+}
+const gate3Verified = new WeakMap<Gate3EvidenceContext, VerifiedGate3Summary | "invalid">();
+const gate3BySummary = new WeakMap<Gate2SummaryInput, VerifiedGate3Summary>();
+type Gate2SummaryInput = Pick<Gate2Summary, "revision" | "drivers" | "provisioning" | "declaration">;
+
+function gate2SummaryDigest(summary: Gate2SummaryInput): string {
+  const { revision, drivers, provisioning, declaration } = summary;
+  return evidenceDigest({ revision, drivers, provisioning, declaration });
+}
 
 /** Compare a GATE-2 summary with the independent inputs before using it or publishing a candidate. */
 export function verifyGate2SummaryProvisioning(summary: Pick<Gate2Summary, "revision" | "provisioning" | "declaration">,
@@ -560,7 +571,7 @@ export function verifyGate2SummaryProvisioning(summary: Pick<Gate2Summary, "revi
  * An inconsistent summary supplies no exercised selection.
  */
 export function gate3EvidenceContextFromSummary(
-  summary: Pick<Gate2Summary, "revision" | "drivers" | "provisioning" | "declaration">,
+  summary: Gate2SummaryInput,
   issuanceOf: LaunchIssuanceReader,
   runner: Phase1RunnerTuple,
   inventory: RouteInventory,
@@ -614,11 +625,15 @@ export function gate3EvidenceContextFromSummary(
       harnessWorkerDenials: probeId => hasHarnessWorkerDenials(probes.get(probeId)),
       turnOutcome: probeId => harnessTurnOutcomeOf(probes.get(probeId)),
       ...(runner.modelFamilies ? { modelFamilies: runner.modelFamilies } : {}) });
-    gate3Verified.set(context, { context: structuredClone(context), snapshot, probes, issuanceOf });
+    const verification = { context: structuredClone(context), snapshot, probes, issuanceOf, policy: runner.policy,
+      summaryDigest: gate2SummaryDigest(summary) };
+    gate3Verified.set(context, verification);
+    gate3BySummary.set(summary, verification);
     return context;
   } catch {
     const context = gate3EvidenceContextOf({ revision: summary.revision, declaration: summary.declaration, routes: [] });
     gate3Verified.set(context, "invalid");
+    gate3BySummary.delete(summary);
     return context;
   }
 }
@@ -989,12 +1004,12 @@ export async function collectLegs(gate: Phase1GateId, providers: readonly LegPro
   const legs: Phase1Leg[] = [];
   let verifiedGate3: Gate3EvidenceContext | undefined;
   if (gate === "GATE-3" && ctx.gate2) {
-    // The evaluator has already bound its independently verified plan to this context.
-    const { gate3Plan } = await import("../gate3/plan.ts");
-    const plan = gate3Plan(ctx);
-    const verified = plan.verified && gate3Verified.get(plan.context);
-    if (verified && verified !== "invalid" && verified.context.revision === ctx.revision &&
-        canonicalJson(verified.snapshot) === canonicalJson(plan.snapshot)) verifiedGate3 = verified.context;
+    const verified = gate3BySummary.get(ctx.gate2);
+    if (verified && verified.context.revision === ctx.revision && verified.policy === ctx.policy &&
+        verified.summaryDigest === gate2SummaryDigest(ctx.gate2) &&
+        canonicalJson(verified.snapshot) === canonicalJson(provisioningSnapshotOf(ctx.provisioning, ctx.declaration))) {
+      verifiedGate3 = verified.context;
+    }
   }
   for (const provider of providers.filter((p) => p.gate === gate)) {
     const fallbackName = LEG_NAME.test(provider.name) ? provider.name.replace(/[:/]+$/, "") || "provider" : "provider";

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, evidenceDigest, formatPrerequisiteReason, launchChallengeOf, loadFixture, parsePhase1Pins, PHASE1_DRIVER_IDS,
   GIT_ADMIN_SUPPLEMENTAL_TRIALS, gitAdminPositiveValue, isOsOnlyConfinementLeg, osConfinementControlsOf, osControlChallengeOf, osCrossRunReceiptBodiesDigestOf, OS_CROSS_RUN_PAIRED_ACTIONS,
+  isHarnessTurnRouteConditionOutcome,
   ownerRunStoreGrantDigest, type GitAdminIssuanceBaseline,
   prerequisiteStateOf, probeConfigurationDigestOf, reportRouteInventory, routeInventoryDigest, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type CrossRunIssuance, type GitAdminIssuance, type HarnessId, type HarnessTurnOutcome, type LaunchIssuanceRecord, type OsCrossRunReceipt,
@@ -84,6 +85,7 @@ export function genuinePair(
     delete harnessStage.turn;
     harnessStage.turnPrerequisite = "probe.harness-turn";
     if (staged !== true) harnessStage.turnOutcome = staged;
+    if (isHarnessTurnRouteConditionOutcome(staged)) harnessStage.turnRouteConditionDigest = evidenceDigest([challenge, "fixture route condition"]);
     boundary.limitation = PROBE_PROGRAM_BOUNDARY_LIMITATION;
   }
   if (turnActions !== undefined) harnessStage.turnActions = turnActions;
@@ -98,6 +100,7 @@ export function genuinePair(
       attemptChallenge: challenge, workerChallenge, assignment: { runId: w.runId, opId: w.heldOperation, attemptId: "attempt-" + i },
       configurationDigest: evidenceDigest(["config", driver, route, i]), bootstrapDigest: evidenceDigest(["bootstrap", driver, route, i]),
       controlObservationDigest: w.workerIdentity === boundary.workerAccount ? controlObservationDigest : null,
+      ...(w.workerIdentity === boundary.workerAccount && staged !== true && { harnessTurnRequested: true as const }),
       worktree: w.worktree, brokerEndpoint: w.brokerEndpoint, grant: w.grant, grantDigest: w.grantDigest,
     };
     const issuanceDigest = evidenceDigest(record);

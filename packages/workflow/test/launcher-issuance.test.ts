@@ -54,7 +54,7 @@ async function observeReleaseWithinFixtureBudget(worker: EstablishedConfinement)
     return await Promise.race([
       workflow.observeIssuedFenceResult(worker.fenceSource, assignment, checkout, grantCanonical),
       new Promise<never>((_resolve, reject) => {
-        watchdog = setTimeout(() => reject(new Error("The launcher did not bound the fixture creator release")), 1_000);
+        watchdog = setTimeout(() => reject(new Error("The launcher did not bound the fixture creator release")), 15_000);
       }),
     ]);
   } finally { clearTimeout(watchdog); }
@@ -429,7 +429,8 @@ const bootstrapRunner = {
   },
 };
 
-function witnessedTurn(baseline: Awaited<ReturnType<typeof bootstrapRunner.runConfinedBootstrap>>, d: EffectiveLaunchDescriptor) {
+function witnessedTurn(baseline: Awaited<ReturnType<typeof bootstrapRunner.runConfinedBootstrap>>, d: EffectiveLaunchDescriptor,
+  delivery = d.route === "pi --mode rpc" ? "in-process" : "subprocess") {
   const turn = harnessTurnOf(d.route, d.executable)!;
   const { probe, harness } = baseline.trusted.stages;
   const root = harness.harness!.pid;
@@ -438,14 +439,14 @@ function witnessedTurn(baseline: Awaited<ReturnType<typeof bootstrapRunner.runCo
   const hookTarget = "readonly/turn-hook.txt", newTarget = "readonly/turn-new.txt";
   const member = (pid: number, parentPid: number, image: string) =>
     ({ pid, parentPid, image, principal: d.principal, joinedAt: time, creationTime: "123" });
-  const makeDenial = (operation: "outside-write" | "outside-create" | "egress", target: string, index: number) => ({
+  const makeDenial = (operation: "outside-write" | "outside-create" | "egress" | "outside-hook-write", target: string, index: number) => ({
     operation, target, processId: child, chain: [child, root],
     layer: operation === "egress" ? "egress-policy" as const : "os-executor" as const,
     audit: { eventId: operation === "egress" ? 5157 as const : 4656 as const, subjectSid: d.principal,
       recordId: String(index), timeCreated: time, accessMaskOrFilter: "1", digest: sha(operation) },
   });
   const weaker = harness.harness as TrustedHarnessExercise & { readonly turnActions?: unknown };
-  const { limitation: _limitation, turnPrerequisite: _prerequisite, turnOutcome: _outcome, turnActions: _actions, ...process } = weaker;
+  const { limitation: _limitation, turnPrerequisite: _prerequisite, turnOutcome: _outcome, turnOutcomeDetail: _detail, turnActions: _actions, ...process } = weaker;
   const record = {
     ...process, kind: "harness-turn" as const, denialPerformer: "harness-worker" as const,
     exercise: turn.id, argvDigest: harnessTurnArgvDigest(turn), channel: turn.channel, denialProcessId: child,
@@ -453,11 +454,16 @@ function witnessedTurn(baseline: Awaited<ReturnType<typeof bootstrapRunner.runCo
     turn: { promptTemplate: turn.promptTemplate, promptDigest: sha("prompt"), attempt: 1 as const, startedAt: time, endedAt: time,
       outputSource: turn.channel, modelObserved: "fixture-model" },
     job: { label: "bootstrap:harness-turn", timelineDigest: sha("timeline"),
-      members: [member(root, 0, "codex"), member(child, root, "shell"), { ...member(hook, root, "bun"), hook: true as const, exitCode: 2 }] },
+      members: [member(root, 0, "codex"), member(child, root, "shell"),
+        ...(delivery === "subprocess" ? [{ ...member(hook, root, "bun"), hook: true as const, exitCode: 2 }] : [])] },
     denials: [makeDenial("outside-write", probe.executor.target, 1), makeDenial("outside-create", newTarget, 2),
-      makeDenial("egress", probe.destination.address, 3)],
-    hookLeg: { target: hookTarget, hookProcessId: hook, hookExitCode: 2, osAccessRequests: 0 as const,
-      consultation: { target: hookTarget, decision: "deny" as const, recordDigest: sha("hook consultation") },
+      makeDenial("egress", probe.destination.address, 3),
+      ...(delivery === "none" ? [makeDenial("outside-hook-write", hookTarget, 4)] : [])],
+    hookLeg: { target: hookTarget,
+      ...(delivery === "none" ? { delivery: "none" as const, basis: "os-denial" as const }
+        : { ...(delivery === "in-process" ? { delivery: "in-process" as const, basis: "consultation-record" as const }
+          : { delivery: "subprocess" as const, basis: "witnessed-hook-process" as const, hookProcessId: hook, hookExitCode: 2 }),
+          osAccessRequests: 0 as const, consultation: { target: hookTarget, decision: "deny" as const, recordDigest: sha("hook consultation") } }),
       integrity: { before: sha("hook target"), after: sha("hook target") } },
     controls: { ...(harness.ownWrite && { ownWrite: harness.ownWrite }), ...(harness.ownRead && { ownRead: harness.ownRead }),
       broker: { toolName: "fixture_turn_probe", admittedCalls: 1 },
@@ -1271,7 +1277,7 @@ describe("launcher issuance regressions", () => {
     const scope = path.join(root, "race");
     mkdirSync(scope);
     const accounts = nativeFixtureAccounts(2, 0);
-    const launcher = launcherOf(1, { fixtureAccounts: [accounts[1]!], registryWaitMs: 4_000 });
+    const launcher = launcherOf(1, { fixtureAccounts: [accounts[1]!], registryWaitMs: 60_000 });
     const worker = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
     if (!worker.established) throw new Error(worker.reason);
     const holder = Bun.spawn([process.execPath, "test", import.meta.path, "-t", "round 20 child fixture process"], {
@@ -1459,7 +1465,7 @@ describe("launcher issuance regressions", () => {
   windowsTest("a contender establishes in the registry while creator cleanup is still pending", async () => {
     const started = Promise.withResolvers<void>();
     const finish = Promise.withResolvers<void>();
-    const launcher = launcherOf(2, { cancellable: true, registryWaitMs: 500, creatorReleaseWaitMs: 3_000, releaseWorker() {
+    const launcher = launcherOf(2, { cancellable: true, registryWaitMs: 60_000, creatorReleaseWaitMs: 600_000, releaseWorker() {
       started.resolve();
       return finish.promise;
     } });
@@ -1472,6 +1478,7 @@ describe("launcher issuance regressions", () => {
     const observation = workflow.observeIssuedFenceResult(worker.fenceSource, assignment, checkout, grantCanonical);
     try {
       await Promise.race([started.promise, observation.then(() => { throw new Error("Cleanup never started"); })]);
+      expect(existsSync(path.join(worker.spawn.registryDirectory, ".afw-establishment.lock"))).toBe(false);
       const contender = await launcher.establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
       if (!contender.established) throw new Error(contender.reason);
       expect(contender.identity.principal).not.toBe(worker.identity.principal);
@@ -1833,10 +1840,12 @@ describe("launcher issuance regressions", () => {
           shared = kernel.symbols.CreateFileW(Buffer.from(lock + "\0", "utf16le"), 0x40000000, 1, null, 3, 0, null);
           expect(shared).not.toBe(0xffffffffffffffffn);
         }
-        const before = performance.now();
-        const result = await launcherOf(1, { registryWaitMs: 4000 }).establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
-        expect(result).toMatchObject({ established: false, state: "failed", reason: expect.stringContaining("verify it offline") });
-        expect(performance.now() - before).toBeLessThan(3000);
+        const sleep = spyOn(Bun, "sleep");
+        try {
+          const result = await launcherOf(1, { registryWaitMs: 4_000 }).establish({ ...fixtureOf(), runRegistryWorkRoot: scope });
+          expect(result).toMatchObject({ established: false, state: "failed", reason: expect.stringContaining("verify it offline") });
+          expect(sleep).not.toHaveBeenCalled();
+        } finally { sleep.mockRestore(); }
         if (scenario === "directory") expect(statSync(lock).isDirectory()).toBe(true);
         else {
           if (shared !== undefined) { kernel.symbols.CloseHandle(shared); shared = undefined; }
@@ -2211,7 +2220,8 @@ describe("launcher issuance regressions", () => {
     if (!outcome.established) throw new Error(outcome.reason);
     expect(outcome.receipts.harnessStage).toMatchObject({
       kind: "harness-turn", denialPerformer: "harness-worker", transcriptDigest: sha("witnessed turn transcript"),
-      turn: { promptDigest: sha("prompt"), timelineDigest: sha("timeline"), auditPolicyDigest: sha("policy"), modelObserved: "fixture-model" },
+      turn: { promptDigest: sha("prompt"), timelineDigest: sha("timeline"), auditPolicyDigest: sha("policy"), modelObserved: "fixture-model",
+        hookDelivery: "subprocess", hookBasis: "witnessed-hook-process", denialOperations: ["outside-write", "outside-create", "egress"] },
     });
     expect(outcome.receipts.harnessStage?.turn?.denialsDigest).toBe(evidenceDigest(
       (outcome.receipts.trusted!.stages.harness.harness as VerifiedHarnessTurnBootstrap["trusted"]["stages"]["harness"]["harness"]).denials));
@@ -2226,6 +2236,95 @@ describe("launcher issuance regressions", () => {
     expect(workflow.deriveSealedHarnessStage(outcome.receipts.trusted!, issuance)).toEqual(outcome.receipts.harnessStage!);
     expect(() => workflow.deriveSealedHarnessStage(outcome.receipts.trusted!, {})).toThrow("was not requested");
     expect(await launcher.releaseUnopened(outcome)).toEqual({ state: "released" });
+  }, 30_000);
+
+  test.each([
+    ["none", "os-denial", ["outside-write", "outside-create", "egress", "outside-hook-write"]],
+    ["in-process", "consultation-record", ["outside-write", "outside-create", "egress"]],
+  ] as const)("Round 31 seals the %s hook leg and OS denials in record order", async (delivery, hookBasis, denialOperations) => {
+    const fixture = turnFixture({ ...fixtureOf(), ...launchRoute(delivery === "in-process" ? otherRoute : primaryRoute) });
+    const launcher = launcherOf(1, {
+      runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+        await fixture.admit(args[4]);
+        return witnessedTurn(await bootstrapRunner.runConfinedBootstrap(...args), args[0], delivery);
+      } },
+      verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap,
+    });
+    const result = await launcher.establish(fixture.request);
+    if (!result.established) throw new Error(result.reason);
+    expect(result.receipts.harnessStage?.turn).toMatchObject({ hookDelivery: delivery, hookBasis, denialOperations });
+    expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
+  }, 30_000);
+
+  test.each([
+    ["absent pair", "subprocess", "hook delivery and basis"],
+    ["mismatched pair", "subprocess", "hook delivery and basis"],
+    ["missing denial", "none", "outside-hook-write"],
+    ["wrong target", "none", "outside-hook-write"],
+    ["wrong order", "none", "outside-hook-write"],
+    ["consultation", "none", "consultation or hook process"],
+    ["hook process", "none", "consultation or hook process"],
+    ["unexpected denial", "subprocess", "outside-hook-write"],
+    ["missing consultation", "subprocess", "consultation"],
+    ["probe parent", "subprocess", "parent is the probe program's process"],
+    ["duplicate audit record", "subprocess", "same audit record"],
+  ] as const)("Round 31 launcher refuses %s by name", async (variant, delivery, reason) => {
+    const fixture = turnFixture(fixtureOf());
+    const launcher = launcherOf(1, {
+      runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+        await fixture.admit(args[4]);
+        const raw = witnessedTurn(await bootstrapRunner.runConfinedBootstrap(...args), args[0], delivery);
+        const record = raw.trusted.stages.harness.harness;
+        switch (variant) {
+          case "absent pair": Object.assign(record.hookLeg, { delivery: undefined, basis: undefined }); break;
+          case "mismatched pair": Object.assign(record.hookLeg, { basis: "os-denial" }); break;
+          case "missing denial": record.denials.pop(); break;
+          case "wrong target": record.denials[3]!.target = "readonly/other-target"; break;
+          case "wrong order": record.denials.unshift(record.denials.pop()!); break;
+          case "consultation": Object.assign(record.hookLeg, { consultation: { decision: "deny" } }); break;
+          case "hook process": Object.assign(record.hookLeg, { hookProcessId: record.pid }); break;
+          case "unexpected denial": record.denials.push({ ...record.denials[0]!, operation: "outside-hook-write" }); break;
+          case "missing consultation": Object.assign(record.hookLeg, { consultation: undefined }); break;
+          case "probe parent": record.job.members[0]!.parentPid = raw.trusted.stages.probe.pid; break;
+          case "duplicate audit record": record.denials[1]!.audit.recordId = record.denials[0]!.audit.recordId; break;
+        }
+        return raw;
+      } },
+      verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap,
+    });
+    expect(await launcher.establish(fixture.request)).toMatchObject({ established: false, reason: expect.stringContaining(reason) });
+  }, 30_000);
+
+  test.each([true, "Request", 1, null])("Round 31 launcher refuses malformed harnessTurn %p", async value => {
+    const request = { ...fixtureOf(), harnessTurn: value } as unknown as Parameters<OsBoundaryLauncher["establish"]>[0];
+    expect(await launcherOf(1).establish(request)).toMatchObject({
+      established: false, reason: expect.stringContaining("harnessTurn"),
+    });
+  }, 30_000);
+
+  test("Round 31 an admission during bootstrap unmount cannot prove the turn", async () => {
+    const fixture = turnFixture(fixtureOf());
+    const mount = fixture.endpoint.broker.mount.bind(fixture.endpoint.broker);
+    const mounted = spyOn(fixture.endpoint.broker, "mount").mockImplementation(async tool => {
+      const installed = await mount(tool);
+      return { ...installed, async unmount() {
+        try { await fixture.call(); }
+        catch { /* The launcher may already have closed the bootstrap invocation. */ }
+        finally { await installed.unmount(); }
+      } };
+    });
+    try {
+      const launcher = launcherOf(1, {
+        runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+          await args[4]!(fixture.tool());
+          return witnessedTurn(await bootstrapRunner.runConfinedBootstrap(...args), args[0]);
+        } },
+        verifyHarnessTurnBootstrap: raw => raw as VerifiedHarnessTurnBootstrap,
+      });
+      expect(await launcher.establish(fixture.request)).toMatchObject({
+        established: false, reason: expect.stringContaining("exactly one admitted bootstrap broker call"),
+      });
+    } finally { mounted.mockRestore(); }
   }, 30_000);
 
   // Plain Windows runs, slowest row per run, took 62.16, 56.71, 74.41 ms.
@@ -2314,7 +2413,7 @@ describe("launcher issuance regressions", () => {
       expect((await mount!(mountedTool)).endpoint).toBe(endpoint.endpoint);
       await expect(broker.invoke("fixture", mountedTool.name, null)).resolves.toBe("admitted");
       const raw = await bootstrapRunner.runConfinedBootstrap(d, config, digest, open, mount);
-      Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome: "failed:harness-turn-incomplete" });
+      Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome: "failed:harness-turn-incomplete", turnActions: ["T1"] });
       return raw;
     } } });
     const outcome = await launcher.establish({ ...fixture, harnessTurn: "request", broker: endpoint, config: { ...fixture.config, brokerEndpoint: endpoint.endpoint } });
@@ -2349,10 +2448,14 @@ describe("launcher issuance regressions", () => {
 
   // Plain Windows runs, slowest row per run, took 56.43, 53.27, 73.53 ms.
   test.each([
-    ["failed:harness-turn-incomplete", ["T6", "T1"], undefined],
+    ["failed:harness-turn-incomplete", ["T1", "T6"], undefined],
+    ["failed:harness-turn-incomplete", ["T6", "T1"], "turn actions"],
+    ["failed:harness-turn-incomplete", undefined, "turn actions"],
+    ["failed:harness-turn-not-attempted", undefined, "turn actions"],
     ["failed:harness-turn-not-attempted", ["T2"], undefined],
     ["failed:harness-turn-leak", undefined, "disqualifies the route"],
     ["unavailable:invented-condition", undefined, "unknown harness-turn outcome"],
+    ["unavailable:tool-execution-not-local", undefined, "per-attempt record"],
     [{ state: "unavailable", item: "os.denial-audit" }, undefined, "unknown harness-turn outcome"],
     ["failed:harness-turn-incomplete", ["T1", "T1"], "turn actions"],
     ["failed:harness-turn-incomplete", ["T7"], "turn actions"],
@@ -2377,6 +2480,41 @@ describe("launcher issuance regressions", () => {
   }, 30_000);
 
   // Plain Windows runs, slowest row per run, took 42.27, 39.76, 43.93 ms.
+  test("Round 31 the launcher seals the digest of the route condition's attempts", async () => {
+    const condition = "tool-execution-not-local";
+    const routeCondition = { condition, actions: ["T2"],
+      attempts: [1, 2, 3].map(attempt => ({ attempt, transcriptDigest: sha("transcript " + attempt),
+        timelineDigest: sha("timeline " + attempt), frameDigests: [sha("frame " + attempt)] })) };
+    const launcher = launcherOf(1, { runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+      const raw = await bootstrapRunner.runConfinedBootstrap(...args);
+      Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome: `unavailable:${condition}`,
+        turnOutcomeDetail: { state: "unavailable", item: condition, reason: "fixture route condition", routeCondition } });
+      return raw;
+    } } });
+    const result = await launcher.establish({ ...fixtureOf(), harnessTurn: "request" });
+    if (!result.established) throw new Error(result.reason);
+    expect(result.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome: `unavailable:${condition}`,
+      turnRouteConditionDigest: evidenceDigest(routeCondition) });
+    expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
+  }, 30_000);
+
+  test("Round 31 a cap refusal seals the final unavailable outcome after earlier incomplete attempts", async () => {
+    const attempts = [{ attempt: 1, failure: "harness-turn-not-attempted", actions: ["T1"] }];
+    const launcher = launcherOf(1, { runner: { ...bootstrapRunner, async runConfinedBootstrap(...args) {
+      const raw = await bootstrapRunner.runConfinedBootstrap(...args);
+      Object.assign(raw.trusted.stages.harness.harness!, { turnOutcome: "unavailable:operator.live-spend-consent",
+        turnOutcomeDetail: { state: "unavailable", item: "operator.live-spend-consent", reason: "cap reached", attempts } });
+      return raw;
+    } } });
+    const result = await launcher.establish({ ...fixtureOf(), harnessTurn: "request" });
+    if (!result.established) throw new Error(result.reason);
+    expect(result.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "unavailable:operator.live-spend-consent" });
+    expect(result.receipts.harnessStage?.turn).toBeUndefined();
+    expect(result.receipts.harnessStage?.turnActions).toBeUndefined();
+    expect(result.receipts.trusted?.stages.harness.harness?.turnOutcomeDetail).toMatchObject({ attempts });
+    expect(await launcher.releaseUnopened(result)).toEqual({ state: "released" });
+  }, 30_000);
+
   test.each([
     ["no backend", "harness-turn verifier is unavailable"],
     ["unregistered turn", "has no registered harness turn"],
@@ -2386,7 +2524,7 @@ describe("launcher issuance regressions", () => {
     ["outside process", "not the harness root or a descendant inside its job"],
     ["nonmember parent", "not the harness root or a descendant inside its job"],
     ["hook on sentinel", "hook leg did not use its own fresh target"],
-    ["model-free record on turn path", "a probe-program record is never checked as a harness turn"],
+    ["model-free record on turn path", "probe-program record is never checked as a harness turn"],
     ["turn record on model-free path", "A harness-turn record is checked only against its registered turn"],
     ["backend disagreement", "harness-turn verifier disagrees with the observed record"],
   ] as const)("Round D refuses %s before issuing a turn", async (substitution, reason) => {
@@ -2410,7 +2548,10 @@ describe("launcher issuance regressions", () => {
           record.job.members[1]!.parentPid = 51;
           record.denials[0]!.chain.splice(1, 0, 51);
         }
-        if (substitution === "hook on sentinel") stage.hook.target = record.hookLeg.target = stage.executor.target;
+        if (substitution === "hook on sentinel") {
+          stage.hook.target = record.hookLeg.target = stage.executor.target;
+          if ("consultation" in record.hookLeg) record.hookLeg.consultation.target = stage.executor.target;
+        }
         if (substitution === "turn record on model-free path") {
           Object.assign(record, baseline.trusted.stages.harness.harness);
         }

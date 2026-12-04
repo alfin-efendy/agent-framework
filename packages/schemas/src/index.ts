@@ -28,7 +28,7 @@ export {
 export { BudgetState, PER_TREE_AGENT_CAP, budgetOperationKey, budgetStateError, replayBudgetObservations } from "./budget-state.ts";
 export {
   verifyCapabilityEvidence, verifyHarnessToolsEvidence, verifyDriverInventoryEvidence, evidenceDigest, requiredActions, weakerObservationReceiptMatchesDimension,
-  gate2ExercisedError, harnessTurnOutcomeOf, hasHarnessWorkerDenials, verifyRouteEvidence, gate3LegArtifactError, verifyLegEvidence, verifyCodexPortableDecision, reportRouteInventory,
+  gate2ExercisedError, harnessTurnOutcomeOf, hasHarnessWorkerDenials, hasWitnessedHarnessHookProcess, verifyRouteEvidence, gate3LegArtifactError, verifyLegEvidence, verifyCodexPortableDecision, reportRouteInventory,
   type Gate2EvidenceBundle, type Gate3Artifacts, type Phase1CandidateEvidence,
 } from "./evidence.ts";
 export { canonicalJson, isEvidenceDigest } from "./digest.ts";
@@ -76,8 +76,13 @@ export {
   TURN_PROVISIONING_ITEMS,
   HARNESS_TURN_ROUTE_CONDITIONS,
   HARNESS_TURN_FAILURE_REASONS,
+  HARNESS_TURN_HOOK_BASIS,
   isHarnessTurnActionList,
+  isHarnessTurnDenialOperations,
+  isHarnessTurnHookPair,
   isHarnessTurnOutcome,
+  isHarnessTurnRouteConditionOutcome,
+  requiresHarnessTurnActions,
   disqualifiesHarnessTurnRoute,
   HARNESS_ITEM_SUFFIXES,
   ROUTE_PROVISIONING_ITEMS,
@@ -257,6 +262,7 @@ export type {
   ControlObservation,
   HarnessStageEvidence,
   HarnessTurnActionId,
+  HarnessTurnDenialOperation,
   LaunchIssuanceReader,
   CodexPortableConformance,
   CodexInstallRunReceipt,

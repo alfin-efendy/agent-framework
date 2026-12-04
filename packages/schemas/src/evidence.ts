@@ -9,7 +9,8 @@ import {
   aggregateOutcome, canonicalPrerequisites, checkRouteList, CODEX_PORTABLE_INSTALL_ROUTE, codexDecisionRefOf, CONDITIONAL_INVENTORY, declaredItems,
   DEFERRED_INVENTORY, deriveDriverState, detectedMissing, disqualifiesHarnessTurnRoute, fixtureLeg, formatPrerequisiteReason, gate3EvidenceContextOf, gate3EvidenceErrors,
   gate3PrerequisiteAdmissible, gate3TurnSpendWithheld, gate3TurnWithholdingError, HARNESS_TURN_PREREQUISITE, INVENTORY_LEG, isApplicablePrerequisite, isHarnessTurnActionList,
-  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isHarnessTurnOutcome, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf, osConfinementControlsOf, osControlChallengeOf,
+  isCanonicalPrerequisiteList, isGate3DerivedPrerequisite, isHarnessTurnDenialOperations, isHarnessTurnHookPair, isHarnessTurnOutcome,
+  isHarnessTurnRouteConditionOutcome, isOsOnlyConfinementLeg, isRealDigest, launchChallengeOf, osConfinementControlsOf, osControlChallengeOf, requiresHarnessTurnActions,
   launchPathLeg, MUST_DELIVER_INVENTORY, parseCodexPortableConformance, parseCodexPortableDecision, parsePhase1Pins, PHASE1_DRIVER_IDS, PHASE1_INVENTORY_ITEMS,
   pinChecks, prerequisiteStateOf, probeLeg, probeLegOf, provisioningSnapshotError, REQUIRED_LEGS, REQUIRED_REAL_LEGS, routeInventoryDigest,
   routeMissingItems, RUNNER_PROVISIONING_ITEMS, RUNNER_PROVISIONING_LEG, runnerProvisioningLegOf, exercisedSubjectError, probeConfigurationDigestOf, isGate3ArtifactPath,
@@ -53,7 +54,10 @@ function checkHarnessStage(report: Exercised, boundary: Extract<Exercised["dimen
     check(stage.kind === "harness-turn" && boundary.limitation === undefined, "harness-worker denials require a completed harness-turn transcript");
     const turn = stage.turn;
     check(turn && [turn.promptDigest, turn.timelineDigest, turn.denialsDigest, turn.auditPolicyDigest].every(isRealDigest) &&
-      stage.turnOutcome === undefined && stage.turnActions === undefined && stage.turnPrerequisite === undefined, "harness-worker denials require the v2 turn summary");
+      stage.turnOutcome === undefined && stage.turnActions === undefined && stage.turnPrerequisite === undefined &&
+      stage.turnRouteConditionDigest === undefined, "harness-worker denials require the v2 turn summary");
+    check(isHarnessTurnHookPair(turn.hookDelivery, turn.hookBasis), "the sealed turn requires a matching hook delivery and basis");
+    check(isHarnessTurnDenialOperations(turn.denialOperations, turn.hookDelivery), "the sealed turn has invalid denial operations for its hook delivery");
     check(turn.modelObserved === undefined || (typeof turn.modelObserved === "string" && turn.modelObserved.trim() !== ""),
       "the turn's wire-observed model must be a nonempty model id");
   } else {
@@ -65,8 +69,13 @@ function checkHarnessStage(report: Exercised, boundary: Extract<Exercised["dimen
       "probe-program denials may carry only a closed turn outcome with its turn prerequisite");
     check(stage.turnOutcome === undefined || !disqualifiesHarnessTurnRoute(stage.turnOutcome),
       "the observed harness turn failure disqualifies the route: " + stage.turnOutcome);
-    check(stage.turnActions === undefined || isHarnessTurnActionList(stage.turnActions, stage.turnOutcome),
-      "turn actions require distinct T1 through T6 ids and a compatible weaker turn outcome");
+    check(!(requiresHarnessTurnActions(stage.turnOutcome) || stage.turnActions !== undefined) ||
+      isHarnessTurnActionList(stage.turnActions, stage.turnOutcome),
+    "turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn");
+    check(isHarnessTurnRouteConditionOutcome(stage.turnOutcome)
+      ? isRealDigest(stage.turnRouteConditionDigest)
+      : stage.turnRouteConditionDigest === undefined,
+    "an unavailable route condition requires its sealed per-attempt record digest");
   }
 }
 
@@ -783,10 +792,17 @@ function launchBindingError(probe: Exercised, issuanceOf?: LaunchIssuanceReader)
     issued.push(record);
   }
   if (issued[0]!.principal.toLowerCase() === issued[1]!.principal.toLowerCase()) return "the workers have the same issued principal";
-  if (launch.configurationDigest !== probeConfigurationDigestOf(issued)) return "the controls do not bind the issued configuration and bootstrap";
   const boundary = probe.dimensions.executionBoundary;
   const owner = boundary.state === "observed" && issued.find(record => record.account.toLowerCase() === boundary.value.workerAccount.toLowerCase());
   if (!owner || !isRealDigest(owner.controlObservationDigest)) return "the bootstrap worker has no trusted launcher control observation";
+  if (issued.some(record => record !== owner && record.harnessTurnRequested !== undefined)) {
+    return "the non-report worker asked for a harness turn";
+  }
+  const stage = boot.harnessStage!;
+  const carriesTurn = stage.denialPerformer === "harness-worker" || stage.turnOutcome !== undefined;
+  if (carriesTurn && owner.harnessTurnRequested !== true) return "a harness turn was not requested by the report worker";
+  if (!carriesTurn && owner.harnessTurnRequested !== undefined) return "the report worker's harness-turn request was not answered";
+  if (launch.configurationDigest !== probeConfigurationDigestOf(issued)) return "the controls do not bind the issued configuration and bootstrap";
   if (owner.controlObservationDigest !== controlObservationDigestOf(controlObservationOf(boot, probe.receipts))) {
     return "the serialized bootstrap controls differ from the launcher observation";
   }
@@ -841,6 +857,12 @@ export function hasHarnessWorkerDenials(probe: ProbeReport | undefined): boolean
   if (boundary.state !== "observed" || probe.bootstrap?.harnessStage?.denialPerformer !== "harness-worker") return false;
   try { checkHarnessStage(probe, boundary.value); return true; }
   catch { return false; }
+}
+
+/** On a verified probe, only the subprocess basis witnesses a hook process for the turn. */
+export function hasWitnessedHarnessHookProcess(probe: ProbeReport | undefined): boolean {
+  const turn = probe?.outcome === "exercised" ? probe.bootstrap?.harnessStage?.turn : undefined;
+  return turn?.hookDelivery === "subprocess" && turn.hookBasis === "witnessed-hook-process" && hasHarnessWorkerDenials(probe);
 }
 
 /** Read the weaker stage's outcome after verifying the probe and its launcher issuance. */

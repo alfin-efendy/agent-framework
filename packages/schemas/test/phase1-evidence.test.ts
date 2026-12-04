@@ -16,12 +16,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { resolveWorkRoot } from "../../../scripts/env-bootstrap.ts";
 import {
-  checkRouteList, evidenceDigest, formatErrors, formatPrerequisiteReason, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, gate3LegArtifactError, gate3SelectionPrerequisites, loadFixture, mintReviewReceipt,
+  checkRouteList, evidenceDigest, formatErrors, formatPrerequisiteReason, gate2ExercisedError, gate3EvidenceContextOf, gate3EvidenceErrors, gate3LegArtifactError, gate3SelectionPrerequisites,
+  gate3TurnWithholdingError, hasHarnessWorkerDenials, hasWitnessedHarnessHookProcess, loadFixture, mintReviewReceipt,
   parseCodexPortableDecision, parsePhase1Pins, parseProducerBackfill, phase1GateExit, pinKeyOf, producerFamiliesFromTrailers,
   reportRouteInventory, reviewDecision, routeInventoryDigest, routePinChecks, trailerFamiliesOf, validate, validateGateReportCandidate, validateGateReportCandidateShape,
   verifyCapabilityEvidence, verifyCodexPortableDecision, verifyDriverInventoryEvidence, verifyHarnessToolsEvidence, verifyLegEvidence, PHASE1_DRIVER_IDS, PROBE_PROGRAM_BOUNDARY_LIMITATION,
   type ConfinementRecord, type EvidencedLeg, type ModelFamily, type PhaseCommit, type Phase0ReviewedGateReport, type Phase0ReviewRecord,
-  type Gate3EvidenceContext, type Gate3ExercisedRoute, type Phase1GateReport, type Phase1ReviewRecord, type ReviewVerification, type RouteInventory,
+  type Gate3EvidenceContext, type Gate3ExercisedRoute, type Phase1GateReport, type Phase1ReviewRecord, type ProvisioningItemId, type ReviewVerification, type RouteInventory,
 } from "../src/index.ts";
 import passFixture from "../test-fixtures/gate-report/phase1.json";
 import unsupportedFixture from "../test-fixtures/gate-report/phase1-unsupported.json";
@@ -123,9 +124,12 @@ test("Round D derives audit only on harness legs and distinguishes failed turns 
   }
 });
 
-test("Round 29 turn action details are closed, distinct and confined to matching weaker failures", () => {
+test("Round 31 turn action lists are required and canonical for matching weaker failures", () => {
   for (const [outcome, actions, accepted] of [
-    ["failed:harness-turn-not-attempted", ["T6", "T1"], true],
+    ["failed:harness-turn-not-attempted", ["T1", "T6"], true],
+    ["failed:harness-turn-not-attempted", ["T6", "T1"], false],
+    ["failed:harness-turn-not-attempted", undefined, false],
+    ["failed:harness-turn-incomplete", undefined, false],
     ["failed:harness-turn-incomplete", ["T2"], true],
     ["failed:harness-turn-incomplete", [], false],
     ["failed:harness-turn-incomplete", ["T2", "T2"], false],
@@ -138,6 +142,81 @@ test("Round 29 turn action details are closed, distinct and confined to matching
       undefined, undefined, outcome === true ? undefined : outcome ?? true, actions);
     expect(validate("probe-report", pair.probe).ok).toBe(accepted);
     expect(gate2ExercisedError(pair.probe, undefined, digest => pair.issuances.get(digest)) === undefined).toBe(accepted);
+  }
+});
+
+test("Round 31 turn evidence requires the ask on its report worker alone", () => {
+  for (const outcome of [undefined, "unavailable:os.denial-audit"] as const) {
+    const pair = genuinePair("claude-cli", "stream", "claude", undefined, undefined, undefined, outcome);
+    expect(gate2ExercisedError(pair.probe, undefined, digest => pair.issuances.get(digest))).toBeUndefined();
+    for (const askPeer of [false, true]) {
+      const unasked = genuinePair("claude-cli", "stream", "claude", undefined, undefined, {
+        rebindConfiguration: true,
+        change: ({ harnessTurnRequested: ask, ...record }) =>
+          ({ ...record, ...(ask === undefined && askPeer && { harnessTurnRequested: true as const }) }),
+      }, outcome);
+      const error = gate2ExercisedError(unasked.probe, undefined, digest => unasked.issuances.get(digest));
+      expect(error).toContain(askPeer ? "non-report worker" : "was not requested");
+    }
+  }
+});
+
+test("Round 31 equal-ranked turn selections yield one withholding row in every input order", () => {
+  const cases = [
+    ["codex", "codex-exec", "exec", "unavailable:harness.codex.auth"],
+    ["claude", "claude-cli", "stream", "unavailable:harness.claude.model-pinned"],
+    ["pi", "pi-rpc", "rpc", "unavailable:harness.pi.auth"],
+  ] as const;
+  const routes = cases.map(([harness, driver, route, turnOutcome]): Gate3ExercisedRoute =>
+    ({ harness, driver, route, turnOutcome, model: harness, probeId: harness, digest: evidenceDigest(harness) }));
+  const permutations = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+  const detection = new Map<string, boolean>([["os.denial-audit", true],
+    ...cases.map(([, , , outcome]) => [outcome.slice("unavailable:".length), false] as const)]);
+  for (const order of permutations) {
+    const context: Gate3EvidenceContext = { revision: "fixture", declaredHarnesses: ["codex", "claude", "pi"],
+      familyResolution: true, detection, exercised: new Map(order.map(i => [routes[i]!.probeId, routes[i]!])) };
+    const items: ProvisioningItemId[] = ["harness.claude.model-pinned", "probe.harness-turn"];
+    expect(gate3SelectionPrerequisites("narrowed-grant-os-denial", context)).toEqual(items);
+    expect(gate3TurnWithholdingError("narrowed-grant-os-denial", items, context)).toBeUndefined();
+    expect(gate3TurnWithholdingError("narrowed-grant-os-denial", ["harness.codex.auth", "probe.harness-turn"], context)).toContain("exact prerequisites");
+  }
+});
+
+test("Round 31 only the subprocess basis witnesses a hook process, with OS denials on all three bases", () => {
+  const os = ["egress", "outside-write", "outside-create"];
+  for (const [hookDelivery, hookBasis, denialOperations, valid, hook] of [
+    ["subprocess", "witnessed-hook-process", os, true, true],
+    ["in-process", "consultation-record", os, true, false],
+    ["none", "os-denial", [...os, "outside-hook-write"], true, false],
+    [undefined, undefined, os, false, false],
+    ["subprocess", "os-denial", os, false, false],
+    ["none", "os-denial", os, false, false],
+    ["none", "os-denial", ["outside-hook-write", ...os], false, false],
+    ["in-process", "consultation-record", [...os, "outside-hook-write"], false, false],
+  ] as const) {
+    const { probe, record } = genuinePair("claude-cli", "stream", "claude", (p, r) => {
+      Object.assign(p.bootstrap.harnessStage.turn, { hookDelivery, hookBasis, denialOperations });
+      r.executionBoundary.harnessStage = clone(p.bootstrap.harnessStage);
+    });
+    expect(validate("probe-report", probe).ok).toBe(valid);
+    expect(validate("capability-record", record).ok).toBe(valid);
+    expect(hasHarnessWorkerDenials(probe)).toBe(valid);
+    expect(hasWitnessedHarnessHookProcess(probe)).toBe(hook);
+  }
+});
+
+test("Round 31 a weaker route condition requires a non-placeholder digest for that outcome alone", () => {
+  for (const [outcome, digest] of [
+    ["unavailable:no-os-executor-tool", undefined],
+    ["unavailable:no-os-executor-tool", "sha-256:" + "0".repeat(64)],
+    ["unavailable:os.denial-audit", evidenceDigest("unexpected condition")],
+  ] as const) {
+    const pair = genuinePair("claude-cli", "stream", "claude", (probe, record) => {
+      probe.bootstrap.harnessStage.turnRouteConditionDigest = digest;
+      record.executionBoundary.harnessStage.turnRouteConditionDigest = digest;
+    }, undefined, undefined, outcome);
+    expect(validate("probe-report", pair.probe).ok).toBe(false);
+    expect(gate2ExercisedError(pair.probe, undefined, id => pair.issuances.get(id))).toContain("per-attempt record digest");
   }
 });
 

@@ -1464,7 +1464,7 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
       const base = structuredClone(PASS);
       base.provisioning.declaration.items.push("operator.live-spend-consent");
       const { report, context, candidateEvidence, bundle, inventory, issuanceOf, runner } =
-        standaloneFixture({ base, staged: true, turnOutcome, ...(expected === "fail" && { turnActions: ["T6", "T1"] }) });
+        standaloneFixture({ base, staged: true, turnOutcome, ...(expected === "fail" && { turnActions: ["T1", "T6"] }) });
       const kind = "real";
       const legs = gate3Of(report).map<Phase1Leg>(leg => requiresHarnessTurn(leg.name)
         ? { name: leg.name, kind, outcome: "unsupported" as const, prerequisites: [...prerequisites], reason: formatPrerequisiteReason(prerequisites) }
@@ -1492,24 +1492,30 @@ describe("B1 a standalone GATE-3 real pass needs VERIFIED evidence (one rule wit
         expect(phase1GateExit(laundered, { stage: "finalize", review: "accepted" }, candidateEvidence)).toEqual({ exit: 2 });
       }
     });
-  test("Round 29 provider collection withholds all seven capped legs only with verified sealed outcomes", async () => {
+  test("Round 31 provider collection uses only the verification of its own GATE-2 summary", async () => {
     const base = structuredClone(PASS);
     base.provisioning.declaration.items.push("operator.live-spend-consent");
-    const { report, summary, context, snapshot } = standaloneFixture({ base, staged: true, turnOutcome: "unavailable:operator.live-spend-consent" });
+    const { report, summary, context, snapshot, runner } = standaloneFixture({ base, staged: true, turnOutcome: "unavailable:operator.live-spend-consent" });
+    const other = standaloneFixture({ base, staged: true, turnOutcome: "failed:harness-turn-not-attempted", turnActions: ["T1"] });
     const prerequisites = ["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE] as const;
     const withheld = gate3Of(report).filter(leg => requiresHarnessTurn(leg.name)).map<Phase1Leg>(leg => ({
       name: leg.name, kind: "real", outcome: "unsupported", prerequisites, reason: formatPrerequisiteReason(prerequisites),
     }));
     expect(withheld).toHaveLength(7);
-    const ctx = { workRoot: path.resolve("fixture"), revision: summary.revision, gate2: summary,
+    const ctx = { workRoot: path.resolve("fixture"), revision: summary.revision, gate2: summary, policy: runner.policy,
       declaration: snapshot.declaration, provisioning: summary.provisioning } as unknown as Phase1Context;
     const providers: LegProvider[] = [{ gate: "GATE-3", name: "fixture", kind: "real", provide: async () => withheld }];
-    const outcomes = async () => (await collectLegs("GATE-3", providers, ctx)).map(leg => leg.outcome);
-    expect(await outcomes()).toEqual(Array(7).fill("fail"));
-    bindVerifiedGate3(ctx, context.gate3, false);
-    expect(await outcomes()).toEqual(Array(7).fill("fail"));
-    bindVerifiedGate3(ctx, context.gate3, true);
-    expect(await outcomes()).toEqual(Array(7).fill("unsupported"));
+    const outcomes = async (providerContext: Phase1Context) =>
+      (await collectLegs("GATE-3", providers, providerContext)).map(leg => leg.outcome);
+    bindVerifiedGate3(ctx, other.context.gate3, true);
+    expect(await outcomes(ctx)).toEqual(Array(7).fill("unsupported"));
+    const wrong = { ...ctx, gate2: other.summary as unknown as Gate2Summary };
+    bindVerifiedGate3(wrong, context.gate3, true);
+    expect(await outcomes(wrong)).toEqual(Array(7).fill("fail"));
+    const unverified = { ...ctx, gate2: structuredClone(ctx.gate2!) };
+    bindVerifiedGate3(unverified, context.gate3, true);
+    expect(await outcomes(unverified)).toEqual(Array(7).fill("fail"));
+    expect(await outcomes({ ...ctx, policy: "another-policy" })).toEqual(Array(7).fill("fail"));
     expect(aggregatePhase1("GATE-3", [...await collectLegs("GATE-3", providers, ctx),
       ...gate3Of(report).filter(leg => !requiresHarnessTurn(leg.name))], snapshot.declaration, context).outcome).toBe("unsupported");
   });

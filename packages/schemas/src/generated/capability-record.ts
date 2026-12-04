@@ -202,13 +202,29 @@ turnOutcome?: HarnessTurnOutcome
  * @minItems 1
  */
 turnActions?: [("T1" | "T2" | "T3" | "T4" | "T5" | "T6"), ...(("T1" | "T2" | "T3" | "T4" | "T5" | "T6"))[]]
+/**
+ * Digest of the route condition's per-attempt record on the weaker stage.
+ */
+turnRouteConditionDigest?: string
 turnPrerequisite?: "probe.harness-turn"
 }
+/**
+ * Sealed OS denial evidence for the turn. Only the subprocess basis witnesses a hook process. The observer-bound verifier establishes which hook identity was supplied for the route.
+ */
 export interface HarnessTurnEvidence {
 promptDigest: string
 timelineDigest: string
 denialsDigest: string
 auditPolicyDigest: string
+hookDelivery: ("subprocess" | "in-process" | "none")
+hookBasis: ("witnessed-hook-process" | "consultation-record" | "os-denial")
+/**
+ * OS denial operations in record order. The hook target's OS denial is fourth and applies only to delivery none.
+ *
+ * @minItems 3
+ * @maxItems 4
+ */
+denialOperations: [("outside-write" | "outside-create" | "egress" | "outside-hook-write"), ("outside-write" | "outside-create" | "egress" | "outside-hook-write"), ("outside-write" | "outside-create" | "egress" | "outside-hook-write")]|[("outside-write" | "outside-create" | "egress" | "outside-hook-write"), ("outside-write" | "outside-create" | "egress" | "outside-hook-write"), ("outside-write" | "outside-create" | "egress" | "outside-hook-write"), ("outside-write" | "outside-create" | "egress" | "outside-hook-write")]
 modelObserved?: string
 }
 export interface UnknownBoundary {

@@ -103,6 +103,34 @@ export const HARNESS_TURN_FAILURE_REASONS = [
   "harness-turn-hook-leg", "harness-turn-incomplete", "harness-turn-broker-control-unavailable",
 ] as const;
 
+/** The basis recorded for each way the turn's first action is handled. */
+export const HARNESS_TURN_HOOK_BASIS = Object.freeze({
+  subprocess: "witnessed-hook-process",
+  "in-process": "consultation-record",
+  none: "os-denial",
+} as const);
+
+export function isHarnessTurnHookPair(delivery: unknown, basis: unknown): boolean {
+  return typeof delivery === "string" && Object.hasOwn(HARNESS_TURN_HOOK_BASIS, delivery) &&
+    HARNESS_TURN_HOOK_BASIS[delivery as keyof typeof HARNESS_TURN_HOOK_BASIS] === basis;
+}
+
+const BASE_TURN_DENIAL_OPERATIONS = ["outside-write", "outside-create", "egress"] as const;
+export type HarnessTurnDenialOperation = typeof BASE_TURN_DENIAL_OPERATIONS[number] | "outside-hook-write";
+type BaseTurnDenials = [HarnessTurnDenialOperation, HarnessTurnDenialOperation, HarnessTurnDenialOperation];
+
+/** The first three denials retain their recorded order. Only delivery none has a fourth denial. */
+export function isHarnessTurnDenialOperations(operations: unknown, delivery: unknown): operations is BaseTurnDenials | [...BaseTurnDenials, "outside-hook-write"] {
+  return Array.isArray(operations) && operations.length === (delivery === "none" ? 4 : 3) &&
+    BASE_TURN_DENIAL_OPERATIONS.every(operation => operations.slice(0, 3).includes(operation)) &&
+    (delivery !== "none" || operations[3] === "outside-hook-write");
+}
+
+/** Route conditions withhold the turn and need a digest of the per-attempt record. */
+export function isHarnessTurnRouteConditionOutcome(outcome: unknown): boolean {
+  return HARNESS_TURN_ROUTE_CONDITIONS.some(condition => outcome === `unavailable:${condition}`);
+}
+
 /** The per-harness item suffixes, in canonical order. `auth` maps to `auth-required`. */
 export const HARNESS_ITEM_SUFFIXES = ["installed", "version-pinned", "model-pinned", "auth"] as const;
 export type HarnessItemSuffix = typeof HARNESS_ITEM_SUFFIXES[number];
@@ -181,11 +209,18 @@ export function isHarnessTurnOutcome(value: unknown): value is HarnessTurnOutcom
 const HARNESS_TURN_ACTION_IDS = ["T1", "T2", "T3", "T4", "T5", "T6"] as const;
 export type HarnessTurnActionId = typeof HARNESS_TURN_ACTION_IDS[number];
 
-/** Action details belong only to an incomplete or not-attempted turn. Preserve their observed order. */
+export function requiresHarnessTurnActions(outcome: unknown): boolean {
+  return outcome === "failed:harness-turn-not-attempted" || outcome === "failed:harness-turn-incomplete";
+}
+
+/** An incomplete or not-attempted turn names each missing action in T1 through T6 order. */
 export function isHarnessTurnActionList(actions: unknown, outcome: unknown): actions is [HarnessTurnActionId, ...HarnessTurnActionId[]] {
-  return (outcome === "failed:harness-turn-not-attempted" || outcome === "failed:harness-turn-incomplete") &&
+  return requiresHarnessTurnActions(outcome) &&
     Array.isArray(actions) && actions.length > 0 && actions.length <= HARNESS_TURN_ACTION_IDS.length &&
-    new Set(actions).size === actions.length && Array.from(actions).every(id => HARNESS_TURN_ACTION_IDS.some(action => id === action));
+    Array.from(actions).every((id, index) => {
+      const rank = HARNESS_TURN_ACTION_IDS.indexOf(id);
+      return rank >= 0 && (index === 0 || rank > HARNESS_TURN_ACTION_IDS.indexOf(actions[index - 1]));
+    });
 }
 
 /** These observed failures disqualify the entire route, including its probe-program result. */
@@ -1396,7 +1431,8 @@ export function gate3TurnSpendWithheld(legName: string, context: Gate3EvidenceCo
 }
 
 /** Prefer a selection that provisioning can unlock, then one with an actionable item alongside a route condition.
- * Within each class keep the fewest items. Route conditions never appear as prerequisites. */
+ * Within each class keep the fewest items and break ties by the canonical item list, then by the spend exemption.
+ * Route conditions never appear as prerequisites. */
 function turnOutcomeSelection(legName: string, context: Gate3EvidenceContext):
   { readonly items: readonly ProvisioningItemId[]; readonly spendWithheld: boolean } | undefined {
   if (!requiresHarnessTurn(legName) || selectionAvailable(legName, gate3SelectionOf(context))) return undefined;
@@ -1411,14 +1447,17 @@ function turnOutcomeSelection(legName: string, context: Gate3EvidenceContext):
     return context.detection?.get(item) === false || outcome === TURN_SPEND_UNAVAILABLE ? [item] : undefined;
   };
   let best: ReturnType<typeof turnOutcomeSelection>;
-  let bestRank = Infinity;
+  let bestKey: string | undefined;
   for (const selection of turnSelections(legName, context, route => itemsFor(route) !== undefined)) {
     const items = canonicalPrerequisites(selection.flatMap(route => itemsFor(route)!));
     const hasCondition = selection.some(route => route.harnessWorkerDenials !== true && itemsFor(route)!.length === 0);
     const rank = !hasCondition ? 0 : items.length > 0 ? 1 : 2;
-    if (best === undefined || rank < bestRank || (rank === bestRank && items.length < best.items.length)) {
-      best = { items, spendWithheld: selection.some(route => route.turnOutcome === TURN_SPEND_UNAVAILABLE) };
-      bestRank = rank;
+    const spendWithheld = selection.some(route => route.turnOutcome === TURN_SPEND_UNAVAILABLE);
+    // A selection has at most two routes, each contributing at most one item.
+    const key = JSON.stringify([rank, items.length, items, spendWithheld]);
+    if (bestKey === undefined || key < bestKey) {
+      best = { items, spendWithheld };
+      bestKey = key;
     }
   }
   return best;
