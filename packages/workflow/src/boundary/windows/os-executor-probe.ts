@@ -33,6 +33,7 @@ import type { OsExecutorProbe, PermissionTrial, PermissionTrialHook } from "../.
 import { controlObservationOfTrusted, EGRESS_POLICY_DENIAL_CODE, EXECUTOR_DENIAL_CODES, type TrustedBootstrapObservation,
   type TrustedStageObservation } from "../bootstrap-probe.ts";
 import type { EstablishedConfinement, OsBoundaryLauncher } from "../os-launcher.ts";
+import { harnessTurnOf } from "../route-exercise.ts";
 
 /** The launcher's accessor and durable-read contract, as the probe captured it at construction. */
 type LauncherAccessors = Pick<OsBoundaryLauncher, "issuanceOf" | "readIssuance" | "readControlObservation">;
@@ -78,8 +79,14 @@ function sealedObservation(launcher: LauncherAccessors, confinement: Established
     throw new Error("The worker's bootstrap observation is not the one the launcher sealed");
   }
   // The verdicts recomputed from the observation itself must be the sealed ones (this also
-  // refuses an unsound observation, so a leak can never be read back as a denial).
-  if (!isDeepStrictEqual(controlObservationOfTrusted(trusted, confinement.spawn).controls, controlObservation.controls)) {
+  // refuses an unsound observation, so a leak can never be read back as a denial). A witnessed harness turn is recomputed
+  // through the turn-aware derivation with the registry's own turn for the worker's route — the derivation the launcher sealed
+  // it with (`controlObservationOfHarnessTurn`): the turn's strict checks run again and the recomputed control verdicts must
+  // equal the sealed ones. A turn record on a route the registry has no turn for is refused.
+  const isTurn = (trusted.stages.harness.harness as { readonly kind?: unknown } | undefined)?.kind === "harness-turn";
+  const turn = isTurn ? harnessTurnOf(confinement.spawn.route, confinement.spawn.executable) : undefined;
+  if (isTurn && !turn) throw new Error("The worker's bootstrap observation is a harness turn the registry has no turn for");
+  if (!isDeepStrictEqual(controlObservationOfTrusted(trusted, confinement.spawn, turn ? { turn } : undefined).controls, controlObservation.controls)) {
     throw new Error("The worker's bootstrap observation disagrees with its sealed control verdicts");
   }
   return trusted;

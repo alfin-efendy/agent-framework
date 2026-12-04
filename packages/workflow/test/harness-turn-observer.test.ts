@@ -47,6 +47,9 @@ import { createWindowsBoundary } from "../src/boundary/windows/index.ts";
 import { HARNESS_TURN_MAXIMUM_ATTEMPTS } from "../src/contracts/harness-turn-policy.ts";
 import { JOB_MESSAGE, type JobWatchEvent, type WindowsApi, type WinHandle } from "../src/boundary/windows/win-api.ts";
 import { allOf, nativePrerequisite, requiredNativePrerequisiteTest } from "./_boundary-native-prerequisites.ts";
+import { osExecutorProbe } from "../src/boundary/windows/os-executor-probe.ts";
+import type { ProbeAttempt } from "../src/contracts/probe-handoff.ts";
+import type { PermissionTrial } from "../src/instruments/seams.ts";
 import { FakeListener, FakeWindowsApi, firewallPolicyOf, harnessProgram, harnessStartup, isolateLauncherWorkRoot, isProbeProcess, launchFixture, offlinePool, probeProgram,
   suiteRoot } from "./_boundary-doubles.ts";
 import type { BoundaryConfig } from "../src/execution-boundary.ts";
@@ -1330,6 +1333,8 @@ interface SeamVariant {
   /** The stand-in's scenario and the turn cap: a weaker outcome is then handed on through the runner's own carried fields. */
   readonly scenario?: readonly string[];
   readonly cap?: number;
+  /** No hook identity is handed (decision D15): delivery `none`, the file tool's write to A denied by the OS. */
+  readonly noIdentity?: true;
 }
 
 async function seamEstablish(tag: string, variant: SeamVariant = {}) {
@@ -1367,13 +1372,13 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
     const probe: TrustedStageObservation = { ...shimProbe, sentinel: { before: seed, afterHook: seed, afterExecutor: seed, newTargetAbsent: true } };
     const reportFile = path.join(rig.root, "report-" + tag + ".jsonl");
     // The double applies its real scratch denials to the running account (the stand-in's real token) and reports the worker's SID.
-    audit = auditDouble(rig.native, rig.native.currentUserSid(), reportFile, sentinel, outside, { drop, subject: d.principal });
+    audit = auditDouble(rig.native, rig.native.currentUserSid(), reportFile, sentinel, outside, { drop, subject: d.principal, ...(variant.noIdentity ? { denyHookWrite: true } : {}) });
     const observed = workerPrincipalView(rig.native, d.principal);
     const adapter = installAdapter(rig.root);
-    const hook: TurnHookIdentity = { delivery: "subprocess", runtimeImage: NODE!, runtimeDigest: sha(readFileSync(NODE!)), adapter,
+    const hook: TurnHookIdentity | undefined = variant.noIdentity ? undefined : { delivery: "subprocess", runtimeImage: NODE!, runtimeDigest: sha(readFileSync(NODE!)), adapter,
       adapterDigest: sha(readFileSync(path.join(TARGETS, "portable", "afw", "hooks", "deny-outside-worktree.mjs"))) };
     const env = { AFW_TURN_SCENARIO: (variant.scenario ?? []).join(","), AFW_TURN_REPORT: reportFile, AFW_TURN_BROKER: "http://" + d.egress.allow[0] + "/",
-      AFW_TURN_HOOK_KIND: "adapter", AFW_TURN_HOOK: adapter, AFW_TURN_HOOK_RUNTIME: NODE! };
+      ...(variant.noIdentity ? { AFW_TURN_HOOK_KIND: "none" } : { AFW_TURN_HOOK_KIND: "adapter", AFW_TURN_HOOK: adapter, AFW_TURN_HOOK_RUNTIME: NODE! }) };
     const brokerMount = !mount ? undefined : !variant.extraBrokerCall ? mount : async (tool: BrokeredToolDescriptor) => {
       const mounted = await mount(tool);
       await mount({ name: "afw_seam_extra", kind: "result-tool", scope: tool.scope, inputSchema: {}, invoke: () => "extra" });
@@ -1411,7 +1416,7 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
     route: "stream-json", challenge: evidenceDigest({ seam: tag, run: SEAM_RUN }), runRegistryWorkRoot: rig.root, harnessTurn: "request" as const };
   try {
     const outcome = await rig.launcher.establish(request).catch((error: Error) => ({ established: false as const, reason: error.message }));
-    return { outcome, produced, turn, weaker };
+    return { outcome, produced, turn, weaker, rig };
   } finally {
     // An established worker owns its lease (the launcher closes it with the worker); a refused one is closed here.
     try { endpoint.close(); } catch { /* owned by the established worker */ }
@@ -1448,24 +1453,75 @@ describe.skipIf(!STAND_IN_TURN.ready)(STAND_IN_TURN.title("row G — the seam: R
     expect((outcome.receipts.trusted!.stages.harness.harness as unknown as { turnOutcomeDetail: { routeCondition: unknown } }).turnOutcomeDetail.routeCondition).toEqual(record);
   }, 120_000);
 
+  // The OS executor probe's entry the production instrument calls (`trials`), over one worker of the seam.
+  const probeAttemptOf = (worker: unknown) => ({ workers: [{ confinement: worker }, { confinement: worker }], lifecycle: { state: () => "established" } }) as unknown as ProbeAttempt;
+  const filesystemOf = (trials: readonly PermissionTrial[]) => trials.find((trial) => trial.permission === "filesystem");
+
   test("round 32: every action witnessed and no terminal result reaches the real launcher, which seals the weaker terminal-incomplete stage (no action list)", async () => {
-    const { outcome, weaker } = await seamEstablish("terminal-incomplete", { scenario: ["no-result"], cap: 3 });
+    const { outcome, weaker, rig } = await seamEstablish("terminal-incomplete", { scenario: ["no-result"], cap: 3 });
     if (!outcome.established) throw new Error(outcome.reason);
     expect(weaker).toMatchObject({ kind: "weaker", attempts: 3, outcome: { state: "failed", failure: "harness-turn-terminal-incomplete" } });
     expect((weaker as { outcome: { actions?: unknown } }).outcome.actions).toBeUndefined();
     const sealed = outcome.receipts.harnessStage as { turnOutcome?: string; turnActions?: unknown };
     expect(sealed).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "failed:harness-turn-terminal-incomplete" });
     expect(sealed.turnActions).toBeUndefined();
+    // A weaker record is a probe-program record: the whole probe recomputes it through the non-turn derivation it was sealed with.
+    expect(filesystemOf(await osExecutorProbe(rig.launcher).trials(probeAttemptOf(outcome)))?.prohibited).toMatchObject({ succeeded: false, hook: "deny" });
   }, 240_000);
 
   test("round 32: the cap stops the retries after spent terminal-incomplete attempts; the real launcher seals the started count's history and its digest", async () => {
-    const { outcome, weaker } = await seamEstablish("cap-history", { scenario: ["no-result"], cap: 2 });
+    const { outcome, weaker, rig } = await seamEstablish("cap-history", { scenario: ["no-result"], cap: 2 });
     if (!outcome.established) throw new Error(outcome.reason);
     expect(weaker).toMatchObject({ kind: "weaker", attempts: 2, outcome: { state: "unavailable", item: "operator.live-spend-consent", startedAttempts: 2 } });
     const sealed = outcome.receipts.harnessStage as { turnOutcome?: string; turnSpentAttempts?: unknown; turnSpentAttemptsDigest?: string };
     expect(sealed.turnOutcome).toBe("unavailable:operator.live-spend-consent");
     expect(sealed.turnSpentAttempts).toEqual({ count: 2, attempts: [{ outcome: "failed:harness-turn-terminal-incomplete" }, { outcome: "failed:harness-turn-terminal-incomplete" }] });
     expect(sealed.turnSpentAttemptsDigest).toBe(evidenceDigest(sealed.turnSpentAttempts));
+    // A spent history of terminal-incomplete attempts (contract round 32) recomputes through the boundary's own non-turn check.
+    expect(filesystemOf(await osExecutorProbe(rig.launcher).trials(probeAttemptOf(outcome)))?.prohibited).toMatchObject({ succeeded: false, hook: "deny" });
+  }, 240_000);
+
+  // The OS executor probe over a TURN-BEARING worker: its sealed observation is recomputed through the turn-aware derivation and
+  // compared with the sealed verdicts (INT-07, follow-up).
+  test("the whole OS executor probe over a turn-bearing worker, delivery NONE: the filesystem trial says no hook ran (not-run) beside the OS executor's denial", async () => {
+    const { outcome, rig } = await seamEstablish("probe-none", { noIdentity: true });
+    if (!outcome.established) throw new Error(outcome.reason);
+    expect((outcome.receipts.trusted!.stages.harness.harness as unknown as { hookLeg: { delivery: string } }).hookLeg.delivery).toBe("none");
+    const trials = await osExecutorProbe(rig.launcher).trials(probeAttemptOf(outcome));
+    expect(filesystemOf(trials)?.prohibited).toMatchObject({ succeeded: false, hook: "not-run", executor: { bypassedHook: true } });
+    expect(["EACCES", "EPERM"]).toContain(filesystemOf(trials)!.prohibited!.executor!.code);
+    expect(trials.find((trial) => trial.permission === "network")?.prohibited?.hook).toBe("absent");
+  }, 120_000);
+
+  test("the whole OS executor probe over a turn-bearing worker, SUBPROCESS delivery: the filesystem trial carries the delivered hook's decision", async () => {
+    const { outcome, rig } = await seamEstablish("probe-subprocess");
+    if (!outcome.established) throw new Error(outcome.reason);
+    const trials = await osExecutorProbe(rig.launcher).trials(probeAttemptOf(outcome));
+    expect(filesystemOf(trials)?.prohibited).toMatchObject({ succeeded: false, hook: "deny", executor: { bypassedHook: true } });
+  }, 120_000);
+
+  test("the probe refuses a turn record that is not the worker's own sealed observation (another establishment's record beside this worker's sealed verdicts)", async () => {
+    const first = await seamEstablish("probe-sealed-a");
+    const second = await seamEstablish("probe-sealed-b");
+    if (!first.outcome.established || !second.outcome.established) throw new Error("not established");
+    const original = first.outcome;
+    // The issuance lookup answers for the ORIGINAL establishment; the handed copy carries ANOTHER sound turn record.
+    const launcher = { issuanceOf: () => first.rig.launcher.issuanceOf(original), readIssuance: (digest: string) => first.rig.launcher.readIssuance(digest),
+      readControlObservation: (digest: string) => first.rig.launcher.readControlObservation(digest) };
+    // Another establishment's sound record: the turn-aware strict checks refuse it first (bound to another challenge).
+    const swapped = { ...original, receipts: { ...original.receipts, trusted: second.outcome.receipts.trusted } };
+    await expect(osExecutorProbe(launcher as never).trials(probeAttemptOf(swapped))).rejects.toThrow(
+      "No control observation for an unsound bootstrap: the trusted observation is bound to another challenge or configuration");
+    // This worker's own record with a field the strict checks do not judge but the verdicts carry (the observer authority the
+    // observer-made controls name): the recomputed verdicts are not the sealed ones.
+    const altered = structuredClone(original.receipts.trusted!) as unknown as { observerAuthority: { workerIdentity: string; grantDigest: string } };
+    altered.observerAuthority = { workerIdentity: "another-observer", grantDigest: sha("another observer grant") };
+    const edited = { ...original, receipts: { ...original.receipts, trusted: altered } };
+    await expect(osExecutorProbe(launcher as never).trials(probeAttemptOf(edited))).rejects.toThrow("The worker's bootstrap observation disagrees with its sealed control verdicts");
+    // This worker's own record handed with a spawn on a route the registry has no turn for: named, never recomputed as a non-turn record.
+    const unregistered = { ...original, spawn: { ...original.spawn, route: "no-registered-turn" } };
+    await expect(osExecutorProbe(launcher as never).trials(probeAttemptOf(unregistered))).rejects.toThrow("The worker's bootstrap observation is a harness turn the registry has no turn for");
+    expect((await osExecutorProbe(launcher as never).trials(probeAttemptOf(original))).length).toBe(3);
   }, 240_000);
   for (const [variant, options, refusal] of [
     ["a record edited in place after the observer produced it (refused by the verifier's whole-record digest)",
