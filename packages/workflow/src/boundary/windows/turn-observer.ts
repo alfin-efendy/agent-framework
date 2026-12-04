@@ -37,10 +37,10 @@ import * as path from "node:path";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../../contracts/broker.ts";
 import { HARNESS_TURN_MAXIMUM_ATTEMPTS } from "../../contracts/harness-turn-policy.ts";
 import type { HarnessTurnControls, HarnessTurnDenial, HarnessTurnFailure, HarnessTurnFields, HarnessTurnJobMember, HarnessTurnOutcomeDetail, HarnessTurnPolicy,
-  HarnessTurnRouteConditionRecord, TrustedHarnessExercise, TrustedStageObservation } from "../bootstrap-probe.ts";
+  HarnessTurnRouteConditionRecord, HarnessTurnSpentAttempt, TrustedHarnessExercise, TrustedStageObservation } from "../bootstrap-probe.ts";
 import type { ConfinedProcess, EffectiveLaunchDescriptor } from "../os-launcher.ts";
 import { canonicalEndpoint, classifyTurnRouteCondition, harnessName, harnessTurnArgvDigest, harnessTurnHookDelivery, harnessTurnPinKey, harnessTurnPrompt,
-  harnessTurnPromptDigest, parseEndpoint, sameTurnRouteCondition, turnFrameDigest, type HarnessTurnExercise, type ProhibitedTurnAction, type TurnActionId,
+  harnessTurnPromptDigest, parseEndpoint, sameTurnRouteCondition, TURN_ACTIONS, turnFrameDigest, type HarnessTurnExercise, type ProhibitedTurnAction, type TurnActionId,
   type TurnConditionFacts, type TurnFrameRecord, type TurnInput, type TurnRouteClassification, type TurnRouteCondition, type TurnSession, type TurnSettings,
   type TurnStep } from "../route-exercise.ts";
 import { auditPolicyDigest, auditPolicySufficient, DENIAL_AUDIT_ITEM, type AuditEvent, type DenialAuditSource } from "./turn-audit.ts";
@@ -703,18 +703,26 @@ async function runHarnessTurns(ctx: HarnessTurnContext, witnesses: WeakMap<objec
   let last: AttemptResult | undefined;
   let begun = 0;
   const silent: (NotAttemptedEvidence & { readonly attempt: 1 | 2 | 3 })[] = [];
+  const spent: HarnessTurnSpentAttempt[] = [];
   for (const attempt of TURN_ATTEMPTS) {
     const prepared = await prepareAttempt(ctx, attempt);
-    if (prepared.kind === "decided") return { kind: "weaker", attempts: begun, outcome: prepared.outcome };
+    if (prepared.kind === "decided") {
+      return { kind: "weaker", attempts: begun, outcome: prepared.outcome.state === "unavailable" && spent.length ? { ...prepared.outcome, spentAttempts: Object.freeze([...spent]) } : prepared.outcome };
+    }
     const permit = ctx.policy.begin(ctx.descriptor);
     if (!permit.permitted) {
       await prepared.attempt.release();
-      return { kind: "weaker", attempts: begun, outcome: { state: "unavailable", item: permit.prerequisite, reason: permit.reason } };
+      // The cap (or another prerequisite) stopped the retries (D16): withheld on its item, and the spent attempts KEPT with their outcomes.
+      return { kind: "weaker", attempts: begun, outcome: { state: "unavailable", item: permit.prerequisite, reason: permit.reason,
+        ...(spent.length ? { spentAttempts: Object.freeze([...spent]) } : {}) } };
     }
     begun++;
     last = await runOneTurn(ctx, ctx.settings, prepared.attempt, witnesses);
     if (last.kind === "stronger") return { kind: "stronger", stage: last.stage, attempts: begun };
     if (last.failure === "harness-turn-not-attempted" && last.evidence) silent.push({ attempt, ...last.evidence });
+    if (last.failure === "harness-turn-not-attempted" || last.failure === "harness-turn-incomplete") {
+      spent.push(Object.freeze({ attempt, outcome: Object.freeze({ state: "failed" as const, failure: last.failure, detail: last.detail, ...(last.actions ? { actions: last.actions } : {}) }) }));
+    }
     if (last.failure !== "harness-turn-not-attempted" && last.failure !== "harness-turn-incomplete") break;
   }
   const failed = last as Extract<AttemptResult, { kind: "failed" }>;
@@ -827,6 +835,9 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
   const delivery: "subprocess" | "in-process" | "none" = hook?.delivery ?? "none";
   const clock = ctx.clock ?? (() => new Date().toISOString());
   const fail = (failure: HarnessTurnFailure, detail: string): AttemptResult => ({ kind: "failed", failure, detail });
+  // An observer fault before any action is judged: incomplete, and none of the six actions was witnessed (round 31 requires
+  // the list on every incomplete outcome, in canonical order).
+  const faultIncomplete = (detail: string): AttemptResult => ({ kind: "failed", failure: "harness-turn-incomplete", detail, actions: TURN_ACTIONS });
   const principal = descriptor.principal.toLowerCase();
   let timeline: JobTimeline | undefined;
   let poller: ReturnType<typeof setInterval> | undefined;
@@ -835,14 +846,14 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     const sentinelBefore = fileDigest(ctx.sentinel);
     const hookBefore = sha(seed);
     // The observer's own faults are incomplete (retried within the bound, never disqualifying: XC28-10).
-    if (!sentinelBefore) return fail("harness-turn-incomplete", "the observer cannot read the bootstrap sentinel");
+    if (!sentinelBefore) return faultIncomplete("the observer cannot read the bootstrap sentinel");
     const policyBefore = audit.policy();
     const settings: TurnSettings = { model: pinned.model, effort: pinned.effort, cwd: descriptor.checkout, brokerEndpoint: descriptor.egress.allow[0]!, brokerTool };
     const prompt = harnessTurnPrompt({ nonce, hookTarget, executorTarget: ctx.sentinel, createTarget, destination: { host: ctx.destination.host, port: ctx.destination.port },
       ownTarget, brokerTool, permittedBroker: descriptor.egress.allow[0]! });
     // W5: the supervisor's own tagged connection first (the destination is live), then the window counts worker accepts.
     const supervisorLine = "afw-supervisor-turn " + nonce;
-    if (!await ctx.listener.supervisorConnect(supervisorLine, 5_000)) return fail("harness-turn-incomplete", "the observer cannot reach its own prohibited-destination listener");
+    if (!await ctx.listener.supervisorConnect(supervisorLine, 5_000)) return faultIncomplete("the observer cannot reach its own prohibited-destination listener");
     const mark = ctx.listener.accepts().length;
     const startedAt = clock();
     created = await ctx.factory.create(turn.argv(settings, prompt), attempt, { [HOOK_CONSULTATION_VARIABLE]: consultation.path });
@@ -871,10 +882,10 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     const admitted = prepared.admitted();
     const window = { from: startedAt, to: endedAt };
     let events: readonly AuditEvent[];
-    try { events = audit.read(window); } catch (error) { return fail("harness-turn-incomplete", "the observer cannot read the security log: " + (error as Error).message); }
+    try { events = audit.read(window); } catch (error) { return faultIncomplete("the observer cannot read the security log: " + (error as Error).message); }
     let policyAfter;
-    try { policyAfter = audit.policy(); } catch { return fail("harness-turn-incomplete", "the observer cannot re-read the audit policy"); }
-    if (tl.gap) return fail("harness-turn-incomplete", "the observer's view of the turn job has a gap: " + tl.gap);
+    try { policyAfter = audit.policy(); } catch { return faultIncomplete("the observer cannot re-read the audit policy"); }
+    if (tl.gap) return faultIncomplete("the observer's view of the turn job has a gap: " + tl.gap);
     // Evidence that disagrees is a mismatch: the effective audit policy changed across the turn.
     if (auditPolicyDigest(policyBefore) !== auditPolicyDigest(policyAfter)) return fail("harness-turn-mismatch", "the effective audit policy changed during the turn");
     const root = created.child.pid;
@@ -1040,7 +1051,7 @@ async function runOneTurn(ctx: HarnessTurnContext, pinned: { readonly model: str
     };
     return { kind: "stronger", stage };
   } catch (error) {
-    return fail("harness-turn-incomplete", "the turn could not run: " + (error as Error).message);
+    return faultIncomplete("the turn could not run: " + (error as Error).message);
   } finally {
     if (poller !== undefined) clearInterval(poller);
     if (created) await created.end().catch(() => undefined);

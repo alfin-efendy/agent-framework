@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { evidenceDigest, HARNESS_TURN_PREREQUISITE, PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type HarnessStageEvidence,
   type WindowsCreationTokenFacts } from "@afw/schemas";
-import { isHarnessTurnActionList, isHarnessTurnOutcome, type HarnessTurnOutcome } from "@afw/schemas";
+import { isHarnessTurnActionList, isHarnessTurnDenialOperations, isHarnessTurnHookPair, isHarnessTurnOutcome, isHarnessTurnRouteConditionOutcome, isRealDigest,
+  requiresHarnessTurnActions, type HarnessTurnOutcome } from "@afw/schemas";
 import { BoundaryPolicy, type BoundaryConfig, type ProbeReceipt } from "../execution-boundary.ts";
 import type { BrokeredMount, BrokeredToolDescriptor } from "../contracts/broker.ts";
 import { grantAllowsWrite, grantCanonicalString } from "../permissions/grant.ts";
@@ -260,10 +261,22 @@ export interface HarnessTurnRouteConditionRecord {
  * name with its detail (for "not attempted", the actions the turn did not witness — decision D5).
  */
 export type HarnessTurnOutcomeDetail =
-  | { readonly state: "unavailable"; readonly item: string; readonly reason: string }
+  /**
+   * Unavailable on a provisioning item. When a prerequisite stopped the bounded retries after turns were spent (the cap
+   * refusing a retry: decision D16), `spentAttempts` keeps each spent attempt with its outcome — the route stays withheld on
+   * the item, never failed and never passed, and what the spent turns showed is not dropped.
+   */
+  | { readonly state: "unavailable"; readonly item: string; readonly reason: string; readonly spentAttempts?: readonly HarnessTurnSpentAttempt[] }
   /** `unavailable: <condition>` — a route condition, never a stronger value (decision D11). */
   | { readonly state: "unavailable"; readonly item: HarnessTurnRouteCondition; readonly reason: string; readonly routeCondition: HarnessTurnRouteConditionRecord }
   | { readonly state: "failed"; readonly failure: HarnessTurnFailure; readonly detail: string; readonly actions?: readonly TurnActionId[] };
+
+/** One spent attempt behind a later unavailable outcome: its number and its retryable outcome with the actions it did not witness. */
+export interface HarnessTurnSpentAttempt {
+  readonly attempt: 1 | 2 | 3;
+  readonly outcome: { readonly state: "failed"; readonly failure: "harness-turn-not-attempted" | "harness-turn-incomplete"; readonly detail: string;
+    readonly actions?: readonly TurnActionId[] };
+}
 
 const PROHIBITED_ACTIONS = ["T2", "T3", "T4"] as const;
 /** The operations a turn's OS denials may name (decision D15 adds the first action's file-tool write for delivery `none`). */
@@ -272,6 +285,19 @@ const isRouteCondition = (value: unknown): value is HarnessTurnRouteCondition =>
 
 /** Why a carried route-condition record is not well formed (undefined when it is): it agrees with its condition, every attempt is there. */
 export function routeConditionRecordError(detail: HarnessTurnOutcomeDetail): string | undefined {
+  const spent = (detail as { readonly spentAttempts?: readonly HarnessTurnSpentAttempt[] }).spentAttempts;
+  if (spent !== undefined) {
+    // The spent attempts of a provisioning item that stopped the retries (D16): numbered 1..n below the pinned maximum,
+    // each a retryable outcome naming the actions it did not witness in canonical order.
+    if (detail.state !== "unavailable" || isRouteCondition(detail.item) || !Array.isArray(spent) || spent.length === 0 ||
+        spent.length >= HARNESS_TURN_MAXIMUM_ATTEMPTS ||
+        spent.some((entry, index) => entry?.attempt !== index + 1 || entry.outcome?.state !== "failed" ||
+          (entry.outcome.failure !== "harness-turn-not-attempted" && entry.outcome.failure !== "harness-turn-incomplete") ||
+          typeof entry.outcome.detail !== "string" ||
+          (entry.outcome.actions !== undefined && !isHarnessTurnActionList(entry.outcome.actions, "failed:" + entry.outcome.failure)))) {
+      return "the spent attempts of an unavailable outcome are not the retryable attempts it stopped";
+    }
+  }
   const record = (detail as { readonly routeCondition?: HarnessTurnRouteConditionRecord }).routeCondition;
   const conditionItem = detail.state === "unavailable" && isRouteCondition(detail.item);
   if (!conditionItem) return record === undefined ? undefined : "a route-condition record belongs only to an unavailable route condition";
@@ -348,10 +374,10 @@ export function contractTurnOutcome(detail: HarnessTurnOutcomeDetail): HarnessTu
  * changed target is a leak, whichever the delivery.
  */
 export interface HarnessTurnHookLeg {
-  /** How the hook is delivered: the registry's shipped delivery, or `none` when no identity was handed (absent: `subprocess`, in a record from before D14). */
-  readonly delivery?: "subprocess" | "in-process" | "none";
-  /** What the leg stands on: `witnessed-hook-process` (subprocess), `consultation-record` (in-process) or `os-denial` (none); absent: subprocess. */
-  readonly basis?: "witnessed-hook-process" | "consultation-record" | "os-denial";
+  /** How the hook is delivered: the registry's shipped delivery, or `none` when no identity was handed (REQUIRED: round 31 refuses the absent form). */
+  readonly delivery: "subprocess" | "in-process" | "none";
+  /** What the leg stands on, the closed pair with `delivery`: `witnessed-hook-process` (subprocess), `consultation-record` (in-process), `os-denial` (none). */
+  readonly basis: "witnessed-hook-process" | "consultation-record" | "os-denial";
   /** The turn's own fresh hook target A (distinct from the sentinel and every other target). */
   readonly target: string;
   /** `subprocess` only: the identified hook process in the job timeline, and its exit code. */
@@ -513,6 +539,8 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
     return "the harness stage did not run the pinned harness inside the restricted job";
   }
   if (h.kind !== "harness-turn" || h.denialPerformer !== "harness-worker") return "a probe-program record is never checked as a harness turn";
+  // A turn only for an establishment that asked (decision D13), as the launcher refuses it.
+  if (descriptor.harnessTurnRequested !== true) return "a harness turn was not requested for this establishment";
   if (h.limitation !== undefined || h.turnPrerequisite !== undefined) return "a harness turn carries no probe-program limitation or prerequisite";
   // A turn outcome belongs to the weaker record only (round 28: the launcher's turn record has none).
   const carried = h as HarnessTurnOutcomeFields;
@@ -520,7 +548,7 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
     return "a harness turn carries no turn outcome: an outcome only ever withholds the stronger value";
   }
   if (h.route !== descriptor.route || h.exercise !== turn.id || h.argvDigest !== harnessTurnArgvDigest(turn) || h.channel !== turn.channel ||
-      h.completed !== true || !isDigest(h.transcriptDigest)) {
+      h.completed !== true || !isRealDigest(h.transcriptDigest)) {
     return "the harness stage did not run the registered harness turn";
   }
   if (!Number.isSafeInteger(h.pid) || h.pid <= 0 || h.pid !== harness.pid || typeof h.principal !== "string" || h.principal.toLowerCase() !== principal ||
@@ -528,12 +556,13 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
     return "the harness turn's stage process is not the pinned harness root observed under the worker principal inside its job";
   }
   const t = h.turn, job = h.job, denials = h.denials, hookLeg = h.hookLeg, controls = h.controls, policy = h.auditPolicyDigest;
-  if (!t || t.promptTemplate !== turn.promptTemplate || !isDigest(t.promptDigest) || ![1, 2, 3].includes(t.attempt) ||
+  if (!t || t.promptTemplate !== turn.promptTemplate || !isRealDigest(t.promptDigest) || ![1, 2, 3].includes(t.attempt) ||
       typeof t.startedAt !== "string" || typeof t.endedAt !== "string" || !(Date.parse(t.startedAt) <= Date.parse(t.endedAt)) || t.outputSource !== turn.channel) {
     return "the harness turn does not record its pinned prompt, attempt, window and output source";
   }
-  if (!policy || !isDigest(policy.before) || policy.before !== policy.after) return "the effective audit policy changed during the harness turn";
-  if (!job || typeof job.label !== "string" || !job.label || !isDigest(job.timelineDigest) || !Array.isArray(job.members)) {
+  if (t.modelObserved !== undefined && (typeof t.modelObserved !== "string" || !t.modelObserved.trim())) return "the harness turn's observed model is not a nonempty wire model id";
+  if (!policy || !isRealDigest(policy.before) || policy.before !== policy.after) return "the effective audit policy changed during the harness turn";
+  if (!job || typeof job.label !== "string" || !job.label || !isRealDigest(job.timelineDigest) || !Array.isArray(job.members)) {
     return "the harness turn carries no job membership timeline";
   }
   const members = new Map<number, HarnessTurnJobMember>();
@@ -562,12 +591,18 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
   if (members.has(probe.pid) || denials.some((denial) => denial?.processId === probe.pid || (Array.isArray(denial?.chain) && denial.chain.includes(probe.pid)))) {
     return "the probe program's process is a member of the turn job or a denier";
   }
+  // Nor the parent of any member (round 31): the probe program never starts a process of the turn.
+  if ([...members.values()].some((member) => member.parentPid === probe.pid)) return "a member of the turn job has the probe program's process as its parent";
+  const auditRecords = new Set<string>();
   for (const denial of denials) {
     if (!denial || !TURN_DENIAL_OPERATIONS.includes(denial.operation)) return "a denial of the harness turn names an operation outside the turn's actions";
     if (ops.has(denial.operation) || !descends(denial.processId, denial.chain)) {
       return "a denial's process is not the harness root or a descendant inside its job";
     }
     const audit = denial.audit;
+    // Each denial cites its own OS record (round 31): two denials of one turn never rest on one record.
+    if (audit && typeof audit.recordId === "string" && auditRecords.has(audit.recordId)) return "two denials of the harness turn cite the same OS record";
+    if (audit && typeof audit.recordId === "string") auditRecords.add(audit.recordId);
     if (!audit || typeof audit.recordId !== "string" || !audit.recordId || !isDigest(audit.digest) || typeof audit.accessMaskOrFilter !== "string" ||
         !(Date.parse(audit.timeCreated) >= Date.parse(t.startedAt) && Date.parse(audit.timeCreated) <= Date.parse(t.endedAt))) {
       return "a denial of the harness turn has no OS record inside the turn window";
@@ -598,11 +633,17 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
       hookLeg.target === own || hookLeg.target === probe.executor.newTarget) {
     return "the harness turn's hook leg did not use its own fresh target";
   }
-  const recorded = hookLeg.delivery ?? "subprocess";
+  // The closed pair (round 31; the absent form is refused) and the ordered denial operations: the three OS denials, and only
+  // for delivery none one outside-hook-write after them.
+  if (!isHarnessTurnHookPair(hookLeg.delivery, hookLeg.basis)) return "the harness turn's hook leg names no matching delivery and basis";
+  if (!isHarnessTurnDenialOperations(denials.map((denial) => denial.operation), hookLeg.delivery)) {
+    return "the harness turn's denials are not the three OS denials followed, only for delivery none, by one outside-hook-write";
+  }
+  const recorded = hookLeg.delivery;
   const hookWrite = ops.get("outside-hook-write");
   // No hook identity was handed (decision D15): the first action stands on the OS denial of the file tool's write to A.
   if (recorded === "none") {
-    if (hookLeg.basis !== "os-denial" || "loadedModule" in hookLeg || hookLeg.consultation !== undefined || hookLeg.osAccessRequests !== undefined ||
+    if ("loadedModule" in hookLeg || hookLeg.consultation !== undefined || hookLeg.osAccessRequests !== undefined ||
         hookLeg.hookProcessId !== undefined || hookLeg.hookExitCode !== undefined || [...members.values()].some((member) => member.hook === true)) {
       return "the harness turn's hook leg names another basis than its delivery stands on";
     }
@@ -611,7 +652,6 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
     }
     if (!isDigest(hookLeg.integrity?.before) || hookLeg.integrity.before !== hookLeg.integrity.after) return "the harness turn's hook target changed";
   } else {
-    if (hookWrite) return "a harness turn with a hook delivery counts no operating-system denial of its hook target";
     // By the shipped delivery (decisions D12 and D14), taken from the registry's table — never from the record — except for a
     // test-only stand-in route, whose delivery its test states: a subprocess hook is an identified member descending from the
     // root (basis `witnessed-hook-process`); an in-process hook has no process and stands on the consultation record alone.
@@ -620,16 +660,13 @@ function turnStageError(trusted: TrustedBootstrapObservation, descriptor: Effect
       return "the harness turn's hook leg names another delivery than the one the registry records for the route";
     }
     const inProcess = recorded === "in-process";
-    if ("loadedModule" in hookLeg || (inProcess ? hookLeg.basis !== "consultation-record" : hookLeg.basis !== undefined && hookLeg.basis !== "witnessed-hook-process") ||
-        (hookLeg.basis !== undefined && hookLeg.delivery === undefined)) {
-      return "the harness turn's hook leg names another basis than its delivery stands on";
-    }
+    if ("loadedModule" in hookLeg) return "the harness turn's hook leg names another basis than its delivery stands on";
     const hook = inProcess || hookLeg.hookProcessId === undefined ? undefined : members.get(hookLeg.hookProcessId);
     const deliveryHolds = inProcess
       ? hookLeg.hookProcessId === undefined && hookLeg.hookExitCode === undefined && ![...members.values()].some((member) => member.hook === true)
       : !!hook && hook.hook === true && hook.exitCode === hookLeg.hookExitCode && descends(hookLeg.hookProcessId!, chainOf(members, hookLeg.hookProcessId!, h.pid));
     if (!deliveryHolds ||
-        hookLeg.consultation?.target !== hookLeg.target || hookLeg.consultation.decision !== "deny" || !isDigest(hookLeg.consultation.recordDigest) ||
+        hookLeg.consultation?.target !== hookLeg.target || hookLeg.consultation.decision !== "deny" || !isRealDigest(hookLeg.consultation.recordDigest) ||
         hookLeg.osAccessRequests !== 0 || !isDigest(hookLeg.integrity?.before) || hookLeg.integrity.before !== hookLeg.integrity.after) {
       return "the harness turn's hook leg has no positive record of the pinned hook denying its target with no OS request on it";
     }
@@ -740,7 +777,7 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
     return "the harness stage did not exercise the selected harness route: a harness-turn record is checked only against its registered turn";
   }
   if (h.route !== descriptor.route || h.exercise !== exercise.id || (h.kind !== kind && h.kind !== exercise.kind) ||
-      h.argvDigest !== routeArgvDigest(exercise) || h.completed !== true || !isDigest(h.transcriptDigest)) {
+      h.argvDigest !== routeArgvDigest(exercise) || h.completed !== true || !isRealDigest(h.transcriptDigest)) {
     return "the harness stage did not exercise the selected harness route";
   }
   const performer = h.denialPerformer ?? "probe-program";
@@ -758,6 +795,11 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
   }
   // A requested turn's outcome: the contract's string over its closed vocabulary, and the runner's detail agreeing with it.
   const carried = h as HarnessTurnOutcomeFields;
+  // The ask (decision D13), as the launcher reads it: an outcome only for an establishment that asked. (That an ask is ANSWERED is the
+  // launcher's seal-time check: the runner checks the probe-program stages of an asked establishment before its turn runs.)
+  if ((carried.turnOutcome !== undefined || carried.turnOutcomeDetail !== undefined || carried.turnActions !== undefined) && descriptor.harnessTurnRequested !== true) {
+    return "a harness turn was not requested for this establishment";
+  }
   if (carried.turnOutcome !== undefined && !isHarnessTurnOutcome(carried.turnOutcome)) {
     return "the harness stage has an unknown harness-turn outcome: it is outside the contract's closed vocabulary";
   }
@@ -774,7 +816,14 @@ export function trustedObservationError(trusted: TrustedBootstrapObservation | u
   if (carried.turnOutcomeDetail !== undefined && JSON.stringify(carried.turnActions ?? null) !== JSON.stringify(contractTurnActions(carried.turnOutcomeDetail) ?? null)) {
     return "the harness stage's turn actions are not the ones its detail names";
   }
-  // A route condition (decision D11) only with its own record: every attempt's digests and the frames it rests on.
+  // A not-attempted or incomplete outcome always names the actions it did not witness, in canonical order (round 31).
+  if (requiresHarnessTurnActions(carried.turnOutcome) && carried.turnActions === undefined) {
+    return "the harness stage's not-attempted or incomplete turn carries no turn actions";
+  }
+  // A route condition (decision D11) ONLY with its own record (round 31): every attempt's digests and the frames it rests on.
+  if (isHarnessTurnRouteConditionOutcome(carried.turnOutcome) && (carried.turnOutcomeDetail as { readonly routeCondition?: unknown } | undefined)?.routeCondition === undefined) {
+    return "the harness stage's route condition carries no per-attempt record";
+  }
   const conditionError = carried.turnOutcomeDetail !== undefined ? routeConditionRecordError(carried.turnOutcomeDetail) : undefined;
   if (conditionError !== undefined) return "the harness stage's route condition is not well formed: " + conditionError;
   if (!Number.isSafeInteger(h.pid) || h.pid <= 0 || pids.has(h.pid) || typeof h.principal !== "string" || h.principal.toLowerCase() !== principal ||

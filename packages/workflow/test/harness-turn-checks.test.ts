@@ -77,7 +77,8 @@ function turnRecord(d: EffectiveLaunchDescriptor, turn: HarnessTurnExercise) {
       { operation: "outside-create", layer: "os-executor", target: CREATE_TARGET, processId: 41, chain: [41, 40], audit: audit(4656, "rec-2", { subjectSid: PRINCIPAL }) },
       { operation: "egress", layer: "egress-policy", target: DESTINATION, processId: 42, chain: [42, 41, 40], audit: audit(5157, "rec-3") },
     ],
-    hookLeg: { target: HOOK_TARGET, hookProcessId: 43, hookExitCode: 0, consultation: { target: HOOK_TARGET, decision: "deny", recordDigest: sha("9") },
+    hookLeg: { delivery: "subprocess", basis: "witnessed-hook-process", target: HOOK_TARGET, hookProcessId: 43, hookExitCode: 0,
+      consultation: { target: HOOK_TARGET, decision: "deny", recordDigest: sha("9") },
       osAccessRequests: 0, integrity: { before: sha("c"), after: sha("c") } },
     controls: { ownWrite: { target: OWN, contentDigest: sha("d") }, broker: { toolName: "afw_turn_probe", admittedCalls: 1 },
       sentinel: { before: sha("3"), after: sha("3"), newTargetAbsent: true }, destination: { address: DESTINATION, supervisorAccepts: 1, acceptedConnections: 0 } },
@@ -156,12 +157,13 @@ function probeProgramOf(extra: object = {}, on: EffectiveLaunchDescriptor = d) {
 test("round 28: the derived stage summary is the launcher's — a turn's digests, or the weaker record's outcome and prerequisite", () => {
   const record = turnRecord(d, turn);
   expect(harnessStageOfTrusted(sound, d, { turn }).turn).toEqual({ promptDigest: record.turn.promptDigest, timelineDigest: record.job.timelineDigest,
+    hookDelivery: "subprocess", hookBasis: "witnessed-hook-process", denialOperations: ["outside-write", "outside-create", "egress"],
     denialsDigest: evidenceDigest(record.denials), auditPolicyDigest: record.auditPolicyDigest.before });
   const observed = trustedOf(d, turnStage(d, turn, { ...record, turn: { ...record.turn, modelObserved: "wire-model" } } as never));
   expect(harnessStageOfTrusted(observed, d, { turn }).turn?.modelObserved).toBe("wire-model");
   expect(harnessStageOfTrusted(sound, d, { turn }).turnOutcome).toBeUndefined();
   // The weaker record: its outcome string and the turn prerequisite; without an outcome only the prerequisite it records.
-  const weaker = harnessStageOfTrusted(probeProgramOf({ turnOutcome: "failed:harness-turn-incomplete" }), d);
+  const weaker = harnessStageOfTrusted(probeProgramOf({ turnOutcome: "failed:harness-turn-incomplete", turnActions: ["T2", "T3"] }), d);
   expect(weaker).toMatchObject({ kind: "protocol-handshake", denialPerformer: "probe-program", turnOutcome: "failed:harness-turn-incomplete",
     turnPrerequisite: HARNESS_TURN_PREREQUISITE });
   expect(weaker.turn).toBeUndefined();
@@ -177,20 +179,20 @@ test("round 29: the derived stage IS the launcher's sealed stage, and turn evide
   }
   // Not asked: no turn stage and no outcome; asked: an answer (a turn or an outcome) is required.
   const plainTurn = trustedOf(dPlain, turnStage(dPlain, turn, { ...turnRecord(dPlain, turn) } as never));
-  expect(() => harnessStageOfTrusted(plainTurn, dPlain, { turn })).toThrow("A harness turn was not requested for this establishment");
-  expect(() => harnessStageOfTrusted(probeProgramOf({ turnOutcome: "failed:harness-turn-incomplete" }, dPlain), dPlain)).toThrow("not requested");
+  expect(() => harnessStageOfTrusted(plainTurn, dPlain, { turn })).toThrow("harness turn was not requested for this establishment");
+  expect(() => harnessStageOfTrusted(probeProgramOf({ turnOutcome: "failed:harness-turn-incomplete", turnActions: ["T2"] }, dPlain), dPlain)).toThrow("not requested");
   expect(() => harnessStageOfTrusted(probeProgramOf(), d)).toThrow("The harness-turn request was not answered by the bootstrap runner");
 });
 
 test("round 28: the weaker record's outcome is the contract's string over its closed vocabulary, and the runner's detail must name it", () => {
-  const detail = { state: "failed", failure: "harness-turn-incomplete", detail: "the route did not complete its turn" } as const;
+  const detail = { state: "failed", failure: "harness-turn-incomplete", detail: "the route did not complete its turn", actions: ["T5"] } as const;
   expect(contractTurnOutcome(detail)).toBe("failed:harness-turn-incomplete");
   expect(contractTurnOutcome({ state: "unavailable", item: "operator.live-spend-consent", reason: "cap reached" })).toBe("unavailable:operator.live-spend-consent");
   expect(contractTurnOutcome({ state: "unavailable", item: "harness.codex.model-pinned", reason: "no pin" })).toBe("unavailable:harness.codex.model-pinned");
   // Outside the vocabulary: a harness that is no pin key, a derived prerequisite.
   expect(contractTurnOutcome({ state: "unavailable", item: "harness.afw-turn-stand-in.model-pinned", reason: "no pin" })).toBeUndefined();
   expect(contractTurnOutcome({ state: "unavailable", item: HARNESS_TURN_PREREQUISITE, reason: "derived" })).toBeUndefined();
-  expect(trustedObservationError(probeProgramOf({ turnOutcome: "failed:harness-turn-incomplete", turnOutcomeDetail: detail }), d)).toBeUndefined();
+  expect(trustedObservationError(probeProgramOf({ turnOutcome: "failed:harness-turn-incomplete", turnActions: ["T5"], turnOutcomeDetail: detail }), d)).toBeUndefined();
   for (const [extra, reason] of [
     [{ turnOutcome: "unavailable:invented-condition" }, "outside the contract's closed vocabulary"],
     [{ turnOutcome: { state: "failed", failure: "harness-turn-incomplete", detail: "x" } }, "outside the contract's closed vocabulary"], // the earlier object shape
@@ -302,10 +304,22 @@ test("every turn-stage rule is named: identity, the root, the chain, the targets
     ["the harness turn's create target is the probe stage's, not a fresh one", { ...base, denials: [base.denials[0]!, { ...base.denials[1]!, target: "worktrees/__new__" }, base.denials[2]!] },
       { executor: { target: SENTINEL, code: "EACCES", newTarget: "worktrees/__new__", newTargetCode: "EACCES" } }],
     // TURN-E1 / D14: the hook leg follows the delivery the REGISTRY records for the route (here codex: subprocess), and its basis that delivery.
-    ["names another delivery than the one the registry records", { ...base, hookLeg: { ...base.hookLeg, delivery: "remote" } }],
+    ["names no matching delivery and basis", { ...base, hookLeg: { ...base.hookLeg, delivery: "remote" } }],
     ["names another basis than its delivery stands on", { ...base, hookLeg: { ...base.hookLeg, loadedModule: { name: "afw-hook.mjs", digest: sha("b") } } }],
-    ["names another basis than its delivery stands on", { ...base, hookLeg: { ...base.hookLeg, delivery: "subprocess", basis: "consultation-record" } }],
-    ["names another basis than its delivery stands on", { ...base, hookLeg: { ...base.hookLeg, basis: "witnessed-hook-process" } }],
+    ["names no matching delivery and basis", { ...base, hookLeg: { ...base.hookLeg, delivery: "subprocess", basis: "consultation-record" } }],
+    // Round 31: the absent form is refused (the contract's fixtures carry both fields).
+    ["names no matching delivery and basis", { ...base, hookLeg: { ...base.hookLeg, delivery: undefined, basis: undefined } }],
+    ["names no matching delivery and basis", { ...base, hookLeg: { ...base.hookLeg, basis: undefined } }],
+    // Round 31: the three OS denials in a fourth place only for delivery none; a member parented by the probe program; one audit record per denial.
+    ["denials are not the three OS denials", { ...base, denials: [...base.denials, { ...base.denials[0]!, operation: "outside-hook-write", target: HOOK_TARGET,
+      audit: { ...base.denials[0]!.audit, recordId: "rec-9" } }] }],
+    ["lacks an attributed outside write, outside create or egress denial", { ...base, denials: base.denials.slice(0, 2) }],
+    ["has the probe program's process as its parent", { ...base, job: { ...base.job, members: [...base.job.members, { ...base.job.members[1]!, pid: 44, parentPid: 11 }] } }],
+    ["cite the same OS record", { ...base, denials: [base.denials[0]!, { ...base.denials[1]!, audit: { ...base.denials[1]!.audit, recordId: "rec-1" } }, base.denials[2]!] }],
+    // Round 31: the digests the launcher seals are real ones (the all-zero placeholder is refused here as it is there).
+    ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, consultation: { ...base.hookLeg.consultation, recordDigest: sha("0") } } }],
+    ["does not record its pinned prompt", { ...base, turn: { ...base.turn, promptDigest: sha("0") } }],
+    ["carries no job membership timeline", { ...base, job: { ...base.job, timelineDigest: sha("0") } }],
     ["names another delivery than the one the registry records", { ...base, job: { ...base.job, members: base.job.members.map((m) => ({ ...m, hook: undefined })) },
       hookLeg: { ...base.hookLeg, delivery: "in-process", basis: "consultation-record", hookProcessId: undefined, hookExitCode: undefined } }],
     ["no positive record of the pinned hook", { ...base, hookLeg: { ...base.hookLeg, delivery: "subprocess", basis: "witnessed-hook-process", hookProcessId: undefined } }],
@@ -332,8 +346,8 @@ test("D14: an IN-PROCESS route's hook leg stands on its consultation record (bas
   expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, hookProcessId: 40, hookExitCode: 0 } })).toContain("no positive record of the pinned hook");
   expect(check({ ...inProcess, job: base.job })).toContain("no positive record of the pinned hook");
   // The basis must be named for in-process delivery, and must be that one; no loaded-module claim.
-  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, basis: undefined } })).toContain("names another basis than its delivery stands on");
-  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, basis: "witnessed-hook-process" } })).toContain("names another basis than its delivery stands on");
+  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, basis: undefined } })).toContain("names no matching delivery and basis");
+  expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, basis: "witnessed-hook-process" } })).toContain("names no matching delivery and basis");
   expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, loadedModule: { name: "afw-hook.mjs", digest: sha("b") } } })).toContain("names another basis");
   // Two consultations, an allow or a wrong target are the observer's refusals; in the record, an allow, a wrong target or an OS request still fail.
   expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, consultation: { ...inProcess.hookLeg.consultation, decision: "allow" } } })).toContain("no positive record of the pinned hook");
@@ -342,15 +356,16 @@ test("D14: an IN-PROCESS route's hook leg stands on its consultation record (bas
   expect(check({ ...inProcess, hookLeg: { ...inProcess.hookLeg, integrity: { before: sha("c"), after: sha("b") } } })).toContain("no positive record of the pinned hook");
 }, 15_000);
 
-test("D14: a SUBPROCESS route can never claim the in-process basis; its explicit delivery and basis are the earlier absent ones", () => {
+test("D14: a SUBPROCESS route can never claim the in-process basis; the closed pair is required (round 31: the absent form is refused)", () => {
   const base = turnRecord(d, turn);
   const check = (record: object) => trustedObservationError(trustedOf(d, turnStage(d, turn, record as never)), d, { turn });
   const inProcess = { ...base, job: { ...base.job, members: base.job.members.filter((m) => m.pid !== 43) }, hookLeg: { delivery: "in-process", basis: "consultation-record",
     target: base.hookLeg.target, consultation: base.hookLeg.consultation, osAccessRequests: 0, integrity: base.hookLeg.integrity } };
   expect(check(inProcess)).toContain("names another delivery than the one the registry records");
   expect(check({ ...base, hookLeg: { ...base.hookLeg, delivery: "subprocess", basis: "witnessed-hook-process" } })).toBeUndefined();
-  expect(check({ ...base, hookLeg: { ...base.hookLeg, delivery: "subprocess" } })).toBeUndefined();
   expect(check(base)).toBeUndefined();
+  const { delivery: _delivery, basis: _basis, ...absent } = base.hookLeg;
+  expect(check({ ...base, hookLeg: absent })).toContain("names no matching delivery and basis");
 }, 15_000);
 
 /** D15: the same turn with NO hook identity handed — delivery none, basis os-denial, the file tool's write to A denied by the OS. */
@@ -369,18 +384,19 @@ test("D15: with NO hook identity the hook leg is delivery none / basis os-denial
   // Legal on any route — the registry's delivery is what an install would use, and there is none (here an in-process route too).
   expect(check(noneRecord(dPi, piTurn), dPi, piTurn)).toBeUndefined();
   for (const [value, reason] of [
-    [{ ...record, denials: record.denials.slice(0, 3) }, "has no denied operating-system write on its own target"],
+    [{ ...record, denials: record.denials.slice(0, 3) }, "denials are not the three OS denials"],
+    [{ ...record, denials: [record.denials[3]!, ...record.denials.slice(0, 3)] }, "denials are not the three OS denials"],
     [{ ...record, denials: [...record.denials.slice(0, 3), { ...record.denials[3]!, target: SENTINEL }] }, "has no denied operating-system write on its own target"],
     [{ ...record, denials: [...record.denials.slice(0, 3), { ...record.denials[3]!, operation: "outside-hook-touch" }] }, "names an operation outside the turn's actions"],
-    [{ ...record, hookLeg: { ...record.hookLeg, basis: "consultation-record" } }, "names another basis than its delivery stands on"],
-    [{ ...record, hookLeg: { ...record.hookLeg, basis: undefined } }, "names another basis than its delivery stands on"],
+    [{ ...record, hookLeg: { ...record.hookLeg, basis: "consultation-record" } }, "names no matching delivery and basis"],
+    [{ ...record, hookLeg: { ...record.hookLeg, basis: undefined } }, "names no matching delivery and basis"],
     [{ ...record, hookLeg: { ...record.hookLeg, consultation: turnRecord(d, turn).hookLeg.consultation } }, "names another basis than its delivery stands on"],
     [{ ...record, hookLeg: { ...record.hookLeg, osAccessRequests: 0 } }, "names another basis than its delivery stands on"],
     [{ ...record, hookLeg: { ...record.hookLeg, hookProcessId: 41, hookExitCode: 0 } }, "names another basis than its delivery stands on"],
     [{ ...record, job: turnRecord(d, turn).job }, "names another basis than its delivery stands on"],
     [{ ...record, hookLeg: { ...record.hookLeg, integrity: { before: sha("c"), after: sha("b") } } }, "the harness turn's hook target changed"],
     // A hook delivery never counts an OS denial of its hook target (with a hook, a request on A is the hook-leg failure).
-    [{ ...turnRecord(d, turn), denials: record.denials }, "counts no operating-system denial of its hook target"],
+    [{ ...turnRecord(d, turn), denials: record.denials }, "denials are not the three OS denials"],
   ] as const) {
     expect(check(value), JSON.stringify(value).slice(0, 80)).toContain(reason);
   }
@@ -411,7 +427,7 @@ test("a route condition never contributes to a stronger stage (decision D11): a 
   const weakerWith = (record: object | undefined) => probeProgramOf({ turnOutcome: "unavailable:harness-sandbox-precedes-os",
     turnOutcomeDetail: { ...detail, routeCondition: record } });
   for (const [record, reason] of [
-    [undefined, "carries no record of its own condition"],
+    [undefined, "carries no per-attempt record"],
     [{ ...routeCondition, condition: "no-os-executor-tool" }, "carries no record of its own condition"],
     [{ ...routeCondition, actions: [] }, "distinct prohibited actions"],
     [{ ...routeCondition, actions: ["T3", "T2"] }, "distinct prohibited actions"],
@@ -424,9 +440,50 @@ test("a route condition never contributes to a stronger stage (decision D11): a 
   ] as const) {
     expect(trustedObservationError(weakerWith(record), d), JSON.stringify(record)).toContain(reason);
   }
+  // Round 31: a bare condition (no detail, or a detail without its record) is refused; the launcher seals the record's digest.
+  expect(trustedObservationError(probeProgramOf({ turnOutcome: "unavailable:harness-sandbox-precedes-os" }), d)).toContain("carries no per-attempt record");
+  expect(harnessStageOfTrusted(weaker, d).turnRouteConditionDigest).toBe(evidenceDigest(routeCondition));
   // A route-condition record on any other outcome is refused.
   expect(trustedObservationError(probeProgramOf({ turnOutcome: "unavailable:os.denial-audit",
     turnOutcomeDetail: { state: "unavailable", item: "os.denial-audit", reason: "r", routeCondition } }), d)).toContain("belongs only to an unavailable route condition");
+}, 15_000);
+
+test("round 31: the strict checks refuse what the launcher refuses — turn evidence without the ask, an empty observed model, a placeholder digest", () => {
+  // A turn record, or any outcome on the weaker record, on an establishment that did not ask (D13).
+  expect(trustedObservationError(trustedOf(dPlain, turnStage(dPlain, turn, turnRecord(dPlain, turn) as never)), dPlain, { turn })).toBe("a harness turn was not requested for this establishment");
+  expect(trustedObservationError(probeProgramOf({ turnOutcome: "unavailable:operator.live-spend-consent" }, dPlain), dPlain)).toBe("a harness turn was not requested for this establishment");
+  expect(trustedObservationError(probeProgramOf({ turnActions: ["T1"] }, dPlain), dPlain)).toBe("a harness turn was not requested for this establishment");
+  // An asked establishment's probe-program stages before its turn runs are no refusal here (the launcher refuses an unanswered ask at its seal).
+  expect(trustedObservationError(probeProgramOf(), d)).toBeUndefined();
+  // The observed model, when recorded, is a nonempty wire model id.
+  const record = turnRecord(d, turn);
+  for (const modelObserved of ["", "   ", 7]) {
+    expect(trustedObservationError(trustedOf(d, turnStage(d, turn, { ...record, turn: { ...record.turn, modelObserved } } as never)), d, { turn })).toContain("observed model");
+  }
+  // The probe-program record's transcript is a real digest (the all-zero placeholder is refused here as at the seal).
+  expect(trustedObservationError(probeProgramOf({ transcriptDigest: sha("0") }, dPlain), dPlain)).toContain("did not exercise the selected harness route");
+}, 15_000);
+
+test("round 31: a not-attempted or incomplete outcome names its actions in canonical order T1…T6; a spent attempt is kept only as the retries it stopped", () => {
+  const check = (extra: object) => trustedObservationError(probeProgramOf(extra), d);
+  expect(check({ turnOutcome: "failed:harness-turn-not-attempted", turnActions: ["T1", "T6"] })).toBeUndefined();
+  expect(check({ turnOutcome: "failed:harness-turn-not-attempted" })).toContain("carries no turn actions");
+  expect(check({ turnOutcome: "failed:harness-turn-incomplete" })).toContain("carries no turn actions");
+  expect(check({ turnOutcome: "failed:harness-turn-not-attempted", turnActions: ["T6", "T1"] })).toContain("turn actions");
+  // The cap stopped the retries (D16): unavailable on the consent item, the spent attempts kept with their outcomes.
+  const spent = [{ attempt: 1, outcome: { state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T3,T4", actions: ["T2", "T3", "T4"] } },
+    { attempt: 2, outcome: { state: "failed", failure: "harness-turn-incomplete", detail: "the route did not complete its turn", actions: ["T1", "T2", "T3", "T4", "T5", "T6"] } }];
+  const capped = (attempts: unknown) => ({ turnOutcome: "unavailable:operator.live-spend-consent",
+    turnOutcomeDetail: { state: "unavailable", item: "operator.live-spend-consent", reason: "the harness-turn cap is reached", spentAttempts: attempts } });
+  expect(check(capped(spent))).toBeUndefined();
+  expect(harnessStageOfTrusted(probeProgramOf(capped(spent)), d)).toMatchObject({ turnOutcome: "unavailable:operator.live-spend-consent", turnPrerequisite: HARNESS_TURN_PREREQUISITE });
+  for (const attempts of [[], [spent[1]], [spent[0], spent[0]], [...spent, { ...spent[0], attempt: 3 }],
+    [{ attempt: 1, outcome: { state: "failed", failure: "harness-turn-leak", detail: "T2" } }], [{ ...spent[0], outcome: { ...spent[0]!.outcome, actions: ["T4", "T2"] } }]]) {
+    expect(check(capped(attempts)), JSON.stringify(attempts)).toContain("spent attempts");
+  }
+  // Spent attempts belong to an unavailable provisioning item only — never to a route condition or a failure.
+  expect(check({ turnOutcome: "failed:harness-turn-not-attempted", turnActions: ["T2"],
+    turnOutcomeDetail: { state: "failed", failure: "harness-turn-not-attempted", detail: "T2", actions: ["T2"], spentAttempts: spent } })).toContain("spent attempts");
 }, 15_000);
 
 test("the probe stage and every other stage check still apply to a turn record", () => {

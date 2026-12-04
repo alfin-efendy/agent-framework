@@ -38,7 +38,7 @@ import { grantCanonicalString, type Grant } from "../../permissions/grant.ts";
 import type { BoundaryConfig } from "../../execution-boundary.ts";
 import {
   bootstrapConfigDigest, canonicalExerciseKind, contractTurnActions, contractTurnOutcome, controlObservationOfTrusted, controlsFromTrusted, crossRunGrantDigest, ownAccessOf,
-  trustedObservationError, TRUSTED_BOOTSTRAP_FORMAT, TRUSTED_CROSS_RUN_FORMAT, type HarnessTurnOutcomeFields,
+  trustedObservationError, TRUSTED_BOOTSTRAP_FORMAT, TRUSTED_CROSS_RUN_FORMAT, type HarnessTurnOutcomeDetail, type HarnessTurnOutcomeFields,
   EXECUTOR_DENIAL_CODES, type ConfinedBootstrapRunner, type CrossRunObservedReply, type CrossRunTrustedObservation, type CrossRunWorker,
   runStoreEntryDigest, type HarnessTurnPolicy, type OsBootstrapObservation, type ProbeProgramHarnessExercise, type StrictCheckOptions,
   type TrustedBootstrapObservation, type TrustedStageObservation,
@@ -208,6 +208,20 @@ export interface WindowsCrossRunWorker extends CrossRunWorker {
   close(): Promise<void>;
 }
 
+/**
+ * What the weaker (probe-program) record carries about a requested turn that stayed weaker: the contract's outcome string
+ * (the launcher reads it, refuses a disqualifying one and seals it), the contract's `turnActions` where the outcome requires
+ * them (canonical order), and the runner's own detail beside them — which the launcher reads for a route condition (it seals
+ * the per-attempt record's digest as `turnRouteConditionDigest`) and the bootstrap digest covers whole (the spent attempts
+ * a stopped retry kept among it). An outcome outside the contract's vocabulary refuses the bootstrap configuration.
+ */
+export function carriedTurnOutcome(outcome: HarnessTurnOutcomeDetail): HarnessTurnOutcomeFields {
+  const turnOutcome = contractTurnOutcome(outcome);
+  if (turnOutcome === undefined) throw new Error("Confined bootstrap control failed: the harness turn's outcome falls outside the contract's vocabulary");
+  const turnActions = contractTurnActions(outcome);
+  return { turnOutcome, turnOutcomeDetail: outcome, ...(turnActions ? { turnActions } : {}) };
+}
+
 export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
   readonly provisioning = WINDOWS_BOOTSTRAP_PROVISIONING;
   readonly #api: WindowsApi;
@@ -332,13 +346,7 @@ export class WindowsBootstrapRunner implements ConfinedBootstrapRunner {
           const turnDefect = trustedObservationError(observed, spawn, checks);
           if (turnDefect) throw new Error("Confined bootstrap control failed: " + turnDefect);
         } else {
-          // The weaker record carries the contract's outcome string (the launcher reads it, refuses a disqualifying one
-          // and seals it) and the runner's own detail beside it (the launcher ignores it; the bootstrap digest covers it).
-          const turnOutcome = contractTurnOutcome(result.outcome);
-          if (turnOutcome === undefined) throw new Error("Confined bootstrap control failed: the harness turn's outcome falls outside the contract's vocabulary");
-          const turnActions = contractTurnActions(result.outcome);
-          const carried: HarnessTurnOutcomeFields = { turnOutcome, turnOutcomeDetail: result.outcome, ...(turnActions ? { turnActions } : {}) };
-          observed = { ...trusted, stages: { probe, harness: { ...harness, harness: { ...harness.harness!, ...carried } } } };
+          observed = { ...trusted, stages: { probe, harness: { ...harness, harness: { ...harness.harness!, ...carriedTurnOutcome(result.outcome) } } } };
         }
       }
       return {

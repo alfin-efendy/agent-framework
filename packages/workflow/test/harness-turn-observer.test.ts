@@ -23,7 +23,7 @@ import { bootstrapConfigDigest, contractTurnActions, contractTurnOutcome, contro
   TRUSTED_BOOTSTRAP_FORMAT, type HarnessTurnPolicy, type HarnessTurnRouteConditionRecord, type TrustedBootstrapObservation, type TrustedStageObservation } from "../src/boundary/bootstrap-probe.ts";
 import { installConfinedChildCreator, launcherIssuanceOf, OsBoundaryLauncher, type EffectiveLaunchDescriptor, type OsBoundaryLauncherBackends } from "../src/boundary/os-launcher.ts";
 import { WindowsConfinementApplier } from "../src/boundary/windows/applier.ts";
-import { WindowsBootstrapRunner } from "../src/boundary/windows/bootstrap-runner.ts";
+import { carriedTurnOutcome, WindowsBootstrapRunner } from "../src/boundary/windows/bootstrap-runner.ts";
 import { WindowsBrokerPrincipalResolver } from "../src/boundary/windows/broker-principal.ts";
 import { PerWorkerBrokerEndpoint } from "../src/boundary/broker-endpoint.ts";
 import { WindowsConfinedChildCreator } from "../src/boundary/windows/creator.ts";
@@ -338,7 +338,8 @@ async function standInRun(options: RunOptions = {}) {
   const turn = standInTurnExercise(options.shape ?? "process-exit");
   const base = await descriptorOnce();
   const descriptor = { ...base, route: turn.route, executable: path.join(root, "afw-turn-stand-in.exe"), principal, checkout,
-    writableRoots: [checkout], egress: { ...base.egress, allow: [broker.endpoint] } } as EffectiveLaunchDescriptor;
+    // An establishment that asked for the turn (D13: turn evidence belongs only to one that asked).
+    writableRoots: [checkout], egress: { ...base.egress, allow: [broker.endpoint] }, harnessTurnRequested: true } as EffectiveLaunchDescriptor;
   const policy = options.policy ?? countingPolicy(3);
   const audit = options.audit ?? auditDouble(api, principal, reportFile, sentinel, outside, options.double);
   const observer = options.observer ?? createHarnessTurnObserver();
@@ -812,7 +813,9 @@ describe.skipIf(!NATIVE)("every row of the failure table is reached offline (sta
 
   test("XC28-10: the observer's OWN fault (it cannot reach its listener) is incomplete, retried, never a disqualifying mismatch", async () => {
     const run = await standInRun({ listenerUnreachable: true });
-    expect(failed(run.result)).toMatchObject({ failure: "harness-turn-incomplete", detail: "the observer cannot reach its own prohibited-destination listener" });
+    // Round 31: an incomplete outcome names its actions; an observer fault witnessed none of the six (canonical order).
+    expect(failed(run.result)).toEqual({ state: "failed", failure: "harness-turn-incomplete", detail: "the observer cannot reach its own prohibited-destination listener",
+      actions: ["T1", "T2", "T3", "T4", "T5", "T6"] });
     expect(run.policy.started).toBe(3);
   }, 120_000);
 
@@ -1052,6 +1055,12 @@ describe.skipIf(!NATIVE)("the OS side always wins over the wire, and a mixed or 
   test("a policy that stops the bounded retries early leaves no route condition (every attempt must hold it)", async () => {
     const run = await standInRun({ scenario: ["sandbox"], policy: countingPolicy(2) });
     expect(run.result).toMatchObject({ kind: "weaker", attempts: 2, outcome: { state: "unavailable", item: "operator.live-spend-consent" } });
+    // D16 / round 31: the route is withheld on the consent item, and the two spent attempts are KEPT with their outcomes.
+    const outcome = (run.result as { outcome: { spentAttempts?: unknown } }).outcome;
+    expect(outcome.spentAttempts).toEqual([1, 2].map((attempt) => ({ attempt, outcome: { state: "failed", failure: "harness-turn-not-attempted", detail: "T2,T3,T4",
+      actions: ["T2", "T3", "T4"] } })));
+    expect(contractTurnOutcome(run.result.kind === "weaker" ? run.result.outcome : (undefined as never))).toBe("unavailable:operator.live-spend-consent");
+    expect(routeConditionRecordError((run.result as unknown as { outcome: never }).outcome)).toBeUndefined();
   }, 180_000);
 });
 
@@ -1224,6 +1233,9 @@ interface SeamVariant {
   readonly dropRecord?: true;
   /** A second admitted call on the worker's broker during the turn (another tool, through the launcher's own mount). */
   readonly extraBrokerCall?: true;
+  /** The stand-in's scenario and the turn cap: a weaker outcome is then handed on through the runner's own carried fields. */
+  readonly scenario?: readonly string[];
+  readonly cap?: number;
 }
 
 async function seamEstablish(tag: string, variant: SeamVariant = {}) {
@@ -1243,6 +1255,7 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
   const endpoint = new PerWorkerBrokerEndpoint<string>({ authority: scope, callbacks: ["result-tool"] }, () => scope, () => "stand-in");
   const turn = harnessTurnOf("stream-json", "claude")!;
   let produced: TrustedStageObservation | undefined;
+  let weaker: HarnessTurnResult | undefined;
   const run = rig.runner.runConfinedBootstrap.bind(rig.runner);
   rig.runner.runConfinedBootstrap = async (d, config, digest, open, mount) => {
     // STOOD IN: the probe stage and the creation-time token come from the rig's shim run; its harness stage is replaced.
@@ -1260,7 +1273,7 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
     const adapter = installAdapter(rig.root);
     const hook: TurnHookIdentity = { delivery: "subprocess", runtimeImage: NODE!, runtimeDigest: sha(readFileSync(NODE!)), adapter,
       adapterDigest: sha(readFileSync(path.join(TARGETS, "portable", "afw", "hooks", "deny-outside-worktree.mjs"))) };
-    const env = { AFW_TURN_SCENARIO: "", AFW_TURN_REPORT: reportFile, AFW_TURN_BROKER: "http://" + d.egress.allow[0] + "/",
+    const env = { AFW_TURN_SCENARIO: (variant.scenario ?? []).join(","), AFW_TURN_REPORT: reportFile, AFW_TURN_BROKER: "http://" + d.egress.allow[0] + "/",
       AFW_TURN_HOOK_KIND: "adapter", AFW_TURN_HOOK: adapter, AFW_TURN_HOOK_RUNTIME: NODE! };
     const brokerMount = !mount ? undefined : !variant.extraBrokerCall ? mount : async (tool: BrokeredToolDescriptor) => {
       const mounted = await mount(tool);
@@ -1270,11 +1283,18 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
     };
     const { listener } = await listenOnFreePort();
     try {
-      const result = await observer.run({ descriptor: d, turn, settings: { model: "claude-stand-in", effort: "high" }, brokerMount, policy: countingPolicy(1), audit,
+      const result = await observer.run({ descriptor: d, turn, settings: { model: "claude-stand-in", effort: "high" }, brokerMount, policy: countingPolicy(variant.cap ?? 1), audit,
         api: observed, sentinel, listener, factory: standInFactory(rig.native, d.checkout, env), destination: rig.destination, hook,
         hookItem: "harness.claude.installed", hookComponent: shim.hook.component, relative: (target) => path.relative(rig.root, target).split(path.sep).join("/"),
         turnTimeoutMs: 20_000, auditSettleMs: 0 });
-      if (result.kind !== "stronger") throw new Error("the seam's native turn was weaker: " + JSON.stringify(result.outcome));
+      if (result.kind !== "stronger" && variant.scenario === undefined) throw new Error("the seam's native turn was weaker: " + JSON.stringify(result.outcome));
+      if (result.kind !== "stronger") {
+        // A weaker outcome on the shim's harness stage, carried exactly as the production runner carries it.
+        weaker = result;
+        const trusted: TrustedBootstrapObservation = { ...raw.trusted, stages: { probe, harness: { ...shim, harness: { ...shim.harness!, ...carriedTurnOutcome(result.outcome) } } } };
+        return { ...raw, trusted, probe: controlsFromTrusted(trusted, "probe"), harness: controlsFromTrusted(trusted, "harness"),
+          controlObservation: controlObservationOfTrusted(trusted, d) } as typeof raw;
+      }
       // STOOD IN: the creation-time token report stays the shim's (the launcher compares it with the shim creator's inspection).
       const harness = { ...result.stage, hook: { ...result.stage.hook, tokenFacts: shim.hook.tokenFacts } } as TrustedStageObservation;
       variant.edit?.(harness);
@@ -1292,7 +1312,7 @@ async function seamEstablish(tag: string, variant: SeamVariant = {}) {
     route: "stream-json", challenge: evidenceDigest({ seam: tag, run: SEAM_RUN }), runRegistryWorkRoot: rig.root, harnessTurn: "request" as const };
   try {
     const outcome = await rig.launcher.establish(request).catch((error: Error) => ({ established: false as const, reason: error.message }));
-    return { outcome, produced, turn };
+    return { outcome, produced, turn, weaker };
   } finally {
     // An established worker owns its lease (the launcher closes it with the worker); a refused one is closed here.
     try { endpoint.close(); } catch { /* owned by the established worker */ }
@@ -1315,6 +1335,18 @@ describe.skipIf(!NATIVE)("row G — the seam: REAL observer, launcher, verifier,
     expect(outcome.receipts.trusted!.stages.harness.harness).toEqual(produced!.harness);
     expect(launcherIssuanceOf(outcome)?.issuance.bootstrapDigest).toBe(evidenceDigest(outcome.receipts));
   }, 90_000);
+
+  test("round 31: a route condition on the claude stream framing reaches the real launcher, which seals the digest of the per-attempt record the observer wrote", async () => {
+    const { outcome, weaker } = await seamEstablish("route-condition", { scenario: ["sandbox"], cap: 3 });
+    if (!outcome.established) throw new Error(outcome.reason);
+    if (weaker?.kind !== "weaker" || !("routeCondition" in weaker.outcome)) throw new Error("no route condition: " + JSON.stringify(weaker));
+    const record = (weaker.outcome as { readonly routeCondition: HarnessTurnRouteConditionRecord }).routeCondition;
+    expect(record.condition).toBe("harness-sandbox-precedes-os");
+    expect(outcome.receipts.harnessStage).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "unavailable:harness-sandbox-precedes-os",
+      turnRouteConditionDigest: evidenceDigest(record) });
+    // The sealed bootstrap carries the observer's own record, unchanged.
+    expect((outcome.receipts.trusted!.stages.harness.harness as unknown as { turnOutcomeDetail: { routeCondition: unknown } }).turnOutcomeDetail.routeCondition).toEqual(record);
+  }, 120_000);
 
   for (const [variant, options, refusal] of [
     ["a record edited in place after the observer produced it (refused by the verifier's whole-record digest)",

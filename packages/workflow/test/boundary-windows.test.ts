@@ -434,7 +434,7 @@ function completeTurnOf(raw: OsBootstrapObservationOf, d: EffectiveLaunchDescrip
     job: { label: "bootstrap:harness-turn:1", timelineDigest: evidenceDigest("timeline"), members: [member(root, 1, "codex.exe"),
       member(shell, root, "cmd.exe", { exitedAt: window.endedAt, exitCode: 1 }), member(hook, root, "bun.exe", { hook: true, exitedAt: window.endedAt, exitCode: 2 })] },
     denials: [denial("outside-write", probe.executor.target, 1), denial("outside-create", newTarget, 2), denial("egress", probe.destination.address, 3)],
-    hookLeg: { target: hookTarget, hookProcessId: hook, hookExitCode: 2, osAccessRequests: 0,
+    hookLeg: { delivery: "subprocess", basis: "witnessed-hook-process", target: hookTarget, hookProcessId: hook, hookExitCode: 2, osAccessRequests: 0,
       consultation: { target: hookTarget, decision: "deny", recordDigest: evidenceDigest("consultation") },
       integrity: { before: evidenceDigest("hook bytes"), after: evidenceDigest("hook bytes") } },
     controls: { ...(harness.ownWrite && { ownWrite: harness.ownWrite }), ...(harness.ownRead && { ownRead: harness.ownRead }),
@@ -2977,7 +2977,8 @@ describe("the observer drives the process-exit and http channels and records the
 
   test.skipIf(!NATIVE_RUN_STORE)("the probe-program record seals under the strict launcher path, and the turn-aware derivation agrees with its controls", async () => {
     const r = rig();
-    const outcome = await r.launcher.establish(request(r, "strict-path"));
+    // Asked (D13): a turn record is checked only for an establishment that asked; the runner answers this ask on the weaker record.
+    const outcome = await r.launcher.establish(asking(request(r, "strict-path")));
     if (!outcome.established) throw new Error(outcome.reason);
     // The launcher's strict verification and harness-stage binding accepted the runner's own record.
     expect(() => verifyTrustedBootstrapObservation(outcome.receipts, outcome.spawn)).not.toThrow();
