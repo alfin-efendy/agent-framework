@@ -57,8 +57,8 @@ export type {
   HostTurnFeedFacts, HostFeedFact, HostInteractionFacts, HostChatFacts,
 } from "./host.ts";
 
-export { SEAM_OWNERS } from "./seams.ts";
+export { PERMISSION_TRIAL_HOOK_ANSWERS, SEAM_OWNERS } from "./seams.ts";
 export type {
   SeamName, ProbeOperation, ProbeOperationOutcome, ProbeHeldOperation, ProbeOperationDispatcher, OperationProcessObserver,
-  PermissionTrial, EnforcementPermissionKey, OsExecutorProbe, ProbeWorkerBrokers, ProbeBrokerRefusals, UsageLedgerProbe,
+  PermissionTrial, PermissionTrialHook, EnforcementPermissionKey, OsExecutorProbe, ProbeWorkerBrokers, ProbeBrokerRefusals, UsageLedgerProbe,
 } from "./seams.ts";

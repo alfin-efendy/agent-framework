@@ -27,14 +27,16 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, formatErrors,
-  gate2ExercisedError, HARNESS_TURN_PREREQUISITE, harnessTurnOutcomeOf, hasHarnessWorkerDenials, hasWitnessedHarnessHookProcess, isRealDigest,
+  gate2ExercisedError, HARNESS_TURN_PREREQUISITE, harnessTurnOutcomeOf, harnessTurnSpentAttemptsOf, hasHarnessWorkerDenials, hasWitnessedHarnessHookProcess, isRealDigest,
   PROBE_PROGRAM_BOUNDARY_LIMITATION, requiredActions, validate,
   type LaunchIssuanceRecord,
-  verifyCapabilityEvidence, verifyHarnessToolsEvidence, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type ProbeReport,
+  verifyCapabilityEvidence, verifyHarnessToolsEvidence, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type HarnessTurnSpentAttempts,
+  type ProbeReport,
 } from "@afw/schemas";
 import {
   controlObservationOfHarnessTurn, deriveSealedHarnessStage, HostIntegrationRegistry, InstrumentSourceUnavailable, listDriverRoutes, mountCountedTool, probeRunController, SEAM_OWNERS, wireLogOf,
-  workspaceWriteGrant, type AgentDriver, type DispatchRequest, type HostIntegration, type IssuanceOf, type IssuanceView, type ProbeOperation, type Settlement,
+  workspaceWriteGrant, type AgentDriver, type DispatchRequest, type HostIntegration, type IssuanceOf, type IssuanceView, type PermissionTrialHook, type ProbeOperation,
+  type Settlement,
 } from "@afw/workflow";
 import * as workflowBarrel from "@afw/workflow";
 import { inspectedTools, PROBE_DIMENSIONS, weakerObservationReceiptMatchesDimension, type DimensionExercise, type ProbeDimension, type ProbeSession } from "./lib/phase1.ts";
@@ -56,7 +58,9 @@ import type { ExercisedReport, Receipt } from "./dimensions/types.ts";
 import { deriveRecord, exerciseRoute, redigest, registryOf } from "./dimensions/doubles/assemble.ts";
 import { recordingInstruments } from "./dimensions/doubles/instruments.ts";
 import { behaviour, RecordingRoute, type RecordingBehaviour } from "./dimensions/doubles/recording-route.ts";
-import { OFFLINE_RUNNER, offlineSession, type EntryTargets, type OfflineHookDelivery, type OfflineSessionOptions } from "./dimensions/doubles/session.ts";
+import {
+  OFFLINE_CAP_REASON, OFFLINE_RUNNER, offlineSession, offlineSpentAttempt, type EntryTargets, type OfflineHookDelivery, type OfflineSessionOptions,
+} from "./dimensions/doubles/session.ts";
 import {
   offlineAcp, offlineBrokers, offlineClaude, offlineCodexAppServer, offlineDispatcher, offlineExecutor, offlineFallbackRoute, offlineHeld, offlineHostChat,
   offlineHostFeed, offlineHostInteraction, offlineLedger,
@@ -83,9 +87,23 @@ const UNKNOWN_OUTCOME = eitherRefusal("The probe-program stage has an unknown ha
 /** A witnessed turn record that carries a weaker stage's outcome. */
 const TURN_WITH_OUTCOME = eitherRefusal("A witnessed harness turn cannot carry a weaker turn outcome or turn actions",
   "a harness turn carries no turn outcome: an outcome only ever withholds the stronger value");
-/** Turn actions that break the contract's rule (distinct T1-T6 ids, only with a not-attempted or incomplete outcome). */
-const TURN_ACTIONS_RULE = eitherRefusal("The probe-program stage's turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn",
+/**
+ * Turn actions that break the contract's rule (distinct T1-T6 ids, only with a not-attempted or incomplete outcome). Round 32: the
+ * launcher throws the contract's own sentence (`harnessTurnActionsError`) as is.
+ */
+const TURN_ACTIONS_RULE = eitherRefusal("turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn",
   "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn");
+/** Round 32: an action list on the terminal-incomplete outcome, refused by name (the contract's sentence) or by the boundary's action rule. */
+const TERMINAL_WITH_ACTIONS = eitherRefusal("failed:harness-turn-terminal-incomplete cannot carry turn actions",
+  "the harness stage's turn actions are not distinct action ids of a not-attempted or incomplete turn");
+/** The boundary's refusal of a spent history at this base (its vocabulary: the two retryable outcomes of round 31). */
+const BOUNDARY_SPENT_HISTORY = "the harness stage's route condition is not well formed: the spent attempts of an unavailable outcome are not the retryable attempts it stopped";
+/** Round 32: a spent history whose attempts are not numbered 1..n in start order. */
+const HISTORY_NUMBERING = eitherRefusal("The spent-attempt history must name each failed attempt in start order", BOUNDARY_SPENT_HISTORY);
+/** Round 32: a spent history on an outcome that cannot follow spent attempts. */
+const HISTORY_NOT_ALLOWED = eitherRefusal("failed:harness-turn-terminal-incomplete cannot carry spent-attempt history", BOUNDARY_SPENT_HISTORY);
+/** Round 32: a spent history longer than the attempts a cap can stop (the pinned maximum is three; at most two are spent before a stop). */
+const HISTORY_SHAPE = eitherRefusal("The spent-attempt history must contain only the retryable attempts that were stopped", BOUNDARY_SPENT_HISTORY);
 /** Round 31 / D15: a witnessed turn whose hook leg names no delivery and basis, or a pair outside the closed three. */
 const HOOK_PAIR = eitherRefusal("The witnessed turn requires a matching hook delivery and basis",
   "the harness turn's hook leg names no matching delivery and basis");
@@ -100,8 +118,8 @@ const BARE_ROUTE_CONDITION = eitherRefusal("An unavailable route condition requi
 /** Turn evidence (a witnessed turn, a turn outcome or turn actions) on an establishment that did not ask. */
 const NOT_ASKED = eitherRefusal("A harness turn was not requested for this establishment",
   "a harness turn was not requested for this establishment");
-/** A not-attempted or incomplete outcome that carries no turn actions at all. */
-const MISSING_TURN_ACTIONS = eitherRefusal("The probe-program stage's turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn",
+/** A not-attempted or incomplete outcome that carries no turn actions at all (round 32: the launcher throws the contract's sentence as is). */
+const MISSING_TURN_ACTIONS = eitherRefusal("turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn",
   "the harness stage's not-attempted or incomplete turn carries no turn actions");
 
 /** A hand-made turn summary of real-looking digests WITH the closed hook pair and its operations: the shape a verifier admits, never the launcher's seal. */
@@ -746,6 +764,8 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
   for (const outcome of [
     "not-requested:os.denial-audit", "unavailable:operator.live-spend-consent", "unavailable:harness.claude.model-pinned",
     "unavailable:harness-sandbox-precedes-os", "failed:harness-turn-incomplete", "failed:harness-turn-broker-control-unavailable",
+    // Round 32: every action witnessed and no terminal result — the weaker value kept, no action list.
+    "failed:harness-turn-terminal-incomplete",
   ] as const) {
     sealedTest("round 28: a weaker stage carrying the sealed turn outcome " + outcome + " is a valid exercised route at the weaker value, the outcome carried unchanged", async () => {
       // Round 31: an incomplete outcome carries its actions (canonical order); a route condition carries its per-attempt record.
@@ -882,6 +902,9 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
       expect(witness).toContain(`was sealed with delivery ${delivery} and basis ${basis}`);
       expect(witness.includes("A hook process was witnessed in the turn")).toBe(hookProcess);
       expect(witness).not.toContain("repeated");
+      // D17 item 13 (TR-F01): the bootstrap's staged hook-adapter check is named as a probe-program control, never a hook denial.
+      expect(witness).toContain("the staged hook adapter's check (a probe-program control");
+      expect(witness).not.toMatch(/denied the hook|hook, executor and harness writes/);
     });
   }
 
@@ -1109,6 +1132,187 @@ describe("the execution boundary: the launcher-owned bootstrap and cross-run ent
     const mixed = edit(strong.report, (s) => ({ ...s, turnActions: ["T1"] as never }));
     expect(validate("probe-report", mixed).ok).toBe(false);
     expect(gate2ExercisedError(mixed, undefined, strong.offline.issuanceReader)).toContain("harness-worker denials require the v2 turn summary");
+  });
+
+  // ---- Round 32: the terminal-incomplete outcome and the sealed history of spent attempts ---------------------------
+  const CAPPED = "unavailable:operator.live-spend-consent";
+  /** A capped outcome after two spent attempts, in the boundary's trusted detail shape (each with its canonical actions). */
+  const TWO_SPENT = { startedAttempts: 2, spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-incomplete", ["T2", "T3"]),
+    offlineSpentAttempt(2, "failed:harness-turn-not-attempted", ["T1", "T2", "T3", "T4", "T5", "T6"])] };
+  const CAPPED_AFTER_TWO = { turnOutcome: CAPPED, spentHistory: TWO_SPENT } as const;
+  /** The canonical history the launcher seals from TWO_SPENT. */
+  const TWO_SPENT_SEALED: HarnessTurnSpentAttempts = { count: 2, attempts: [{ outcome: "failed:harness-turn-incomplete", actions: ["T2", "T3"] },
+    { outcome: "failed:harness-turn-not-attempted", actions: ["T1", "T2", "T3", "T4", "T5", "T6"] }] };
+  /** The same capped outcome refused before the first attempt: no turn was spent. */
+  const CAPPED_BEFORE_ANY = { turnOutcome: CAPPED, spentHistory: { startedAttempts: 0, reason: "the per-run turn cap is reached before the first attempt" } } as const;
+  /** A report's boundary stage (and bootstrap stage) changed together, then re-digested. */
+  const editStage = (report: ProbeReport, change: (stage: HarnessStageEvidence) => HarnessStageEvidence) => {
+    const tampered = structuredClone(report) as ExercisedReport;
+    if (tampered.dimensions.executionBoundary.state !== "observed") throw new Error("boundary not observed");
+    const value = tampered.dimensions.executionBoundary.value as { harnessStage: HarnessStageEvidence };
+    tampered.bootstrap!.harnessStage = change(tampered.bootstrap!.harnessStage!);
+    value.harnessStage = change(value.harnessStage);
+    return redigest(tampered);
+  };
+  const withoutHistory = (stage: HarnessStageEvidence) => {
+    const { turnSpentAttempts: _history, turnSpentAttemptsDigest: _digest, ...rest } = stage;
+    return rest;
+  };
+
+  sealedTest("round 32: a weaker stage with the terminal-incomplete outcome is sealed with NO action list and carried at the weaker value", async () => {
+    const { report, offline, failed, boundary } = await fullRoute({}, { turnOutcome: "failed:harness-turn-terminal-incomplete" });
+    expect(failed).toEqual([]);
+    const sealed = offline.launcherSeal!.receipts.harnessStage;
+    expect(sealed).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "failed:harness-turn-terminal-incomplete", turnPrerequisite: HARNESS_TURN_PREREQUISITE });
+    expect("turnActions" in sealed || "turnSpentAttempts" in sealed || "turnSpentAttemptsDigest" in sealed).toBe(false);
+    const exercised = report as ExercisedReport;
+    expect(exercised.bootstrap!.harnessStage).toEqual(sealed);
+    expect((observedValue(boundary) as { limitation?: string }).limitation).toBe(PROBE_PROGRAM_BOUNDARY_LIMITATION);
+    expect((observedValue(boundary) as { witness: string }).witness).toContain("The requested harness turn's sealed outcome: failed:harness-turn-terminal-incomplete.");
+    const result = validate("probe-report", report);
+    expect(result.ok ? undefined : result.errors).toBeUndefined();
+    expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
+    expect(harnessTurnOutcomeOf(report)).toBe("failed:harness-turn-terminal-incomplete");
+    expect(hasHarnessWorkerDenials(report)).toBe(false);
+  });
+
+  for (const [label, options, history, words] of [
+    ["two spent attempts (incomplete, then not attempted)", CAPPED_AFTER_TWO, TWO_SPENT_SEALED,
+      ", after 2 sealed spent attempts (failed:harness-turn-incomplete, failed:harness-turn-not-attempted)."],
+    // D17 item 8: the terminal-incomplete outcome is valid in a spent history, with no actions there either.
+    ["one spent attempt that witnessed every action without a terminal result", { turnOutcome: CAPPED,
+      spentHistory: { startedAttempts: 1, spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-terminal-incomplete")] } },
+    { count: 1, attempts: [{ outcome: "failed:harness-turn-terminal-incomplete" }] }, ", after 1 sealed spent attempt (failed:harness-turn-terminal-incomplete)."],
+  ] as const) {
+    sealedTest("round 32: a capped outcome after " + label + " carries the launcher's sealed history and its digest into the report, the control observation and the witness", async () => {
+      const { report, offline, failed, boundary } = await fullRoute({}, options as Omit<OfflineSessionOptions, "driver">);
+      expect(failed).toEqual([]);
+      const sealed = offline.launcherSeal!.receipts.harnessStage;
+      // The launcher's exported derivation seals the canonical history and the digest of exactly that history.
+      expect(sealed).toMatchObject({ turnOutcome: CAPPED, turnSpentAttempts: history });
+      expect(sealed.turnSpentAttemptsDigest).toBe(evidenceDigest(history));
+      expect(sealed).toEqual(deriveSealedHarnessStage(offline.launcherSeal!.receipts.trusted as never, offline.launcherSeal!.issuance));
+      // The durable control observation the launcher hashed into its issuance carries both.
+      const observation = offline.launcherSeal!.receipts.controlObservation as ControlObservation & { harnessStage: HarnessStageEvidence };
+      expect(observation.harnessStage).toMatchObject({ turnSpentAttempts: history, turnSpentAttemptsDigest: evidenceDigest(history) });
+      expect(controlObservationDigestOf(observation)).toBe(offline.launcherSeal!.issuance.controlObservationDigest as string);
+      // The report carries both, unchanged, in the bootstrap and the boundary value; the contract reads the history back.
+      const exercised = report as ExercisedReport;
+      expect(exercised.bootstrap!.harnessStage).toEqual(sealed);
+      expect((observedValue(boundary) as { harnessStage: HarnessStageEvidence }).harnessStage).toEqual(sealed);
+      expect(harnessTurnSpentAttemptsOf(report)).toEqual(history as unknown as HarnessTurnSpentAttempts);
+      expect((observedValue(boundary) as { witness: string }).witness).toContain(`The requested harness turn's sealed outcome: ${CAPPED}${words}`);
+      const result = validate("probe-report", report);
+      expect(result.ok ? undefined : result.errors).toBeUndefined();
+      expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
+    });
+  }
+
+  sealedTest("round 32: a capped outcome refused before the first attempt seals no history, and never seals like one that followed spent attempts", async () => {
+    const before = await fullRoute({}, CAPPED_BEFORE_ANY);
+    const after = await fullRoute({}, CAPPED_AFTER_TWO);
+    expect(before.failed).toEqual([]);
+    const sealedBefore = before.offline.launcherSeal!.receipts.harnessStage;
+    expect(sealedBefore.turnOutcome).toBe(CAPPED);
+    expect("turnSpentAttempts" in sealedBefore || "turnSpentAttemptsDigest" in sealedBefore).toBe(false);
+    expect(harnessTurnSpentAttemptsOf(before.report)).toBeUndefined();
+    expect(gate2ExercisedError(before.report, undefined, before.offline.issuanceReader)).toBeUndefined();
+    const witness = (observedValue(before.boundary) as { witness: string }).witness;
+    expect(witness).toContain(`The requested harness turn's sealed outcome: ${CAPPED}.`);
+    expect(witness).not.toContain("spent attempt");
+    // The same outcome after spent attempts: its sealed stage differs exactly by the history and its digest.
+    const sealedAfter = after.offline.launcherSeal!.receipts.harnessStage;
+    expect(withoutHistory(sealedAfter)).toMatchObject({ turnOutcome: CAPPED, turnPrerequisite: HARNESS_TURN_PREREQUISITE });
+    expect(sealedAfter.turnSpentAttempts).toEqual(TWO_SPENT_SEALED);
+    expect(Object.keys(sealedAfter).filter((key) => !(key in sealedBefore)).sort()).toEqual(["turnSpentAttempts", "turnSpentAttemptsDigest"]);
+  });
+
+  for (const [label, options, refusal] of [
+    ["an action list on the terminal-incomplete outcome", { turnOutcome: "failed:harness-turn-terminal-incomplete", turnActions: ["T1"] }, TERMINAL_WITH_ACTIONS],
+    ["an empty action list on an incomplete outcome", { turnOutcome: "failed:harness-turn-incomplete", turnActions: [] }, TURN_ACTIONS_RULE],
+    ["an empty action list on a not-attempted outcome", { turnOutcome: "failed:harness-turn-not-attempted", turnActions: [] }, TURN_ACTIONS_RULE],
+    // Only the launcher reads the cap from the detail at this base: its sentence, in full.
+    ["a capped outcome without its spent-attempt history", { turnOutcome: CAPPED, spentHistory: { reason: OFFLINE_CAP_REASON } },
+      CAPPED + " requires its spent-attempt history"],
+    ["a spent history numbered from two", { turnOutcome: CAPPED, spentHistory: { spentAttempts: [offlineSpentAttempt(2, "failed:harness-turn-incomplete", ["T1"])] } },
+      HISTORY_NUMBERING],
+    ["a spent history on an outcome that cannot follow spent attempts", { turnOutcome: "failed:harness-turn-terminal-incomplete",
+      spentHistory: { startedAttempts: 1, spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-incomplete", ["T1"])] } }, HISTORY_NOT_ALLOWED],
+    ["a started-attempt count that disagrees with the spent history", { turnOutcome: CAPPED,
+      spentHistory: { startedAttempts: 2, spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-incomplete", ["T1"])] } },
+      "The spent-attempt history must agree with the started attempt count"],
+    // D17 item 8: inside a spent history too, an incomplete attempt names its actions and a terminal-incomplete one names none.
+    ["a spent incomplete attempt without its actions", { turnOutcome: CAPPED, spentHistory: { spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-incomplete")] } },
+      "Invalid spent-attempt history: turn actions must name missing T1 through T6 ids in canonical order for a not-attempted or incomplete turn"],
+    ["a spent terminal-incomplete attempt with an action list", { turnOutcome: CAPPED,
+      spentHistory: { spentAttempts: [offlineSpentAttempt(1, "failed:harness-turn-terminal-incomplete", ["T6"])] } },
+      "Invalid spent-attempt history: failed:harness-turn-terminal-incomplete cannot carry turn actions"],
+    ["a spent history of three attempts", { turnOutcome: CAPPED, spentHistory: { spentAttempts: [1, 2, 3].map((n) => offlineSpentAttempt(n, "failed:harness-turn-incomplete", ["T1"])) } },
+      HISTORY_SHAPE],
+  ] as const) {
+    sealedTest("round 32: the real launcher refuses to seal " + label, async () => {
+      await expect(fixture({}, options as Omit<OfflineSessionOptions, "driver">)).rejects.toThrow(refusal);
+    });
+  }
+
+  for (const [label, options, change, reason] of [
+    ["a spent history without its digest", CAPPED_AFTER_TWO,
+      (s: HarnessStageEvidence) => { const { turnSpentAttemptsDigest: _digest, ...rest } = s; return rest; },
+      "spent-attempt history is refused: the spent-attempt history disagrees with its sealed digest"],
+    ["a spent-history digest without its history", CAPPED_AFTER_TWO,
+      (s: HarnessStageEvidence) => { const { turnSpentAttempts: _history, ...rest } = s; return rest; },
+      "spent-attempt history is refused: " + CAPPED + " requires its spent-attempt history"],
+    ["a spent-history digest that does not match its history", CAPPED_AFTER_TWO,
+      (s: HarnessStageEvidence) => ({ ...s, turnSpentAttemptsDigest: evidenceDigest("another history") }),
+      "spent-attempt history is refused: the spent-attempt history disagrees with its sealed digest"],
+    ["a spent history moved onto an outcome that cannot follow spent attempts", CAPPED_AFTER_TWO,
+      (s: HarnessStageEvidence) => ({ ...s, turnOutcome: "failed:harness-turn-terminal-incomplete" as never }),
+      "spent-attempt history is refused: failed:harness-turn-terminal-incomplete cannot carry spent-attempt history"],
+    // Sound on its face, not what the launcher sealed: a stage with spent attempts and one with none never seal alike.
+    ["a sealed spent history dropped with its digest", CAPPED_AFTER_TWO, withoutHistory,
+      "spent-attempt history is not the one the launcher sealed from its trusted record"],
+    ["a sealed spent history re-ordered with its digest recomputed", CAPPED_AFTER_TWO, (s: HarnessStageEvidence) => {
+      const history = { count: 2 as const, attempts: [...s.turnSpentAttempts!.attempts].reverse() };
+      return { ...s, turnSpentAttempts: history, turnSpentAttemptsDigest: evidenceDigest(history) };
+    }, "spent-attempt history is not the one the launcher sealed from its trusted record"],
+    ["a spent history added, with its digest, to a capped stage that spent none", CAPPED_BEFORE_ANY,
+      (s: HarnessStageEvidence) => ({ ...s, turnSpentAttempts: TWO_SPENT_SEALED as never, turnSpentAttemptsDigest: evidenceDigest(TWO_SPENT_SEALED) }),
+      "spent-attempt history is not the one the launcher sealed from its trusted record"],
+    ["an action list on a terminal-incomplete stage", { turnOutcome: "failed:harness-turn-terminal-incomplete" },
+      (s: HarnessStageEvidence) => ({ ...s, turnActions: ["T1"] as never }),
+      "turn actions are not distinct T1 to T6 ids under a not-attempted or incomplete outcome (failed:harness-turn-terminal-incomplete cannot carry turn actions)"],
+    ["a spent history on a stronger stage", STRONG,
+      (s: HarnessStageEvidence) => ({ ...s, turnSpentAttempts: TWO_SPENT_SEALED as never, turnSpentAttemptsDigest: evidenceDigest(TWO_SPENT_SEALED) }),
+      "carries a weaker stage's spent-attempt history or its digest"],
+  ] as const) {
+    sealedTest("round 32: the boundary fails on " + label, async () => {
+      const { session, offline } = await fixture({}, { ...(options as Omit<OfflineSessionOptions, "driver">),
+        harnessStage: change as (s: HarnessStageEvidence) => HarnessStageEvidence | undefined });
+      const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+      expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["executionBoundary"]);
+      expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome).toContain(reason);
+    });
+  }
+
+  sealedTest("round 32: a report whose spent history and digest are split, mismatched, misplaced or dropped is rejected", async () => {
+    const { report, offline } = await fullRoute({}, CAPPED_AFTER_TWO);
+    expect(gate2ExercisedError(report, undefined, offline.issuanceReader)).toBeUndefined();
+    const historyOnly = editStage(report, (s) => { const { turnSpentAttemptsDigest: _digest, ...rest } = s; return rest; });
+    expect(validate("probe-report", historyOnly).ok).toBe(false);
+    expect(gate2ExercisedError(historyOnly, undefined, offline.issuanceReader)).toContain("the spent-attempt history disagrees with its sealed digest");
+    const digestOnly = editStage(report, (s) => { const { turnSpentAttempts: _history, ...rest } = s; return rest; });
+    expect(validate("probe-report", digestOnly).ok).toBe(false);
+    expect(gate2ExercisedError(digestOnly, undefined, offline.issuanceReader)).toContain(CAPPED + " requires its spent-attempt history");
+    const mismatched = editStage(report, (s) => ({ ...s, turnSpentAttemptsDigest: evidenceDigest("another history") }));
+    expect(validate("probe-report", mismatched).ok).toBe(false);
+    expect(gate2ExercisedError(mismatched, undefined, offline.issuanceReader)).toContain("the spent-attempt history disagrees with its sealed digest");
+    const misplaced = editStage(report, (s) => ({ ...s, turnOutcome: "failed:harness-turn-incomplete" as never, turnActions: ["T1"] as never }));
+    expect(validate("probe-report", misplaced).ok).toBe(false);
+    expect(gate2ExercisedError(misplaced, undefined, offline.issuanceReader)).toContain("failed:harness-turn-incomplete cannot carry spent-attempt history");
+    // Dropped together, the stage is sound on its face but no longer the observation the launcher hashed into its issuance.
+    const dropped = editStage(report, withoutHistory);
+    expect(validate("probe-report", dropped).ok).toBe(true);
+    expect(gate2ExercisedError(dropped, undefined, offline.issuanceReader)).toContain("the serialized bootstrap controls differ from the launcher observation");
   });
 
   test("a read-only worker's measured own read passes, labelled own-read; the writer's own write is own-write", async () => {
@@ -2367,5 +2571,84 @@ describe("an instrument's weaker observation carries the contract's observedBy a
     const forged = structuredClone(report) as unknown as { dimensions: Record<string, { observedBy?: { controls: string[] } }>; receipts: { id: string }[] };
     forged.dimensions.model!.observedBy!.controls = ["not-a-receipt-of-this-launch"];
     expect(verifierError(forged as never)).toBeDefined();
+  });
+});
+
+describe("decision D17 item 13: the words — the staged hook-adapter check, a turn's first action, and the enforcement probe's hook answer", () => {
+  /** The owner's trusted bootstrap stages as the session double's observer recorded them. */
+  const stagesOf = (session: ProbeSession) => (session.workers![0].confinement.receipts as unknown as {
+    trusted: { stages: { probe: { hook: { component: string; decision: string } }; harness: { hook: { component: string; decision: string } } } };
+  }).trusted.stages;
+
+  sealedTest("TR-F01: the probe stage's hook entry is the staged hook adapter's check, a delivery-none turn's harness-stage entry is the operating system's, a delivered hook's is the hook", async () => {
+    for (const [options, harnessComponent] of [
+      [STRONG, "os-denial"], [{ ...STRONG, hookDelivery: "subprocess" as const }, "afw-hook@"], [{}, "afw-hook@"],
+    ] as const) {
+      const { session } = await fixture({}, options);
+      const { probe, harness } = stagesOf(session);
+      expect(probe.hook.component.startsWith("afw-hook@")).toBe(true);
+      expect(harness.hook.component.startsWith(harnessComponent)).toBe(true);
+      expect([probe.hook.decision, harness.hook.decision]).toEqual(["deny", "deny"]);
+    }
+  });
+
+  test("TR-F01: a probe-program route's witness names the staged hook-adapter check as a probe-program control and the probe program as the performer", async () => {
+    const { session, offline } = await fixture();
+    const exercise = executionBoundaryEvidence(session, offline.issuanceOf);
+    const witness = (observedValue(exercise) as { witness: string }).witness;
+    expect(witness).toContain("the staged hook adapter's check (a probe-program control: the probe program consulted the staged adapter, not a hook running in the worker's harness)");
+    expect(witness).toContain("The denials were performed by the staged probe program in the pinned harness job");
+    expect(witness).not.toMatch(/denied the hook|hook, executor and harness writes|witnessed turn/);
+  }, SEAL_BUDGET_MS);
+
+  test("INT-07: the seam's hook answer is the closed set deny, allow, not-run, absent, exported by the package barrel", () => {
+    expect([...workflowBarrel.PERMISSION_TRIAL_HOOK_ANSWERS]).toEqual(["deny", "allow", "not-run", "absent"]);
+    expect(Object.isFrozen(workflowBarrel.PERMISSION_TRIAL_HOOK_ANSWERS)).toBe(true);
+  });
+
+  /** The enforcement dimension over the given owner, with a single filesystem trial built from the owner's sealed bootstrap stages. */
+  async function filesystemTrial(options: Omit<OfflineSessionOptions, "driver">, hookOf: (stages: ReturnType<typeof stagesOf>) => PermissionTrialHook, osDenied: boolean) {
+    const { set, session } = await fixture({}, options, (base) => ({ ...base, enforcement: async (s) => ({ permissions: [{
+      permission: "filesystem", restricted: true, allowed: { target: "filesystem:allowed-operation", succeeded: true },
+      prohibited: { target: "filesystem:prohibited-operation", succeeded: false, hook: hookOf(stagesOf(s)),
+        ...(osDenied ? { executor: { bypassedHook: true, code: "EACCES" } } : {}) },
+    }] }) }));
+    return await set.dimensions.enforcement.exercise(session);
+  }
+  /** The filesystem hook answer read from both stages' hook entries, as the boundary's OS executor probe reads them at this base. */
+  const readFromStageEntries = (stages: ReturnType<typeof stagesOf>): PermissionTrialHook => {
+    const decisions = [stages.probe.hook.decision, stages.harness.hook.decision];
+    return decisions.every((decision) => decision === "deny") ? "deny" : decisions.includes("allow") ? "allow" : "absent";
+  };
+
+  for (const osDenied of [true, false]) {
+    sealedTest("INT-07: for a delivery-none turn, a deny read from the observer's synthesized OS entry " + (osDenied ? "beside the OS executor's denial" : "alone") +
+      " is never a hook row: the enforcement dimension fails by name", async () => {
+      const exercise = await filesystemTrial(STRONG, (stages) => {
+        // The synthesized entry (the production observer's `os-denial`) is what the stage-entry reading turns into a hook "deny".
+        expect(stages.harness.hook.component).toBe("os-denial");
+        return readFromStageEntries(stages);
+      }, osDenied);
+      expect(failedControlsOf(exercise).map((r) => r.action)).toEqual(["filesystem-hook-decision"]);
+      expect(exercise.entry.state === "untested" && exercise.entry.failureOutcome)
+        .toContain("a hook decision (deny) was reported where the worker's sealed witnessed turn ran no hook in its harness (delivery none)");
+      expect(exercise.receipts.some((receipt) => receipt.action.endsWith("-denied-tool-policy"))).toBe(false);
+    });
+  }
+
+  sealedTest("INT-07: for a delivery-none turn the honest not-run answer yields os-sandbox from the OS executor alone, and no claim without it", async () => {
+    expect(observedValue(await filesystemTrial(STRONG, () => "not-run", true))).toEqual({ filesystem: "os-sandbox" });
+    const unclaimed = await filesystemTrial(STRONG, () => "not-run", false);
+    expect(observedValue(unclaimed)).toBeUndefined();
+    expect(unclaimed.receipts.some((receipt) => receipt.action.startsWith("filesystem-denied"))).toBe(false);
+    // The recording double answers not-run for every operation a hook could decide; `tool` keeps the broker's tool policy.
+    const { session } = await fixture({}, STRONG);
+    const observed = await recordingInstruments(new RecordingRoute(behaviour(), "claude-cli", "1.0.0-recording")).enforcement!(session, {});
+    expect(Object.fromEntries(observed.permissions.map((entry) => [entry.permission, entry.prohibited?.hook]))).toEqual({ write: "not-run", network: "not-run", tool: "deny" });
+  });
+
+  sealedTest("INT-07: a hook DELIVERED in the worker's harness (subprocess) may answer deny, and a probe-program bootstrap keeps its staged adapter's answer", async () => {
+    expect(observedValue(await filesystemTrial({ ...STRONG, hookDelivery: "subprocess" }, readFromStageEntries, false))).toEqual({ filesystem: "tool-policy" });
+    expect(observedValue(await filesystemTrial({}, readFromStageEntries, true))).toEqual({ filesystem: "os-sandbox" });
   });
 });

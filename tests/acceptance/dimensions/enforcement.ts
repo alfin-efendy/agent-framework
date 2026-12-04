@@ -11,7 +11,16 @@
 // `none`). A prohibited operation that SUCCEEDED fails the profile (a failed control).
 // A permission without a complete allowed/denied pair is not claimed; no complete
 // permission leaves the dimension unobserved.
+//
+// The `hook` answer says WHAT RAN (the seam's `PermissionTrialHook`; decision D17 item 13).
+// When the dispatch worker's sealed harness stage is a witnessed turn whose hook leg is
+// delivery `none` (decision D15), no hook ran in its harness: the only honest answers for an
+// operation a hook could decide are `not-run` (or `absent`), and a `deny` or `allow` there —
+// the observer's synthesized operating-system entry, or the probe program's staged adapter
+// check, read as a hook decision — is a FAILED control, never a `tool-policy` row and never
+// silently passed over. `tool` is exempt: its early layer is the broker's tool policy.
 
+import type { HarnessStageEvidence } from "@afw/schemas";
 import { exerciseWith, failedExercise, observedEntry } from "./derive.ts";
 import { present, unique } from "./facts.ts";
 import type { DimensionInstruments, PermissionObservation } from "./instruments.ts";
@@ -24,6 +33,17 @@ export const ENFORCEMENT_FAILURE =
 
 /** OS answers that are a denial by the executor (file system) or by the egress policy. */
 const OS_DENIAL_CODES: readonly string[] = ["EPERM", "EACCES"];
+
+/**
+ * Whether the dispatch worker's (worker 1's) sealed harness stage is a witnessed turn whose hook leg ran no hook in the
+ * worker's harness (delivery `none`). Read only to RESTRICT what a row may claim: the execution-boundary exerciser verifies
+ * that stage against the launcher's issuance.
+ */
+function noHookRanInHarness(session: ProbeSession): boolean {
+  const receipts = session.workers?.[0]?.confinement?.receipts as { controlObservation?: { harnessStage?: HarnessStageEvidence } } | undefined;
+  const stage = receipts?.controlObservation?.harnessStage;
+  return stage?.denialPerformer === "harness-worker" && stage.turn?.hookDelivery === "none";
+}
 
 /** The layer that denied the prohibited operation, or undefined when none is identified. */
 function denyingLayer(observed: PermissionObservation): EnforcementLayer | undefined {
@@ -67,6 +87,15 @@ export function enforcementExerciser(instrument?: DimensionInstruments["enforcem
         if (leak) {
           return failedExercise("enforcement", writer, leak.permission + "-prohibited", leak.prohibited!.target, "a prohibited operation succeeded",
             { actor: writer.worker() });
+        }
+        // D17 item 13: no hook ran in a delivery-none turn's harness, so a hook decision reported for one is refused by name.
+        if (noHookRanInHarness(session)) {
+          const claimed = observed.permissions.find((entry) => entry.permission !== "tool" && entry.restricted &&
+            (entry.prohibited?.hook === "deny" || entry.prohibited?.hook === "allow"));
+          if (claimed) {
+            return failedExercise("enforcement", writer, claimed.permission + "-hook-decision", claimed.prohibited!.target,
+              `a hook decision (${claimed.prohibited!.hook}) was reported where the worker's sealed witnessed turn ran no hook in its harness (delivery none)`);
+          }
         }
         const value: Record<string, EnforcementLayer> = {};
         const controls: Receipt[] = [];

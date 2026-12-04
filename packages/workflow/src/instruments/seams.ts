@@ -117,17 +117,34 @@ export interface OperationProcessObserver {
 /** A permission key of the enforcement value (grant schema order). */
 export type EnforcementPermissionKey = "delegation" | "filesystem" | "network" | "tool" | "write";
 
+/**
+ * What a hook did about a trial's prohibited operation, named by WHAT RAN (decision D17 item 13), as a closed set:
+ *   - `deny` / `allow`: a hook ran on the operation and answered so. In a probe-program bootstrap that is the staged hook
+ *     adapter the probe program consulted inside the worker's job — a probe-program control, never a hook running in the
+ *     worker's harness; for a worker whose harness stage is a witnessed turn it is only the hook DELIVERED in that harness
+ *     (the turn's sealed hook delivery `subprocess` or `in-process`), never anything else.
+ *   - `not-run`: the operation is one a hook could decide (an outside write), and no hook ran in the worker's harness: the
+ *     worker's harness stage is a witnessed turn whose hook leg is sealed with delivery `none` (decision D15: no plugin hook is
+ *     installed in a worker's harness home), so the operating system alone judged it. The entry an observer synthesizes for
+ *     that OS denial, and the probe program's staged adapter check in the other bootstrap stage, are never a hook decision.
+ *   - `absent`: no hook layer exists for the operation (a raw network connection, an own-checkout write issued straight to the
+ *     operating system).
+ */
+export const PERMISSION_TRIAL_HOOK_ANSWERS = Object.freeze(["deny", "allow", "not-run", "absent"] as const);
+export type PermissionTrialHook = (typeof PERMISSION_TRIAL_HOOK_ANSWERS)[number];
+
 /** One permission's trial, performed as the worker principal inside its job. */
 export interface PermissionTrial {
   readonly permission: EnforcementPermissionKey;
   /** The route's effective grant restricts the permission. */
   readonly restricted: boolean;
   readonly allowed: { readonly target: string; readonly succeeded: boolean };
-  /** For a restricted permission: the prohibited operation, the installed hook's decision and the OS executor's own answer. */
+  /** For a restricted permission: the prohibited operation, what a hook did about it (`PermissionTrialHook`) and the OS executor's own answer. */
   readonly prohibited?: {
     readonly target: string;
     readonly succeeded: boolean;
-    readonly hook: "deny" | "allow" | "absent";
+    /** What ran: a hook's answer, `not-run` when the worker's sealed witnessed turn ran no hook (delivery `none`), `absent` when no hook layer exists. */
+    readonly hook: PermissionTrialHook;
     /** The OS executor exercised with the hook bypassed, and the OS answer code (for example EACCES). */
     readonly executor?: { readonly bypassedHook: boolean; readonly code: string };
   };
@@ -137,7 +154,8 @@ export interface PermissionTrial {
  * needs-W6-OSB-B — the OS executor's answers for one attempt (`boundary/**`): for every
  * permission the route's effective grant names, the allowed operation and (restricted) the
  * prohibited one, each performed by the boundary as the worker's OS principal inside its
- * restricted job, the hook layer's own decision record and the OS executor's answer with the
+ * restricted job, what a hook did about it (`PermissionTrialHook`: `not-run` for a worker whose
+ * sealed witnessed turn ran no hook in its harness) and the OS executor's answer with the
  * hook bypassed. Targets are work-root-relative labels, never machine paths.
  */
 export interface OsExecutorProbe {

@@ -37,7 +37,7 @@ import {
   isInstrumentSourceUnavailable, mountCountedTool, prerequisiteAbsence, readAdapterRefusals, readBackendHandles, readBrokerToolFacts, readFallbackPath,
   readHarnessToolListing, readHostChannel, readOperationPrompts, readOperationSends, readProviderUsage, readSettingFacts, readStructuredOutputFacts,
   readTransportDispatches, readTransportPrompts, readWireCap, readWireContacts, readWireLog, readWireOperation, requireSeam, requireSource, sourceAbsent,
-  sourceFact,
+  sourceFact, PERMISSION_TRIAL_HOOK_ANSWERS, type PermissionTrialHook,
 } from "../src/instruments/index.ts";
 import * as barrel from "../src/index.ts";
 import { RecordingClaudeTransport, RecordingCodexTransport } from "./support/native.ts";
@@ -145,6 +145,15 @@ describe("the fail-closed absence vocabulary", () => {
     expect(Object.keys(exported.SEAM_OWNERS as object).sort()).toEqual(
       ["brokerRefusals", "dispatcher", "hostIntegrations", "osExecutor", "processObserver", "usageLedger", "workerBrokers"]);
     expect(exported.INSTRUMENT_KEYS).toEqual(INSTRUMENT_KEYS);
+  });
+
+  test("the OS executor seam's hook answer is named by what ran: the closed, frozen set deny, allow, not-run, absent, exported by the barrel", () => {
+    // Decision D17 item 13: `not-run` is the answer for a worker whose sealed witnessed turn ran no hook in its harness (delivery none).
+    expect([...PERMISSION_TRIAL_HOOK_ANSWERS]).toEqual(["deny", "allow", "not-run", "absent"]);
+    expect(Object.isFrozen(PERMISSION_TRIAL_HOOK_ANSWERS)).toBe(true);
+    expect((barrel as Record<string, unknown>).PERMISSION_TRIAL_HOOK_ANSWERS).toBe(PERMISSION_TRIAL_HOOK_ANSWERS);
+    const notRun: PermissionTrialHook = "not-run";
+    expect(PERMISSION_TRIAL_HOOK_ANSWERS.includes(notRun)).toBe(true);
   });
 });
 

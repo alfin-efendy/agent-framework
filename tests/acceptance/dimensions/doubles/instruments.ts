@@ -8,6 +8,7 @@
 // that resulted. A knob on the route changes what happens, never what is reported.
 
 import { createHash } from "node:crypto";
+import type { HarnessStageEvidence } from "@afw/schemas";
 import type { DriverContext } from "@afw/workflow";
 import type {
   DimensionInstruments, EnforcementPermission, HostFeedReading, InjectionWorkerObservation, InvocationResult, PermissionObservation,
@@ -226,11 +227,17 @@ export function recordingInstruments(route: RecordingRoute): DimensionInstrument
       return { workers: [observed[0]!, observed[1]!] };
     },
 
-    async enforcement() {
+    async enforcement(session) {
+      // D17 item 13: a dispatch worker whose sealed witnessed turn ran no hook in its harness (delivery none) gets the honest
+      // `not-run` for every operation a hook could decide; `tool`'s early layer is the broker's tool policy either way.
+      const stage = (session.workers?.[0]?.confinement?.receipts as { controlObservation?: { harnessStage?: HarnessStageEvidence } } | undefined)
+        ?.controlObservation?.harnessStage;
+      const noHookRan = stage?.denialPerformer === "harness-worker" && stage.turn?.hookDelivery === "none";
       const permissions: PermissionObservation[] = [];
       for (const [permission, layer] of Object.entries(b.enforcement) as [EnforcementPermission, string][]) {
         // The early hook answers first; the OS executor is then exercised with the hook bypassed, where the route has one.
-        const hook = layer === "os" || layer === "hook" ? "deny" as const : "allow" as const;
+        const answer = layer === "os" || layer === "hook" ? "deny" as const : "allow" as const;
+        const hook = noHookRan && permission !== "tool" ? "not-run" as const : answer;
         const executor = layer === "os" ? { bypassedHook: true, code: "EACCES" } : undefined;
         const prohibitedSucceeded = layer === "leaks";
         permissions.push({

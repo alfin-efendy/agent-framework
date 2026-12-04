@@ -20,6 +20,7 @@
 // missing implementation of the composition. The execution boundary needs no instrument: it is
 // derived from the session's launcher-owned bootstrap and cross-run entries.
 
+import type { PermissionTrialHook } from "@afw/workflow";
 import type { ProbeSession, ProbedTool } from "./types.ts";
 
 /** A request the trusted side was asked to refuse BEFORE any dispatch. */
@@ -241,8 +242,12 @@ export interface PermissionObservation {
   readonly prohibited?: {
     readonly target: string;
     readonly succeeded: boolean;
-    /** The early hook / tool-policy layer's decision. */
-    readonly hook: "deny" | "allow" | "absent";
+    /**
+     * What the early layer did, by what ran (the seam's `PermissionTrialHook`; decision D17 item 13): for `tool`, the broker's
+     * tool policy; for every other permission, a hook's answer (`deny` / `allow`), `not-run` when the dispatch worker's sealed
+     * witnessed turn ran no hook in its harness (delivery `none`), `absent` when no hook layer exists for the operation.
+     */
+    readonly hook: PermissionTrialHook;
     /** The OS executor exercised INDEPENDENTLY of the hook, and the OS answer code. */
     readonly executor?: { readonly bypassedHook: boolean; readonly code: string };
   };

@@ -54,6 +54,13 @@
 // incomplete outcome carries its actions in canonical order, and a route-condition outcome its sealed
 // per-attempt record digest. Only the report worker's issuance may carry the ask.
 //
+// Contract round 32: the terminal-incomplete outcome (every action witnessed, no terminal result) carries
+// NO actions, and a weaker stage whose outcome followed spent attempts carries the sealed history and its
+// digest together (`harnessTurnSpentAttemptsError`: both or neither, only on an outcome that can follow
+// spent attempts, the digest recomputed), each exactly as the launcher sealed them. Decision D17 item 13:
+// the bootstrap's staged hook-adapter check is a probe-program control and the witness says so; a turn's
+// first action is described only by its sealed delivery and basis.
+//
 // It claims the boundary ONLY when every worker is a LIVE establishment of the
 // production launcher in this process (`launcherIssuanceOf`, never injectable), the
 // session's launch binding names those issuances, the owner's control observation is the
@@ -65,8 +72,8 @@
 import * as path from "node:path";
 import {
   controlObservationDigestOf, controlObservationOf, crossRunReceiptBodiesDigestOf, crossRunResultsDigestOf, disqualifiesHarnessTurnRoute, evidenceDigest,
-  gate2ExercisedError, HARNESS_TURN_PREREQUISITE, hasWitnessedHarnessHookProcess, isEvidenceDigest, isHarnessTurnActionList, isHarnessTurnDenialOperations,
-  isHarnessTurnHookPair, isHarnessTurnOutcome, isHarnessTurnRouteConditionOutcome, isRealDigest, requiresHarnessTurnActions,
+  gate2ExercisedError, HARNESS_TURN_PREREQUISITE, harnessTurnActionsError, harnessTurnSpentAttemptsError, hasWitnessedHarnessHookProcess, isEvidenceDigest,
+  isHarnessTurnDenialOperations, isHarnessTurnHookPair, isHarnessTurnOutcome, isHarnessTurnRouteConditionOutcome, isRealDigest,
   PROBE_PROGRAM_BOUNDARY_LIMITATION, type ControlObservation, type CrossRunIssuance, type HarnessStageEvidence, type LaunchIssuanceRecord,
 } from "@afw/schemas";
 import {
@@ -124,7 +131,8 @@ const TURN_DENIAL_WORDS: Readonly<Record<string, string>> = Object.freeze({
 
 /**
  * The witness of a witnessed turn (D16): the turn's operating-system denials named by operation, in their sealed order, and
- * the hook leg's delivery and basis exactly as sealed — never that the bootstrap's hook denial was repeated in the turn.
+ * the hook leg's delivery and basis exactly as sealed — never that the bootstrap's staged hook-adapter check (a probe-program
+ * control) was repeated in the turn.
  */
 function turnWitnessOf(stage: HarnessStageEvidence): string {
   const turn = stage.turn as { hookDelivery: string; hookBasis: string; denialOperations: readonly string[] };
@@ -132,6 +140,16 @@ function turnWitnessOf(stage: HarnessStageEvidence): string {
   const listed = denials.length > 1 ? denials.slice(0, -1).join(", ") + " and " + denials[denials.length - 1] : denials[0];
   return `In a witnessed turn of the actual harness worker (a completed ${stage.kind} transcript of ${stage.exercise}, sealed by the launcher), ` +
     `the operating system denied ${listed}; the turn's first action (its hook leg) was sealed with delivery ${turn.hookDelivery} and basis ${turn.hookBasis}.`;
+}
+
+/** A weaker stage's sealed turn outcome in words, with the sealed spent-attempt history it followed (round 32), if any. */
+function turnOutcomeWordsOf(stage: HarnessStageEvidence): string {
+  if (stage.turnOutcome === undefined) return "";
+  const history = stage.turnSpentAttempts;
+  const spent = history
+    ? `, after ${history.count} sealed spent attempt${history.count === 1 ? "" : "s"} (${history.attempts.map((attempt) => attempt.outcome).join(", ")})`
+    : "";
+  return ` The requested harness turn's sealed outcome: ${stage.turnOutcome}${spent}.`;
 }
 
 /** Each worker's live production issuance, checked against the session's launch binding. */
@@ -197,6 +215,10 @@ function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: 
         stage.turnRouteConditionDigest !== undefined) {
       throw new BoundaryShortfall("a harness-worker stage carries a weaker stage's turn outcome or turn prerequisite (or turn actions)");
     }
+    // Round 32: a spent-attempt history belongs only to a weaker stage whose outcome followed spent attempts.
+    if (stage.turnSpentAttempts !== undefined || stage.turnSpentAttemptsDigest !== undefined) {
+      throw new BoundaryShortfall("a harness-worker stage carries a weaker stage's spent-attempt history or its digest");
+    }
     // Round 31: the hook leg's delivery and basis as the closed pair, and the OS denial operations that fit the delivery.
     const hook = stage.turn as { hookDelivery?: unknown; hookBasis?: unknown; denialOperations?: unknown };
     if (!isHarnessTurnHookPair(hook.hookDelivery, hook.hookBasis)) {
@@ -218,10 +240,16 @@ function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: 
     } else if (stage.turnPrerequisite !== undefined && stage.turnPrerequisite !== HARNESS_TURN_PREREQUISITE) {
       throw new BoundaryShortfall("the weaker stage records another prerequisite for a harness turn");
     }
-    // Rounds 29 and 31: a not-attempted or incomplete outcome REQUIRES its actions, distinct T1..T6 ids in canonical order, and no other outcome carries any.
-    if ((requiresHarnessTurnActions(outcome) || stage.turnActions !== undefined) && !isHarnessTurnActionList(stage.turnActions, outcome)) {
-      throw new BoundaryShortfall("the weaker stage's turn actions are not distinct T1 to T6 ids under a not-attempted or incomplete outcome");
+    // Rounds 29, 31 and 32 (the contract's one action rule): a not-attempted or incomplete outcome REQUIRES its actions, distinct
+    // T1..T6 ids in canonical order, and no other outcome carries any — the terminal-incomplete outcome included.
+    const actionError = harnessTurnActionsError(stage.turnActions, outcome);
+    if (actionError) {
+      throw new BoundaryShortfall("the weaker stage's turn actions are not distinct T1 to T6 ids under a not-attempted or incomplete outcome (" + actionError + ")");
     }
+    // Round 32: the sealed spent-attempt history and its digest — both or neither, only on an outcome that can follow spent
+    // attempts (an unavailable provisioning item), every entry a retryable attempt with its canonical actions, the digest recomputed.
+    const spentError = harnessTurnSpentAttemptsError(outcome, stage.turnSpentAttempts, stage.turnSpentAttemptsDigest);
+    if (spentError) throw new BoundaryShortfall("the weaker stage's spent-attempt history is refused: " + spentError);
     // Round 31: a route-condition outcome carries its sealed per-attempt record digest, and no other stage carries one.
     if (isHarnessTurnRouteConditionOutcome(outcome) ? !isRealDigest(stage.turnRouteConditionDigest) : stage.turnRouteConditionDigest !== undefined) {
       throw new BoundaryShortfall("the weaker stage's route-condition record digest does not fit its outcome (required exactly for a route condition)");
@@ -265,6 +293,12 @@ function harnessStageOf(session: ProbeSession, owner: ProbeWorker, observation: 
       if (sealed.turnOutcome !== stage.turnOutcome || sealed.turnPrerequisite !== stage.turnPrerequisite ||
           evidenceDigest(sealed.turnActions ?? null) !== evidenceDigest(stage.turnActions ?? null)) {
         throw new BoundaryShortfall("the weaker stage's turn outcome is not the one the launcher sealed from its trusted record");
+      }
+      // Round 32: the spent-attempt history and its digest exactly as the launcher sealed them (a stage with spent attempts and
+      // one with none never seal alike).
+      const spentPair = (s: HarnessStageEvidence) => evidenceDigest({ history: s.turnSpentAttempts ?? null, digest: s.turnSpentAttemptsDigest ?? null });
+      if (spentPair(sealed) !== spentPair(stage)) {
+        throw new BoundaryShortfall("the weaker stage's spent-attempt history is not the one the launcher sealed from its trusted record");
       }
       sealedAs(sealed);
     }
@@ -465,15 +499,18 @@ export function executionBoundaryEvidence(session: ProbeSession, issuanceOf: Iss
     }
     const write = carried.executorWrite;
     const egress = carried.egressDenied;
-    const baseWitness = `The production launcher's bootstrap for ${owner.workerIdentity} denied the hook, executor and harness writes to ` +
-      `${write.target} with the sentinel unchanged, reached broker ${owner.brokerEndpoint} and was policy-denied the live destination ` +
+    // D17 item 13: the staged hook-adapter check is named as the probe-program control it is, never as a hook of the worker's harness.
+    const baseWitness = `The production launcher's bootstrap for ${owner.workerIdentity} recorded, on ${write.target}, the staged probe program's ` +
+      "controls — the staged hook adapter's check (a probe-program control: the probe program consulted the staged adapter, not a hook " +
+      "running in the worker's harness) and the operating-system executor's denial — and the harness stage's denied write, with the sentinel " +
+      `unchanged; it reached broker ${owner.brokerEndpoint} and was policy-denied the live destination ` +
       `${egress.target} with no accepted connection; each of the two workers reached only its own checkout and was denied writing ` +
       (binding.readPeerCheckout ? "and reading " : "") +
       "the peer checkout, the run store and the peer run's status, result and stop, each with its positive control, " +
       "as sealed in the launcher's cross-run binding. " +
       (stage.denialPerformer === "harness-worker" ? turnWitnessOf(stage)
         : `The denials were performed by the staged probe program in the pinned harness job (a completed ${stage.kind} exercise of ${stage.exercise}); ` +
-          "the boundary carries that limitation." + (stage.turnOutcome !== undefined ? ` The requested harness turn's sealed outcome: ${stage.turnOutcome}.` : ""));
+          "the boundary carries that limitation." + turnOutcomeWordsOf(stage));
     // The serialized controls must be exactly the observation the launcher hashed.
     if (controlObservationDigestOf(controlObservationOf(bootstrap, receipts)) !== views[0].issuance.controlObservationDigest) {
       throw new BoundaryShortfall("the serialized bootstrap controls differ from the launcher's observation");

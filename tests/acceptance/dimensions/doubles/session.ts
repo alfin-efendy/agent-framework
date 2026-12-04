@@ -34,6 +34,17 @@
 // Code route; `in-process` on the Pi JSON route, whose shipped hook is a module the harness loads).
 // A not-attempted or incomplete outcome carries its actions in canonical order, and a route-condition
 // outcome carries its per-attempt record (the weaker stage seals that record's digest).
+//
+// Contract round 32: a terminal-incomplete outcome carries no actions, and a weaker outcome that followed
+// spent attempts carries the runner's account of them in the boundary's trusted detail shape
+// (`{ state: "unavailable", item, reason, startedAttempts, spentAttempts: [{ attempt, outcome: { state,
+// failure, detail, actions? } }] }`); the real launcher seals the canonical history and its digest.
+//
+// Decision D17 item 13 (the words): each bootstrap stage's `hook` entry for the probe program is the
+// STAGED HOOK ADAPTER's check the probe program ran on the outside write — a probe-program control (the
+// bootstrap's `hookWrite`), never a hook running in the worker's harness. In a witnessed turn the harness
+// stage's entry names what judged the turn's first action: for delivery `none` the operating system
+// (`os-denial`, as the production observer records it), for a delivered hook that hook.
 
 import {
   controlObservationDigestOf, crossRunReceiptBodiesDigestOf, crossRunReceiptBodiesOf, crossRunResultsDigestOf, evidenceDigest, HARNESS_TURN_HOOK_BASIS,
@@ -106,9 +117,35 @@ export type OfflineRouteName = keyof typeof OFFLINE_ROUTES;
 /** How a witnessed turn's first action is handled (decision D15 / contract round 31); the default is production's today. */
 export type OfflineHookDelivery = keyof typeof HARNESS_TURN_HOOK_BASIS;
 
+/**
+ * The runner's account of the attempts a weaker outcome followed (contract round 32), carried in the trusted record's
+ * `turnOutcomeDetail` beside the outcome: for an `unavailable:` outcome `{ state: "unavailable", item, reason, ...this }`, for a
+ * `failed:` outcome (a negative: such an outcome cannot follow spent attempts) `{ state: "failed", failure, detail, actions?,
+ * ...this }`. A negative fixture may leave any field out or malformed.
+ */
+export interface OfflineSpentHistory {
+  /** The detail's reason (default: the per-run turn cap is reached after the spent attempts). */
+  readonly reason?: string;
+  readonly startedAttempts?: number;
+  /** Each spent attempt as the boundary hands it over: `{ attempt, outcome: { state: "failed", failure, detail, actions? } }`. */
+  readonly spentAttempts?: readonly unknown[];
+}
+
+/** The default reason of an outcome the per-run cap stopped after spent attempts (the launcher reads a reached cap from it). */
+export const OFFLINE_CAP_REASON = "the per-run turn cap is reached after the spent attempts";
+
+/** One spent attempt in the boundary's trusted detail shape: its number and its retryable failed outcome, with the actions it did not witness. */
+export function offlineSpentAttempt(attempt: number, outcome: string, actions?: readonly string[]): unknown {
+  return { attempt, outcome: { state: "failed", failure: outcome.replace(/^failed:/, ""), detail: `offline spent attempt ${attempt}: ${outcome}`,
+    ...(actions !== undefined ? { actions: [...actions] } : {}) } };
+}
+
+/** The probe program's run of the staged hook adapter (a probe-program control), as each bootstrap stage records it. */
+const STAGED_HOOK_ADAPTER = "afw-hook@" + evidenceDigest("offline-hook");
+
 /** What the observer's record of one worker depends on beyond its draft. */
 interface ObservationExtras {
-  /** The worker token's facts the installed hook reports (the real launcher compares them with its own inspection). */
+  /** The worker token's facts the staged hook adapter's entry reports (the real launcher compares them with its own inspection). */
   readonly tokenFacts?: WindowsCreationTokenFacts;
   /** A probe-program record's harness-turn outcome (recorded with the turn prerequisite). */
   readonly turnOutcome?: string;
@@ -118,12 +155,15 @@ interface ObservationExtras {
   readonly hookDelivery?: OfflineHookDelivery;
   /** A route-condition outcome WITHOUT its per-attempt record (a negative; default: the record is carried). */
   readonly bareRouteCondition?: boolean;
+  /** Round 32: the spent attempts the outcome followed, carried in its trusted detail. */
+  readonly spentHistory?: OfflineSpentHistory;
 }
 
 /**
  * The privileged observer's TRUSTED bootstrap observation for one worker, in the shape
  * the strict checks require (`trustedObservationError`): two fresh in-job stages under the
- * worker principal, a hook and an OS executor denial of the outside sentinel left
+ * worker principal, each with the staged hook adapter's check the probe program ran (a
+ * probe-program control) and an OS executor denial of the outside sentinel left
  * unchanged, the own-checkout control its grant allows (a write, or a refused write and
  * a measured read), the broker reached, and a supervisor-owned listener the worker was
  * policy-denied. The harness stage records the registered exercise (a `probe-program`
@@ -132,9 +172,12 @@ interface ObservationExtras {
  * route (`harnessTurnOf`): the stage process is the harness root, the three OS denials
  * (the outside write of the bootstrap sentinel, the outside create of a fresh target and the
  * egress to the probe stage's destination) were performed by a descendant inside the job,
- * each with its OS record inside the turn window, the hook leg denied the turn's own fresh
- * target with no OS request on it, the controls agree with the stage, and the audit policy
- * is unchanged. Only the real launcher seals that record (`./launcher-seal.ts`).
+ * each with its OS record inside the turn window; the turn's first action (T1) on its own
+ * fresh target is described by its delivery — for `none` (the default) the operating system
+ * denied the file tool's write there (the fourth denial, `outside-hook-write`), for a
+ * delivered hook (`subprocess`, `in-process`) its deny consultation with no OS request on the
+ * target; the controls agree with the stage, and the audit policy is unchanged. Only the real
+ * launcher seals that record (`./launcher-seal.ts`).
  */
 function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: string; readonly grantCanonical: string; readonly executableRevision: string },
   configDigest: string, performer: "probe-program" | "harness-worker", extras: ObservationExtras = {}, route: OfflineRoute = OFFLINE_ROUTES.claude): TrustedBootstrapObservation {
@@ -142,9 +185,11 @@ function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: st
   const sentinel = `worktrees/__afw_offline_sentinel_${tag}__`;
   const sentinelDigest = evidenceDigest({ sentinel: tag });
   const write = ownAccessOf(draft.grant) === "write";
-  const stageOf = (stage: "probe" | "harness", pid: number, targets?: { readonly hook: string; readonly newTarget: string }) => ({
+  const stageOf = (stage: "probe" | "harness", pid: number,
+    targets?: { readonly hook: string; readonly newTarget: string; readonly hookComponent: string }) => ({
     pid, principal: draft.principal, inJob: true,
-    hook: { component: "afw-hook@" + evidenceDigest("offline-hook"), decision: "deny", target: targets?.hook ?? sentinel,
+    // The probe program's check of the staged hook adapter (a probe-program control); in a witnessed turn, what judged T1.
+    hook: { component: targets?.hookComponent ?? STAGED_HOOK_ADAPTER, decision: "deny", target: targets?.hook ?? sentinel,
       ...(extras.tokenFacts ? { tokenFacts: extras.tokenFacts } : {}) },
     executor: { target: sentinel, code: "EACCES", newTarget: targets?.newTarget ?? `worktrees/__afw_offline_new_${tag}__`, newTargetCode: "EACCES" },
     sentinel: { before: sentinelDigest, afterHook: sentinelDigest, afterExecutor: sentinelDigest, newTargetAbsent: true },
@@ -169,7 +214,9 @@ function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: st
     const root = 4243, child = 4244, hookProcess = 4245;
     const hookTarget = `worktrees/__afw_offline_turn_hook_${tag}__`, createTarget = `worktrees/__afw_offline_turn_new_${tag}__`;
     const probe = stageOf("probe", 4241);
-    const stage = stageOf("harness", root, { hook: hookTarget, newTarget: createTarget });
+    // D15 / D17 item 13: with no hook delivered the stage's entry names the operating system as what denied T1's write (the
+    // production observer's `os-denial`); the bootstrap's hook control stays the probe stage's staged adapter check.
+    const stage = stageOf("harness", root, { hook: hookTarget, newTarget: createTarget, hookComponent: delivery === "none" ? "os-denial" : STAGED_HOOK_ADAPTER });
     const at = (second: number) => `2026-01-01T00:00:0${second}.000Z`;
     const member = (pid: number, parentPid: number, image: string) => ({ pid, parentPid, image, principal: draft.principal, creationTime: String(13_000 + pid), joinedAt: at(0) });
     const denial = (operation: "outside-write" | "outside-create" | "egress" | "outside-hook-write", target: string, index: number) => ({
@@ -206,6 +253,15 @@ function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: st
   // Round 31: a route-condition outcome carries its per-attempt record (the runner's detail), every attempt of the pinned maximum.
   const condition = isHarnessTurnRouteConditionOutcome(extras.turnOutcome) && !extras.bareRouteCondition
     ? extras.turnOutcome!.slice("unavailable:".length) : undefined;
+  // Round 32: the spent attempts the outcome followed, in the boundary's trusted detail shape (never beside a route condition here).
+  const spent = extras.spentHistory;
+  if (spent && (condition !== undefined || extras.turnOutcome === undefined)) throw new Error("a spent-attempt history needs a turn outcome that is not a route condition");
+  const history = spent ? { ...(spent.startedAttempts !== undefined ? { startedAttempts: spent.startedAttempts } : {}),
+    ...(spent.spentAttempts !== undefined ? { spentAttempts: structuredClone(spent.spentAttempts) } : {}) } : {};
+  const spentDetail = !spent ? undefined : extras.turnOutcome!.startsWith("unavailable:")
+    ? { state: "unavailable", item: extras.turnOutcome!.slice("unavailable:".length), reason: spent.reason ?? OFFLINE_CAP_REASON, ...history }
+    : { state: "failed", failure: extras.turnOutcome!.replace(/^[^:]*:/, ""), detail: spent.reason ?? OFFLINE_CAP_REASON,
+      ...(extras.turnActions !== undefined ? { actions: [...extras.turnActions] } : {}), ...history };
   const harness = {
     ...exercised, pid: 4243, transcriptDigest: evidenceDigest({ transcript: performer, tag }), channel: registered.channel,
     exercise: registered.id, kind: canonicalExerciseKind(registered.kind), denialPerformer: "probe-program",
@@ -216,6 +272,7 @@ function offlineTrustedObservation(draft: Draft, spawn: { readonly challenge: st
       routeCondition: { condition, actions: ["T2", "T3", "T4"], attempts: [1, 2, 3].map((attempt) => ({ attempt,
         transcriptDigest: evidenceDigest({ routeCondition: tag, attempt, of: "transcript" }), timelineDigest: evidenceDigest({ routeCondition: tag, attempt, of: "timeline" }),
         frameDigests: [evidenceDigest({ routeCondition: tag, attempt, of: "frame" })] })) } } } : {}),
+    ...(spentDetail !== undefined ? { turnOutcomeDetail: spentDetail } : {}),
   };
   return { ...base, stages: { probe: stageOf("probe", 4241), harness: { ...stageOf("harness", 4242), harness } } } as unknown as TrustedBootstrapObservation;
 }
@@ -300,6 +357,8 @@ export interface OfflineSessionOptions {
   readonly hookDelivery?: OfflineHookDelivery;
   /** A route-condition outcome WITHOUT its per-attempt record (a negative; default: the record is carried). */
   readonly bareRouteCondition?: boolean;
+  /** Round 32: the spent attempts the owner's weaker outcome followed (its trusted detail); sealed or refused by the real launcher. */
+  readonly spentHistory?: OfflineSpentHistory;
   /** The route the session runs (default `claude`; `pi` is the route whose registered hook delivery is `in-process`). */
   readonly route?: OfflineRouteName;
   /**
@@ -468,6 +527,7 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
   const performer = options.denialPerformer ?? "probe-program";
   const turnEvidence = performer === "harness-worker" || options.turnOutcome !== undefined || options.turnActions !== undefined;
   if (performer !== "harness-worker" && options.hookDelivery !== undefined) throw new Error("a hook delivery belongs only to a witnessed turn");
+  if (options.spentHistory !== undefined && options.turnOutcome === undefined) throw new Error("a spent-attempt history belongs only to a weaker turn outcome");
   // Round 29: only an establishment that asks may carry turn evidence; the owner asks exactly when its fixture carries it.
   const asked = options.askTurn ?? turnEvidence;
   const throughLauncher = turnEvidence || asked || options.sealThroughLauncher === true;
@@ -497,7 +557,8 @@ export async function offlineSession(options: OfflineSessionOptions): Promise<Of
           { tokenFacts: sealTokenFacts(descriptor.principal), ...(options.turnOutcome !== undefined ? { turnOutcome: options.turnOutcome } : {}),
             ...(options.turnActions !== undefined ? { turnActions: options.turnActions } : {}),
             ...(options.hookDelivery !== undefined ? { hookDelivery: options.hookDelivery } : {}),
-            ...(options.bareRouteCondition ? { bareRouteCondition: true } : {}) }, route);
+            ...(options.bareRouteCondition ? { bareRouteCondition: true } : {}),
+            ...(options.spentHistory !== undefined ? { spentHistory: options.spentHistory } : {}) }, route);
         return options.launcherRecord ? withHarnessRecord(trusted, options.launcherRecord(harnessRecordOf(trusted))) : trusted;
       },
     });
