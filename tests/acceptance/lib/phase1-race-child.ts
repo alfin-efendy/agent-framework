@@ -8,8 +8,10 @@
 // Windows boundary and launcher, the production drivers, the launcher's own fence — and runs
 // the shared race-child protocol (`runRaceChild`) with the production writer scene on the
 // request's exact verified route. The verified GATE-2 route evidence of the revision is
-// bound from the run's own summary (each route re-verified against the launcher's durable
-// issuance before it counts); without it an evidence-bound route is refused before dispatch.
+// bound from the run's own summary — re-read from disk and accepted only when its digest is
+// the one the parent minted and bound in this gate invocation (round 32; decision D17 item 10),
+// then each route re-verified against the launcher's durable issuance before it counts;
+// without it an evidence-bound route is refused before dispatch.
 //
 // It refuses to run for any revision other than the clean HEAD of this checkout.
 
@@ -18,7 +20,7 @@ import { composeProductionWriterScene } from "../gate3/real-hosts.ts";
 import { readGate2Summary } from "../gate2/evidence.ts";
 import { readGitSourceState, sourceProblem } from "../../gate/lib/run-gate-phase1.ts";
 import { resolvedRepoRoot, resolvedWorkRoot } from "./env.ts";
-import { PHASE1_RACE_REVISION_ENV, createPhase1Composition } from "./phase1-wiring.ts";
+import { PHASE1_RACE_GATE2_DIGEST_ENV, PHASE1_RACE_REVISION_ENV, createPhase1Composition } from "./phase1-wiring.ts";
 
 const revision = process.env[PHASE1_RACE_REVISION_ENV]?.trim() ?? "";
 const repoRoot = resolvedRepoRoot();
@@ -35,9 +37,12 @@ if (composition.revision !== revision) {
   process.exit(2);
 }
 try {
-  composition.bindGate2Summary(readGate2Summary(composition.workRoot, revision));
-} catch {
-  // No readable GATE-2 summary for the revision: no route evidence is bound (fail closed downstream).
+  // The summary on disk counts only when its digest is the one the parent minted, verified and bound in this gate
+  // invocation (handed over in `AFW_PHASE1_GATE2_SUMMARY_DIGEST`, never in argv).
+  composition.bindHandedGate2Summary(() => readGate2Summary(composition.workRoot, revision), process.env[PHASE1_RACE_GATE2_DIGEST_ENV]);
+} catch (error) {
+  // No route evidence is bound (fail closed downstream: an evidence-bound route is refused before dispatch).
+  process.stderr.write(`phase1 race child: ${(error as Error).message}\n`);
 }
 await runRaceChild(await readRaceChildRequest(), (scene, options) =>
   composeProductionWriterScene(composition.context, [options.route], scene, options.cut ? { cut: options.cut } : {}));

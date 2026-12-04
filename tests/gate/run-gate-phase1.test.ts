@@ -27,6 +27,8 @@ import {
   HARNESS_TURN_PREREQUISITE,
   HARNESS_TURN_HOOK_BASIS,
   PROBE_PROGRAM_BOUNDARY_LIMITATION,
+  gate3TurnWithholdingReason,
+  type HarnessTurnSpentAttempts,
   hasHarnessWorkerDenials,
   hasWitnessedHarnessHookProcess,
   isHarnessTurnRouteConditionOutcome,
@@ -85,6 +87,7 @@ import {
   gate3EvidenceContextFromSummary,
   gateEvidenceDir,
   probeLegsOf,
+  type Gate2InvocationBinding,
   type Gate2Run,
   type Gate2Summary,
   type GateRunners,
@@ -94,6 +97,7 @@ import {
   type RouteOutcome,
   type TrustedGateInputs,
 } from "../acceptance/lib/phase1.ts";
+import { createGate2InvocationSlot } from "../acceptance/lib/phase1-wiring.ts";
 import { GateArgsError, parseGateArgs } from "./lib/args.ts";
 import { CiConfigError } from "./lib/ci-config.ts";
 import { candidateDigestOf, type Phase1Candidate } from "./lib/report-phase1.ts";
@@ -245,6 +249,11 @@ interface WorldOptions {
   /** Round 31: who asked for the claude-cli route's turn (default: its report worker exactly when its stage carries a turn). */
   readonly turnAsk?: "report" | "peer" | "both" | "none";
   /**
+   * Round 32: the sealed spent-attempt history of a weaker stage, per driver (on limited probes only): the history and its
+   * digest together (`turnSpentAttempts`, `turnSpentAttemptsDigest`), as the launcher seals them after spent attempts.
+   */
+  readonly turnSpentAttempts?: Partial<Record<Phase1DriverId, HarnessTurnSpentAttempts>>;
+  /**
    * Bend the OS-only legs' OS-control evidence: issuances bound to another revision; one record without its
    * control observation; the artifact listing the workers in reversed order; the artifact claiming a denial
    * the launcher seal does not carry; a cross-run seal without observed peer-checkout reads.
@@ -343,6 +352,12 @@ function buildWorld(options: WorldOptions = {}): World {
       // condition seals the digest of its per-attempt record.
       if (requiresHarnessTurnActions(sealed)) probe.bootstrap.harnessStage.turnActions = [...(options.turnActions ?? ["T2"])];
       if (isHarnessTurnRouteConditionOutcome(sealed)) probe.bootstrap.harnessStage.turnRouteConditionDigest = evidenceDigest(["route-condition", driver, sealed]);
+      // Round 32: the spent attempts behind the outcome, sealed as the pair (the history and its digest), never one alone.
+      const spent = options.turnSpentAttempts?.[driver];
+      if (spent) {
+        probe.bootstrap.harnessStage.turnSpentAttempts = clone(spent);
+        probe.bootstrap.harnessStage.turnSpentAttemptsDigest = evidenceDigest(spent);
+      }
       boundary.limitation = PROBE_PROGRAM_BOUNDARY_LIMITATION;
     } else if (options.hookDelivery) {
       // Round 31 and decision D15: the sealed hook leg of the witnessed turn (no identity today: `none` / `os-denial`, four denials).
@@ -1008,6 +1023,38 @@ describe("exit matrix — structural (exit 2, nothing written)", () => {
       /\/bootstrap\/harnessStage must have required property 'turnRouteConditionDigest'/],
   ];
 
+  // Round 32 (decisions D17 items 8 and 9): the terminal-incomplete outcome carries NO action list; the other two keep
+  // their non-empty canonical lists; the spent attempts are sealed as a pair (the history and its digest, both or
+  // neither), the digest recomputes, and only a provisioning outcome (the cap) may carry a history.
+  const CAP = "unavailable:operator.live-spend-consent" as const;
+  const SPENT: HarnessTurnSpentAttempts = { count: 2, attempts: [
+    { outcome: "failed:harness-turn-not-attempted", actions: ["T2"] }, { outcome: "failed:harness-turn-terminal-incomplete" }] };
+  const ROUND32_BENDS: readonly (readonly [string, WorldOptions, RegExp])[] = [
+    ["a terminal-incomplete outcome with an action list", { limitedProbes: true, turnOutcome: "failed:harness-turn-terminal-incomplete",
+      mutateClaudeProbe: (probe) => { probe.bootstrap.harnessStage.turnActions = ["T6"]; } }, /\/bootstrap\/harnessStage failed:harness-turn-terminal-incomplete cannot carry turn actions/],
+    ["an incomplete outcome with an empty action list", { limitedProbes: true, turnOutcome: "failed:harness-turn-incomplete",
+      mutateClaudeProbe: (probe) => { probe.bootstrap.harnessStage.turnActions = []; } }, /\/bootstrap\/harnessStage turn actions must name missing T1 through T6 ids in canonical order/],
+    ["a capped outcome with its history but no digest", { limitedProbes: true, turnOutcome: CAP, turnSpentAttempts: { "claude-cli": SPENT },
+      mutateClaudeProbe: (probe) => { delete probe.bootstrap.harnessStage.turnSpentAttemptsDigest; } }, /\/bootstrap\/harnessStage the spent-attempt history disagrees with its sealed digest/],
+    ["a capped outcome with a digest but no history", { limitedProbes: true, turnOutcome: CAP, turnSpentAttempts: { "claude-cli": SPENT },
+      mutateClaudeProbe: (probe) => { delete probe.bootstrap.harnessStage.turnSpentAttempts; } }, /\/bootstrap\/harnessStage unavailable:operator\.live-spend-consent requires its spent-attempt history/],
+    ["a spent history that disagrees with its sealed digest", { limitedProbes: true, turnOutcome: CAP, turnSpentAttempts: { "claude-cli": SPENT },
+      mutateClaudeProbe: (probe) => { probe.bootstrap.harnessStage.turnSpentAttempts.attempts[0].actions = ["T3"]; } }, /the spent-attempt history disagrees with its sealed digest/],
+    ["a spent history on an outcome that cannot have one (not attempted)", { limitedProbes: true, turnOutcome: "failed:harness-turn-not-attempted",
+      turnSpentAttempts: { "claude-cli": SPENT } }, /\/bootstrap\/harnessStage failed:harness-turn-not-attempted cannot carry spent-attempt history/],
+    ["a spent history whose count does not cover its entries", { limitedProbes: true, turnOutcome: CAP,
+      turnSpentAttempts: { "claude-cli": { count: 1, attempts: SPENT.attempts } as never } }, /\/bootstrap\/harnessStage the spent-attempt history must name every started retryable attempt/],
+  ];
+
+  test("every round-32 bend of the weaker stage (the terminal outcome's list, an empty list, the spent-attempt pair, its digest, its outcome) is refused at assembly with exit 2 and nothing written", async () => {
+    for (const [bend, options, reason] of ROUND32_BENDS) {
+      const { world, exec } = await pass1({ scenario: "pass", ...options });
+      expect({ bend, code: exec.code }).toEqual({ bend, code: 2 });
+      expect({ bend, structural: exec.structural ?? "" }).toEqual({ bend, structural: expect.stringMatching(reason) });
+      expect({ bend, written: world.files.size }).toEqual({ bend, written: 0 });
+    }
+  }, ROUND31_BENDS_TEST_MS);
+
   test("every round-31 bend of the seal (the hook pair, the denial order, the ask, the actions, the route condition's record) is refused at assembly with exit 2 and nothing written", async () => {
     for (const [bend, options, reason] of ROUND31_BENDS) {
       const { world, exec } = await pass1({ scenario: "pass", ...options });
@@ -1655,6 +1702,12 @@ describe("exit matrix — the witnessed harness turn's sealed outcomes (round 28
   // The round-31 runs (one to three assemblies, the first with a finalize): about 0.06 s to 0.15 s each alone on the
   // designated Windows runner; at least ten times the slowest plain run and never below 30 s.
   const HOOK_LEG_TEST_MS = 30_000;
+  // The round-32 runs (one assembly and a finalize each): measured alone on the designated Windows runner (see the
+  // hand-back); at least ten times the slowest plain run and never below 30 s.
+  const ROUND32_TEST_MS = 30_000;
+  /** A cap history of two spent attempts (round 32): the first left T2 without an operating-system record, the second witnessed every action and did not finish. */
+  const TWO_SPENT_ATTEMPTS: HarnessTurnSpentAttempts = { count: 2, attempts: [
+    { outcome: "failed:harness-turn-not-attempted", actions: ["T2"] }, { outcome: "failed:harness-turn-terminal-incomplete" }] };
 
   test("a failed turn on a provisioned, consented runner fails the seven harness-dependent legs: exit 1, never unsupported", async () => {
     const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true, turnOutcome: "failed:harness-turn-not-attempted" });
@@ -1672,6 +1725,56 @@ describe("exit matrix — the witnessed harness turn's sealed outcomes (round 28
     expect(fin.reportFile).toBeUndefined();
   });
 
+  // Round 32 (decision D17 item 8): every action witnessed and no terminal result. The outcome carries no action list,
+  // keeps the weaker value and, on a provisioned, consented runner, FAILS the seven legs like the other incomplete outcome.
+  test("a terminal-incomplete turn (no action list) on a provisioned, consented runner fails the seven harness-dependent legs: exit 1", async () => {
+    const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true, turnOutcome: "failed:harness-turn-terminal-incomplete" });
+    expect(exec.structural).toBeUndefined();
+    expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:fail"]);
+    expect(exec.code).toBe(1);
+    for (const name of HARNESS_LEGS) {
+      const leg = legOf(exec.candidate!, "GATE-3", name)!;
+      expect({ name, outcome: leg.outcome }).toEqual({ name, outcome: "fail" });
+      expect(leg.reason).toMatch(/requires a witnessed harness turn: failed:harness-turn-terminal-incomplete/);
+    }
+    const stage = JSON.parse(world.files.get(exec.bundleFile!)!).probeReports.find((p: Json) => p.probeId === "gate-2/claude-cli/stream").bootstrap.harnessStage;
+    expect(stage).toMatchObject({ denialPerformer: "probe-program", turnOutcome: "failed:harness-turn-terminal-incomplete" });
+    expect(stage.turnActions).toBeUndefined();
+    for (const name of ["git-admin-denied", "cross-run-denials"]) expect(legOf(exec.candidate!, "GATE-3", name)!.outcome).toBe("pass");
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(1);
+    expect(fin.reportFile).toBeUndefined();
+  }, ROUND32_TEST_MS);
+
+  // Round 32 (decision D17 item 9): a route the per-run cap stopped AFTER spent attempts carries its sealed history, and
+  // every withheld leg resting on it states the contract's reason (`gate3TurnWithholdingReason`: the cap, the number of
+  // spent attempts and their outcomes); the gate runner prints that reason, so it never reads like a route the cap
+  // refused before spending (the next test: the bare prerequisite list, and no such line).
+  test("a turn the cap stopped after two spent attempts is withheld with the contract's cap reason, printed by the gate runner: exit 3", async () => {
+    const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true, turnOutcome: "unavailable:operator.live-spend-consent",
+      turnSpentAttempts: { "claude-cli": TWO_SPENT_ATTEMPTS } });
+    expect(exec.structural).toBeUndefined();
+    expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:unsupported"]);
+    expect(exec.code).toBe(3);
+    const context = gate3EvidenceContextFromSummary(world.summary, world.trusted.launcherIssuance, world.trusted.runnerTuple(REV),
+      world.trusted.routeInventory(REV), world.trusted.provisioningSnapshot(REV));
+    const capped = " (cap reached after 2 spent attempts: failed:harness-turn-not-attempted, failed:harness-turn-terminal-incomplete)";
+    const items = canonicalPrerequisites(["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE]);
+    for (const name of HARNESS_LEGS) {
+      const leg = legOf(exec.candidate!, "GATE-3", name)!;
+      expect({ name, leg }).toMatchObject({ name, leg: { outcome: "unsupported", prerequisites: items } });
+      expect({ name, reason: leg.reason }).toEqual({ name, reason: gate3TurnWithholdingReason(name, items, context) });
+      expect({ name, reason: leg.reason }).toEqual({ name, reason: formatPrerequisiteReason(items) + capped });
+      expect({ name, printed: exec.lines.filter((line) => line === `  ${name} withheld — ${leg.reason}`).length }).toEqual({ name, printed: 1 });
+    }
+    const stage = JSON.parse(world.files.get(exec.bundleFile!)!).probeReports.find((p: Json) => p.probeId === "gate-2/claude-cli/stream").bootstrap.harnessStage;
+    expect(stage).toMatchObject({ turnOutcome: "unavailable:operator.live-spend-consent", turnSpentAttempts: TWO_SPENT_ATTEMPTS,
+      turnSpentAttemptsDigest: evidenceDigest(TWO_SPENT_ATTEMPTS) });
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.structural).toBeUndefined();
+    expect(fin.code).toBe(3);
+  }, ROUND32_TEST_MS);
+
   test("a turn the per-run cap withheld on a consented runner is withheld on the consent item and probe.harness-turn: exit 3", async () => {
     const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true, turnOutcome: "unavailable:operator.live-spend-consent" });
     expect(exec.structural).toBeUndefined();
@@ -1680,7 +1783,11 @@ describe("exit matrix — the witnessed harness turn's sealed outcomes (round 28
     for (const name of HARNESS_LEGS) {
       expect(legOf(exec.candidate!, "GATE-3", name)).toMatchObject({ outcome: "unsupported",
         prerequisites: canonicalPrerequisites(["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE]) });
+      // Refused before any spend (round 32): the bare prerequisite list, no cap history, and no cap line printed.
+      expect(legOf(exec.candidate!, "GATE-3", name)!.reason)
+        .toBe(formatPrerequisiteReason(canonicalPrerequisites(["operator.live-spend-consent", HARNESS_TURN_PREREQUISITE])));
     }
+    expect(exec.lines.some((line) => line.includes("cap reached") || line.includes(" withheld — "))).toBe(false);
     for (const name of ["git-admin-denied", "cross-run-denials"]) expect(legOf(exec.candidate!, "GATE-3", name)!.outcome).toBe("pass");
     const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
     expect(fin.structural).toBeUndefined();
@@ -1780,6 +1887,56 @@ describe("exit matrix — the witnessed harness turn's sealed outcomes (round 28
     const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
     expect(fin.code).toBe(3);
   });
+});
+
+// Round 32 (decision D17 item 10; review finding TR-F03): the production composition runs GATE-2 through the contract's
+// `runGate2ForInvocation` and keeps the binding beside exactly the summary object the run returned
+// (`createGate2InvocationSlot`, the slot each composition holds); GATE-3 hands that binding to the contract. The gate
+// runner passes `runGate2`'s summary object to `runGate3` unchanged, so it needs no binding of its own. Over this world's
+// verifiable summary (its durable issuances readable): only the minted object selects routes.
+describe("the GATE-2 invocation binding the composition threads (round 32)", () => {
+  // Two mints and seven verifications over one world: about 0.1 s alone on the designated Windows runner; at least ten
+  // times the slowest plain run and never below 30 s.
+  const BINDING_TEST_MS = 30_000;
+
+  test("only the summary object this invocation minted, unchanged, selects routes under its binding; an earlier run's same-revision summary, a copy, a re-read and a summary changed after minting select nothing; without a binding a historical summary still verifies", async () => {
+    const world = buildWorld({ scenario: "pass" });
+    const routesOf = (summary: Gate2Summary, invocation?: Gate2InvocationBinding) => gate3EvidenceContextFromSummary(summary,
+      world.trusted.launcherIssuance, world.trusted.runnerTuple(REV), world.trusted.routeInventory(REV), world.trusted.provisioningSnapshot(REV),
+      invocation).exercised.size;
+    const result = (await world.deps.runners.runGate2()).result;
+    const slot = createGate2InvocationSlot();
+    // An earlier gate invocation's GATE-2 run: a coherent summary of the same revision whose issuances are still readable.
+    const earlier = clone(world.summary) as Gate2Summary;
+    await slot.mint(async () => ({ result, summary: earlier }));
+    const earlierBinding = slot.invocationOf(earlier)!.invocation;
+    // This invocation's run: the slot keeps the binding beside the very object returned.
+    const current = world.summary;
+    const run = await slot.mint(async () => ({ result, summary: current }));
+    expect(run.summary).toBe(current);
+    const binding = slot.invocationOf(current)!.invocation;
+    const exercised = routesOf(current, binding);
+    expect(exercised).toBeGreaterThan(0);
+    // The earlier run's summary: no longer this invocation's, and refused under this invocation's binding.
+    expect(slot.invocationOf(earlier)).toBeUndefined();
+    expect(routesOf(earlier, binding)).toBe(0);
+    expect(routesOf(current, earlierBinding)).toBe(0);
+    // A copy, and the summary as re-read from its JSON file (what the engine writes and a reader parses back).
+    for (const [label, other] of [["a copy", structuredClone(current)], ["a re-read", JSON.parse(JSON.stringify(current))]] as const) {
+      expect({ label, bound: slot.invocationOf(other as Gate2Summary) }).toEqual({ label, bound: undefined });
+      expect({ label, routes: routesOf(other as Gate2Summary, binding) }).toEqual({ label, routes: 0 });
+    }
+    // Without a binding (a historical candidate bundle at finalize) each is verified as what it is.
+    expect(routesOf(earlier)).toBe(exercised);
+    expect(routesOf(JSON.parse(JSON.stringify(current)) as Gate2Summary)).toBe(exercised);
+    // A summary changed in place after it was minted is no longer the minted one.
+    const changed = clone(world.summary) as Gate2Summary;
+    await slot.mint(async () => ({ result, summary: changed }));
+    const changedBinding = slot.invocationOf(changed)!.invocation;
+    (changed.drivers["claude-cli"] as { delivered: boolean }).delivered = !changed.drivers["claude-cli"].delivered;
+    expect(slot.invocationOf(changed)).toBeUndefined();
+    expect(routesOf(changed, changedBinding)).toBe(0);
+  }, BINDING_TEST_MS);
 });
 
 describe("derived state, never asserted", () => {

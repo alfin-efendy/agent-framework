@@ -34,6 +34,8 @@ import {
   STATIC_NOT_YET_LIVE, TURN_SOURCE_FACTS, denialAuditReport, harnessTurnAskLive, harnessTurnOptionOf, harnessTurnRouteConditionsLive, notYetLiveOf,
   pinnedTurnSettings, pinnedTurnSettingsOf, turnSourceFactsOf, type TurnSourceFacts,
   WORKER_PLUGIN_ID, committedTargetDigests, productionHookIdentity, workerPluginRoot,
+  GATE2_NOT_THIS_INVOCATION, HARNESS_TURN_OPERATOR_CONDITION_CAPABILITY, PHASE1_RACE_GATE2_DIGEST_ENV, gate2SummaryHandoffDigest, handedGate2Summary,
+  phase1RaceChildEnvironment,
 } from "./lib/phase1-wiring.ts";
 import { PRODUCTION_INSTRUMENT_SOURCES, createProductionInstruments } from "./dimensions/production-instruments.ts";
 import {
@@ -67,6 +69,10 @@ const HOOK_IDENTITY_TEST_MS = 15_000;
 // attempt's preparation): about 0.01 s alone on the designated Windows runner; at least ten times the slowest and never
 // below 30 s.
 const HOOK_REFUSAL_TEST_MS = 30_000;
+// The budget of the race-child digest test (two race child processes, each composing its own production wiring before it
+// refuses the handed summary): about 1.5 s alone on the designated Windows runner; at least ten times the slowest plain run
+// and never below 30 s.
+const RACE_CHILD_TEST_MS = 30_000;
 /** The final path of a file (links resolved), as the kernel names a mapped image. */
 const realpathNative = (file: string): string => (require("node:fs") as typeof import("node:fs")).realpathSync.native(file);
 
@@ -417,6 +423,11 @@ describe("the production instrument set and detectors (no work root needed)", ()
     expect(NOT_YET_LIVE).toEqual(notYetLiveOf(TURN_SOURCE_FACTS));
     expect(NOT_YET_LIVE.map(line)).toEqual([...STATIC_NOT_YET_LIVE, ...DERIVED_NOT_YET_LIVE.filter((entry) => !entry.live(TURN_SOURCE_FACTS))].map(line));
     expect(NOT_YET_LIVE.length).toBeGreaterThan(0);
+    // Review finding INT-03 (decision D17 item 13): until the fixes of both reviews have landed and been re-reviewed, the
+    // list says the witnessed turn is not yet a condition an operator can meet on every route, and no runbook sentence
+    // says it is.
+    expect(NOT_YET_LIVE.map((entry) => entry.capability)).toContain(HARNESS_TURN_OPERATOR_CONDITION_CAPABILITY);
+    expect(text.replace(/\s+/g, " ")).not.toMatch(/(?<!not yet )(?<!turn as )a condition an operator can meet/);
     for (const entry of [...NOT_YET_LIVE, ...STATIC_NOT_YET_LIVE, ...DERIVED_NOT_YET_LIVE]) expect(Object.isFrozen(entry)).toBe(true);
     // What became live is no longer listed.
     expect(NOT_YET_LIVE.some((entry) => /refusal ledger|process (tree|listing)/i.test(entry.capability))).toBe(false);
@@ -780,6 +791,28 @@ describe("the production instrument set and detectors (no work root needed)", ()
       rmSync(scratch, { recursive: true, force: true });
     }
   }, HOOK_REFUSAL_TEST_MS);
+
+  // Round 32 (decision D17 item 10): a race child re-reads the GATE-2 summary from disk in another process, where no
+  // process-local binding exists; it uses that summary only when its digest is the one the parent handed over.
+  test("a race child uses a re-read GATE-2 summary only when its digest is the one the parent handed over", () => {
+    const minted = { revision: "a".repeat(40), drivers: {}, registry: { tag: "minted" }, declaration: { items: [], harnesses: [] } } as never;
+    const handed = gate2SummaryHandoffDigest(minted);
+    expect(handed).toMatch(/^sha-256:[a-f0-9]{64}$/);
+    const reread = () => JSON.parse(JSON.stringify(minted));
+    expect(handedGate2Summary(reread, handed)).toEqual(reread());
+    // Another invocation's summary on disk, another digest, no digest, a malformed one, an unreadable file: nothing.
+    expect(handedGate2Summary(() => ({ ...reread(), registry: { tag: "another invocation" } }), handed)).toBeUndefined();
+    expect(handedGate2Summary(reread, "sha-256:" + "1".repeat(64))).toBeUndefined();
+    expect(handedGate2Summary(reread, undefined)).toBeUndefined();
+    expect(handedGate2Summary(reread, "not-a-digest")).toBeUndefined();
+    expect(handedGate2Summary(() => { throw new Error("no summary on disk"); }, handed)).toBeUndefined();
+    // The digest is the summary's JSON form: the in-memory object and its written-and-parsed copy agree.
+    expect(gate2SummaryHandoffDigest(reread())).toBe(handed);
+    // What the production race children receive: the revision, and the digest only while the parent has one bound.
+    const env = phase1RaceChildEnvironment("a".repeat(40), handed);
+    expect({ revision: env[PHASE1_RACE_REVISION_ENV], digest: env[PHASE1_RACE_GATE2_DIGEST_ENV] }).toEqual({ revision: "a".repeat(40), digest: handed });
+    expect(Object.hasOwn(phase1RaceChildEnvironment("a".repeat(40), undefined), PHASE1_RACE_GATE2_DIGEST_ENV)).toBe(false);
+  });
 
   test("free-model reachability is a live catalog check that is false without the harness (nothing spawned)", () => {
     expect(opencodeFreeModelReachable({ workRoot: ".", pinnedModel: null, which: () => null })).toBe(false);
@@ -1309,6 +1342,73 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     expect(code).toBe(2);
     expect(err).toContain("phase1 race child:");
   }, SPAWN_TEST_MS);
+
+  // Round 32 (decision D17 item 10; review finding TR-F03): every production path that selects on a GATE-2 summary is bound
+  // to this gate invocation. The composition keeps the binding of the summary OBJECT its GATE-2 run returned (`mintGate2`,
+  // over the contract's `runGate2ForInvocation`); the GATE-3 module binds route evidence and hands the contract that binding
+  // only for that object, refusing anything else before any provider runs, and the race children receive the digest of
+  // the summary it bound. (The contract's own refusal under a binding, over a verifiable summary, is pinned in
+  // tests/gate/run-gate-phase1.test.ts.)
+  test.if(ready)("the composition binds only the GATE-2 summary this invocation minted: an earlier run's, a copy, a re-read and a changed one are refused before any GATE-3 provider runs and hand a race child nothing", async () => {
+    const composition = compose();
+    const summaryOf = (tag: string) => ({ revision: composition.revision, evidenceRoot: `gate-2/${composition.revision}`, drivers: {},
+      registry: { tag }, registryPath: "registry.json", provisioning: {}, declaration: { items: [], harnesses: [] }, routeInventory: {} }) as never;
+    const gate2Run = (summary: unknown) => async () => ({ result: { id: "GATE-2", outcome: "unsupported", evidenceLevel: "local-verified", legs: [] },
+      summary }) as never;
+    const refusedEverywhere = async (label: string, summary: unknown) => {
+      expect({ label, bind: (() => { try { composition.bindGate2Summary(summary as never); return "bound"; } catch (error) { return (error as Error).message; } })() })
+        .toEqual({ label, bind: GATE2_NOT_THIS_INVOCATION });
+      expect({ label, handoff: composition.gate2Handoff() }).toEqual({ label, handoff: undefined });
+      expect(() => composition.gate2Invocation(summary as never)).toThrow(GATE2_NOT_THIS_INVOCATION);
+      // The GATE-3 module refuses at its first step, before any provider (or daemon, or paid work) runs.
+      await expect(PHASE1_REGISTRY["GATE-3"].run(composition, summary as never)).rejects.toThrow(GATE2_NOT_THIS_INVOCATION);
+      expect({ label, handoff: composition.gate2Handoff() }).toEqual({ label, handoff: undefined });
+    };
+    // Nothing minted yet.
+    await refusedEverywhere("a summary before any GATE-2 run", summaryOf("unminted"));
+    // An earlier invocation's run, then this invocation's.
+    const earlier = summaryOf("earlier");
+    expect((await composition.mintGate2(gate2Run(earlier))).summary).toBe(earlier);
+    const current = summaryOf("current");
+    expect((await composition.mintGate2(gate2Run(current))).summary).toBe(current);
+    composition.bindGate2Summary(current);
+    expect(composition.gate2Handoff()).toBe(gate2SummaryHandoffDigest(current));
+    expect(phase1RaceChildEnvironment(composition.revision, composition.gate2Handoff())[PHASE1_RACE_GATE2_DIGEST_ENV])
+      .toBe(gate2SummaryHandoffDigest(current));
+    expect(typeof composition.gate2Invocation(current)).toBe("object");
+    await refusedEverywhere("an earlier run's same-revision summary", earlier);
+    composition.bindGate2Summary(current);
+    await refusedEverywhere("a copy of this invocation's summary", structuredClone(current));
+    composition.bindGate2Summary(current);
+    await refusedEverywhere("this invocation's summary as re-read from its JSON file", JSON.parse(JSON.stringify(current)));
+    // A summary changed in place after minting.
+    const changed = summaryOf("changed") as { registry: { tag: string } };
+    await composition.mintGate2(gate2Run(changed));
+    changed.registry.tag = "changed after minting";
+    await refusedEverywhere("a summary changed after minting", changed);
+    // Only a race child binds a handed summary: the parent never binds a re-read through that path.
+    expect(() => composition.bindHandedGate2Summary(() => JSON.parse(JSON.stringify(current)), gate2SummaryHandoffDigest(current)))
+      .toThrow(/only a race child/);
+    expect(composition.gate2Handoff()).toBeUndefined();
+  }, CAPTURE_TEST_MS);
+
+  // Across the race's process boundary the binding cannot travel; the digest of the summary the parent minted and bound
+  // does (`AFW_PHASE1_GATE2_SUMMARY_DIGEST`). A child given another digest, or none, binds no route evidence.
+  test.if(ready)("a race child given another GATE-2 summary digest, or none, binds no route evidence and says why", async () => {
+    const head = readGitSourceState(resolvedRepoRoot()).head!;
+    const spawnChild = async (digest: string | undefined) => {
+      const env: Record<string, string | undefined> = { ...process.env, [PHASE1_RACE_REVISION_ENV]: head };
+      if (digest === undefined) delete env[PHASE1_RACE_GATE2_DIGEST_ENV];
+      else env[PHASE1_RACE_GATE2_DIGEST_ENV] = digest;
+      const child = Bun.spawn([process.execPath, PHASE1_RACE_CHILD_ENTRY], { stdin: "pipe", stdout: "pipe", stderr: "pipe", env });
+      child.stdin.end();
+      const [, err] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      return err;
+    };
+    expect(await spawnChild("sha-256:" + "1".repeat(64)))
+      .toContain("phase1 race child: the GATE-2 summary on disk is not the one the parent minted and bound (no route evidence is bound)");
+    expect(await spawnChild(undefined)).toContain("phase1 race child: no GATE-2 summary digest was handed over (no route evidence is bound)");
+  }, RACE_CHILD_TEST_MS);
 
   test.if(ready)("the live OS-denial control binds to the launcher's own observation reader (none for an unknown issuance)", async () => {
     const composition = compose();

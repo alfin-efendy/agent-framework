@@ -11,9 +11,11 @@
 //   - W7-GATE's `inventory` deliverable (`inventoryLegProvider`), derived from the same
 //     sources the gate runner uses (one shared tagged conformance tally per composition).
 // The legs are decided by the GATE-2 evaluator, never here. A composition the trusted
-// wiring did not mint is refused.
+// wiring did not mint is refused. Every run — the whole gate and the summary alone — is
+// minted in THIS gate invocation through the composition (`mintGate2`, over the contract's
+// `runGate2ForInvocation`; round 32), so GATE-3 accepts exactly the summary object it returns.
 
-import { createGate2Providers, gate2Exit, runGate2, Gate2SummaryUnavailable } from "../gate2/index.ts";
+import { createGate2Providers, gate2Exit, gate2ResultOf, runGate2, Gate2SummaryUnavailable } from "../gate2/index.ts";
 import { inventoryLegProvider } from "../../gate/lib/inventory.ts";
 import type { Gate2Run, Gate2Summary, LegProvider, Phase1GateResult } from "../lib/phase1.ts";
 import { instrumentSetProblem, isTrustedComposition, type Phase1Composition } from "../lib/phase1-wiring.ts";
@@ -44,12 +46,16 @@ const gate2Probes = Object.freeze({
   /** Run GATE-2 (one engine run plus the inventory leg). Throws `Gate2SummaryUnavailable` when no summary can be formed. */
   async run(composition: Phase1Composition): Promise<Gate2Run> {
     const c = trusted(composition);
-    return runGate2(c.context, { extraProviders: [inventoryLegProvider(() => c.inventoryInputs())], options: c.gate2Options });
+    return c.mintGate2(() => runGate2(c.context, { extraProviders: [inventoryLegProvider(() => c.inventoryInputs())], options: c.gate2Options }));
   },
-  /** The GATE-2 summary alone (the engine run GATE-3 selects its routes from; no inventory leg). */
+  /** The GATE-2 summary alone (the engine run GATE-3 selects its routes from; no inventory leg), minted in this invocation. */
   async summary(composition: Phase1Composition): Promise<Gate2Summary> {
     const c = trusted(composition);
-    return (await createGate2Providers(c.gate2Options).evaluated(c.context)).run.summary;
+    const run = await c.mintGate2(async () => {
+      const { run: engine, trusted: inputs, evaluation } = await createGate2Providers(c.gate2Options).evaluated(c.context);
+      return { result: gate2ResultOf(evaluation, inputs), summary: engine.summary };
+    });
+    return run.summary;
   },
   /** The standalone exit code of a GATE-2 result (0 pass, 1 fail, 3 withheld on named prerequisites). */
   exit(result: Pick<Phase1GateResult, "outcome">): 0 | 1 | 3 {

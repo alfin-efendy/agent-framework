@@ -38,9 +38,11 @@ import {
   THIRD_FAMILY_UNAVAILABLE,
   canonicalJson,
   formatErrors,
+  formatPrerequisiteReason,
   isGate3ArtifactPath,
   phase1GateExit,
   probeLeg,
+  requiresHarnessTurn,
   routeInventoryDigest,
   validate,
   verifyBoundProvisioningSnapshot,
@@ -48,6 +50,7 @@ import {
   type Phase1CandidateEvidence,
   type Phase1FixtureEvidence,
   type Phase1GateExit,
+  type ProvisioningItemId,
   type ProvisioningSnapshot,
 } from "@afw/schemas";
 import {
@@ -192,7 +195,22 @@ function outcomeTag(outcome: string): string {
 }
 
 function gateLines(candidate: Phase1Candidate): string[] {
-  return candidate.gates.map((gate) => `${gate.id}  ${outcomeTag(gate.outcome)}${gate.outcome === "pass" ? "" : `— ${gate.reason ?? gate.outcome}`}`);
+  return candidate.gates.flatMap((gate) => [
+    `${gate.id}  ${outcomeTag(gate.outcome)}${gate.outcome === "pass" ? "" : `— ${gate.reason ?? gate.outcome}`}`,
+    ...capHistoryLines(gate),
+  ]);
+}
+
+/**
+ * Round 32 (decision D17 item 9): a harness-dependent GATE-3 leg withheld by the per-run cap AFTER spent attempts prints
+ * its own reason exactly as the contract derived and verified it (`gate3TurnWithholdingReason`: the cap, the number of
+ * spent attempts and their outcomes) — never a sentence rebuilt here — so it never reads like a route refused before
+ * spending, whose reason is just the prerequisite list the gate line already names.
+ */
+function capHistoryLines(gate: Phase1Candidate["gates"][number]): string[] {
+  if (gate.id !== "GATE-3") return [];
+  return gate.legs.flatMap((leg) => leg.outcome === "unsupported" && requiresHarnessTurn(leg.name) && typeof leg.reason === "string" &&
+    leg.reason !== formatPrerequisiteReason((leg.prerequisites ?? []) as ProvisioningItemId[]) ? [`  ${leg.name} withheld — ${leg.reason}`] : []);
 }
 
 function inventoryLine(items: Phase1Candidate["inventory"], gaps: readonly string[]): string {

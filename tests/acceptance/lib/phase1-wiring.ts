@@ -159,6 +159,9 @@ import {
   readLauncherIssuance,
   readPhase1PinsAtRevision,
   readProvisioningDeclaration,
+  runGate2ForInvocation,
+  type Gate2InvocationBinding,
+  type Gate2Run,
   type Gate2Summary,
   type Phase1Context,
   type Phase1Daemon,
@@ -373,6 +376,12 @@ export const HARNESS_TURN_RUNNER_ASK_CAPABILITY = "the boundary's turn runner an
  * and the sealed hook leg says `none` / `os-denial`. It stays listed until an install exists and the composition reads it.
  */
 export const HARNESS_TURN_WORKER_INSTALL_CAPABILITY = "the generated root's install in a worker's harness home (the hook leg's identity)";
+/**
+ * The witnessed turn as a condition an operator can meet (review finding INT-03; decision D17 item 13): both reviews of the
+ * landed turn path returned needs-rework, so the entry stays listed until the boundary's fix round and the confined launch's
+ * permission table have landed and been re-reviewed. Static: no source fact can show that a re-review agreed.
+ */
+export const HARNESS_TURN_OPERATOR_CONDITION_CAPABILITY = "the witnessed harness turn as a condition an operator can meet on every route";
 /** The capability the boundary's route-condition facts decide (decision D11: a follow-up of the boundary unit). */
 export const HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY =
   "the harness-turn route conditions (harness-sandbox-precedes-os, tool-execution-not-local, no-os-executor-tool)";
@@ -480,6 +489,17 @@ export const STATIC_NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
       "runs inside a confined worker's harness, which does not block a turn: the turn's file-tool write is stopped by the " +
       "operating system, counted as its fourth denial (`outside-hook-write`), and the sealed hook leg says `none` / `os-denial`",
   }),
+  Object.freeze({
+    capability: HARNESS_TURN_OPERATOR_CONDITION_CAPABILITY,
+    owner: "W6-OSB-B and W6-XMV-C",
+    liveWhen: "the fixes of both independent reviews of the landed turn path have landed and both reviewers have re-checked their " +
+      "findings: the boundary's fix round (a leak decided before the attribution and before the observer's own faults, against one " +
+      "seeded baseline per establishment; a stage sealed only after the turn job is verifiably gone; `none` only with a consultation " +
+      "file read and silent; the audit restoration with a result; route conditions only on the route's own evidence; the cap counting " +
+      "started children) and the confined launch's harness permission table (decision D17 items 1–7); until then " +
+      "`probe.harness-turn` is not yet a condition an operator can meet on every route, and the rule that a missing implementation " +
+      "never surfaces as a provisioning item is not yet restored for the seven harness-dependent legs",
+  }),
 ]);
 
 /**
@@ -552,8 +572,10 @@ export const TURN_SOURCE_FACTS: TurnSourceFacts = turnSourceFactsOf(CHECKOUT_SOU
  * ledger with the stock probe broker endpoint, 7ecb090; the witnessed harness turn's path — the
  * turn registry, the turn runner and its verifier composed into the launcher, and this
  * composition's turn policy, pinned settings and native audit reader — Round D. On a runner
- * without the operator items that path is honestly `unsupported` on exactly those items; that is
- * provisioning, not an entry here.)
+ * without the operator items that path is honestly `unsupported` on exactly those items; but the
+ * path is not yet a condition an operator can meet on every route — both reviews of it returned
+ * needs-rework — which the static entry `HARNESS_TURN_OPERATOR_CONDITION_CAPABILITY` states until
+ * the fixes have landed and been re-reviewed.)
  */
 export const NOT_YET_LIVE: readonly NotYetLive[] = notYetLiveOf(TURN_SOURCE_FACTS);
 
@@ -902,8 +924,103 @@ export interface Phase1Composition {
   inventoryConformance(): Promise<Readonly<Record<string, InventoryTally>>>;
   /** The inventory derivation inputs of the GATE-2 `inventory` leg (the same sources the gate runner uses). */
   inventoryInputs(): Promise<InventoryInputs>;
-  /** Bind the GATE-2 summary whose VERIFIED exercised routes supply the GATE-3 daemons' route evidence. */
+  /**
+   * Run GATE-2 for THIS gate invocation (round 32; decision D17 item 10): the run goes through the contract's
+   * `runGate2ForInvocation`, and the composition keeps the returned binding beside exactly the summary object the run
+   * returned (a later run replaces it). Returns the run itself, its summary being that very object.
+   */
+  mintGate2(run: () => Promise<Gate2Run>): Promise<Gate2Run>;
+  /**
+   * The binding of this invocation's GATE-2 summary, for that summary OBJECT only (unchanged since it was minted). Any
+   * other summary — one of an earlier run, a copy, a summary re-read from disk — is refused with
+   * `GATE2_NOT_THIS_INVOCATION`.
+   */
+  gate2Invocation(summary: Gate2Summary): Gate2InvocationBinding;
+  /**
+   * Bind the GATE-2 summary whose VERIFIED exercised routes supply the GATE-3 daemons' route evidence: only this
+   * invocation's summary (`gate2Invocation`). Anything else unbinds what was bound and is refused.
+   */
   bindGate2Summary(summary: Gate2Summary): void;
+  /**
+   * The digest handed to the production race children (`PHASE1_RACE_GATE2_DIGEST_ENV`): the digest of the summary this
+   * invocation minted and bound (`gate2SummaryHandoffDigest`); undefined while none is bound.
+   */
+  gate2Handoff(): string | undefined;
+  /**
+   * In a race child process only: bind the summary re-read from disk when its digest is the one the parent handed over
+   * (`handedGate2Summary`); otherwise nothing is bound and the refusal names why. A parent composition refuses this.
+   */
+  bindHandedGate2Summary(read: () => Gate2Summary, handed: string | undefined): void;
+}
+
+/** The refusal of a GATE-2 summary that this gate invocation did not mint (an earlier run's, a copy, a re-read). */
+export const GATE2_NOT_THIS_INVOCATION = "the GATE-2 summary was not minted in this gate invocation";
+
+/** The environment variable that hands a race child the digest of the GATE-2 summary its parent minted and bound. */
+export const PHASE1_RACE_GATE2_DIGEST_ENV = "AFW_PHASE1_GATE2_SUMMARY_DIGEST";
+
+/**
+ * The digest a GATE-2 summary is handed across the race's process boundary by: the summary exactly as the GATE-2
+ * engine writes it to disk (its JSON form), canonicalized. A process-local invocation binding cannot cross that
+ * boundary; this digest can, and the child compares it with the summary it re-reads.
+ */
+export function gate2SummaryHandoffDigest(summary: Gate2Summary): string {
+  return evidenceDigest(JSON.parse(JSON.stringify(summary)) as unknown);
+}
+
+/**
+ * The environment a production race child receives: the scrubbed child environment with the composition's revision and,
+ * while one is bound, the digest of the GATE-2 summary the parent minted and bound in this gate invocation.
+ */
+export function phase1RaceChildEnvironment(revision: string, handoff: string | undefined): Record<string, string> {
+  return childEnv({ [PHASE1_RACE_REVISION_ENV]: revision, ...(handoff ? { [PHASE1_RACE_GATE2_DIGEST_ENV]: handoff } : {}) });
+}
+
+/**
+ * A race child's GATE-2 summary: the one re-read from disk ONLY when its handoff digest is the digest the parent
+ * handed over; undefined when no digest was handed, the summary cannot be read, or its digest differs.
+ */
+export function handedGate2Summary(read: () => Gate2Summary, handed: string | undefined): Gate2Summary | undefined {
+  if (typeof handed !== "string" || !/^sha-256:[a-f0-9]{64}$/.test(handed)) return undefined;
+  let summary: Gate2Summary;
+  try {
+    summary = read();
+  } catch {
+    return undefined;
+  }
+  return gate2SummaryHandoffDigest(summary) === handed ? summary : undefined;
+}
+
+/** The GATE-2 run minted in this gate invocation: the summary object beside its binding and its digest at minting. */
+interface MintedGate2 {
+  readonly summary: Gate2Summary;
+  readonly invocation: Gate2InvocationBinding;
+  readonly digest: string;
+}
+
+/**
+ * One composition's slot for the GATE-2 summary minted in this gate invocation (round 32): `mint` runs GATE-2 through
+ * the contract's `runGate2ForInvocation` and keeps the binding beside exactly the returned summary object (a later
+ * mint replaces it); `invocationOf` answers only for that object, unchanged since minting.
+ */
+export function createGate2InvocationSlot(): {
+  mint(run: () => Promise<Gate2Run>): Promise<Gate2Run>;
+  invocationOf(summary: Gate2Summary): MintedGate2 | undefined;
+} {
+  let minted: MintedGate2 | undefined;
+  return Object.freeze({
+    async mint(run: () => Promise<Gate2Run>): Promise<Gate2Run> {
+      let original: Gate2Run | undefined;
+      const bound = await runGate2ForInvocation(async () => (original = await run()));
+      if (!original || bound.summary !== original.summary) throw new Error("the GATE-2 run returned no summary of its own");
+      minted = Object.freeze({ summary: original.summary, invocation: bound.invocation, digest: gate2SummaryHandoffDigest(original.summary) });
+      return original;
+    },
+    invocationOf(summary: Gate2Summary): MintedGate2 | undefined {
+      if (!minted || summary !== minted.summary) return undefined;
+      return gate2SummaryHandoffDigest(summary) === minted.digest ? minted : undefined;
+    },
+  });
 }
 
 const trustedCompositions = new WeakSet<Phase1Composition>();
@@ -1512,8 +1629,13 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
       producerCommitsOf({ repoRoot, revision, backfillText }),
   });
 
-  // The verified route evidence the GATE-3 daemons dispatch with (bound once GATE-2 ran).
+  // The verified route evidence the GATE-3 daemons dispatch with (bound once GATE-2 ran in this invocation), and the
+  // digest of the summary it came from, which the production race children receive.
   let routeEvidence: ((driver: AgentDriver, route: string) => ConfinedRouteEvidence | undefined) | undefined;
+  let gate2Handoff: string | undefined;
+  const gate2Slot = createGate2InvocationSlot();
+  const raceChild = (process.env[PHASE1_RACE_REVISION_ENV] ?? "").trim() !== "";
+  const unbind = () => { routeEvidence = undefined; gate2Handoff = undefined; };
 
   const gate3Root = path.join(workRoot, ...gateEvidenceDir("gate-3", revision).split("/"));
   const scenesRoot = path.join(gate3Root, "scenes");
@@ -1587,7 +1709,9 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
     confinement: productionConfinement(boundary, scenesRoot),
     // The production race children: each race process runs the composition's entry module,
     // which composes its OWN production daemon over the same revision (cross-process by design).
-    race: productionRaceChildren({ entry: PHASE1_RACE_CHILD_ENTRY, env: () => childEnv({ [PHASE1_RACE_REVISION_ENV]: revision }) }),
+    // Each child also receives the digest of the GATE-2 summary this invocation minted and bound (none while none is
+    // bound): the child binds a summary it re-reads from disk only when its digest is that one.
+    race: productionRaceChildren({ entry: PHASE1_RACE_CHILD_ENTRY, env: () => phase1RaceChildEnvironment(revision, gate2Handoff) }),
     // The launcher's own verified control observation bound into a supervisor-admitted
     // issuance (create-once under the work root; returned only when its digest equals the
     // issuance's bound digest, else undefined): the live OS-denial control binds to it.
@@ -1624,7 +1748,29 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
         pins: committedPinsAt(repoRoot, revision), codex, codexInstallRun: trusted.codexInstallRun,
       };
     },
+    mintGate2: (run: () => Promise<Gate2Run>): Promise<Gate2Run> => gate2Slot.mint(run),
+    gate2Invocation(summary: Gate2Summary): Gate2InvocationBinding {
+      const minted = gate2Slot.invocationOf(summary);
+      if (!minted) throw new Error(GATE2_NOT_THIS_INVOCATION);
+      return minted.invocation;
+    },
     bindGate2Summary(summary: Gate2Summary): void {
+      unbind();
+      const minted = gate2Slot.invocationOf(summary);
+      if (!minted) throw new Error(GATE2_NOT_THIS_INVOCATION);
+      if (summary.revision !== revision) throw new Error("the GATE-2 summary is for another revision");
+      routeEvidence = verifiedRouteEvidence(summary, workRoot);
+      gate2Handoff = minted.digest;
+    },
+    gate2Handoff: (): string | undefined => gate2Handoff,
+    bindHandedGate2Summary(read: () => Gate2Summary, handed: string | undefined): void {
+      unbind();
+      if (!raceChild) throw new Error("only a race child binds a handed GATE-2 summary; this process binds the summary it minted");
+      const summary = handedGate2Summary(read, handed);
+      if (!summary) {
+        throw new Error(handed === undefined ? "no GATE-2 summary digest was handed over (no route evidence is bound)"
+          : "the GATE-2 summary on disk is not the one the parent minted and bound (no route evidence is bound)");
+      }
       if (summary.revision !== revision) throw new Error("the GATE-2 summary is for another revision");
       routeEvidence = verifiedRouteEvidence(summary, workRoot);
     },
