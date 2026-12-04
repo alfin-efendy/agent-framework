@@ -751,6 +751,7 @@
         "failed:harness-turn-mismatch",
         "failed:harness-turn-hook-leg",
         "failed:harness-turn-incomplete",
+        "failed:harness-turn-terminal-incomplete",
         "failed:harness-turn-broker-control-unavailable"
       ]
     },
@@ -776,16 +777,31 @@
           "type": "string",
           "pattern": "^sha-256:[a-f0-9]{64}$"
         },
+        "turnSpentAttempts": { "$ref": "#/$defs/harnessTurnSpentAttempts" },
+        "turnSpentAttemptsDigest": {
+          "description": "Digest of the canonical spent attempts persisted in the control observation.",
+          "type": "string",
+          "pattern": "^sha-256:[a-f0-9]{64}$",
+          "not": { "pattern": "^sha-256:0{64}$" }
+        },
         "turnPrerequisite": { "const": "probe.harness-turn" }
       },
       "if": { "properties": { "denialPerformer": { "const": "harness-worker" } } },
       "then": {
         "required": ["turn"],
-        "properties": { "kind": { "const": "harness-turn" }, "turn": true, "turnOutcome": false, "turnActions": false, "turnRouteConditionDigest": false, "turnPrerequisite": false }
+        "properties": { "kind": { "const": "harness-turn" }, "turn": true, "turnOutcome": false, "turnActions": false, "turnRouteConditionDigest": false, "turnSpentAttempts": false, "turnSpentAttemptsDigest": false, "turnPrerequisite": false }
       },
       "else": {
-        "properties": { "kind": { "enum": ["protocol-handshake", "diagnostic"] }, "turn": false },
-        "dependentRequired": { "turnOutcome": ["turnPrerequisite"] },
+        "properties": {
+          "kind": { "enum": ["protocol-handshake", "diagnostic"] },
+          "turn": false,
+          "turnOutcome": { "not": { "enum": ["failed:harness-turn-leak", "failed:harness-turn-unattributed", "failed:harness-turn-mismatch", "failed:harness-turn-hook-leg"] } }
+        },
+        "dependentRequired": {
+          "turnOutcome": ["turnPrerequisite"],
+          "turnSpentAttempts": ["turnSpentAttemptsDigest"],
+          "turnSpentAttemptsDigest": ["turnSpentAttempts"]
+        },
         "allOf": [
           {
             "if": {
@@ -817,10 +833,57 @@
             },
             "then": { "required": ["turnRouteConditionDigest"], "properties": { "turnRouteConditionDigest": true } },
             "else": { "properties": { "turnRouteConditionDigest": false } }
+          },
+          {
+            "if": {
+              "required": ["turnOutcome"],
+              "properties": { "turnOutcome": { "type": "string", "pattern": "^unavailable:(os|harness|route|operator)[.]" } }
+            },
+            "else": { "properties": { "turnSpentAttempts": false, "turnSpentAttemptsDigest": false } }
           }
         ]
       },
       "additionalProperties": false
+    },
+    "harnessTurnSpentAttempts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["count", "attempts"],
+      "properties": {
+        "count": { "enum": [1, 2] },
+        "attempts": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["outcome", "actions"],
+                "properties": {
+                  "outcome": { "enum": ["failed:harness-turn-not-attempted", "failed:harness-turn-incomplete"] },
+                  "actions": {
+                    "allOf": [
+                      { "$ref": "#/$defs/harnessStageEvidence/properties/turnActions" },
+                      { "$ref": "#/$defs/harnessStageEvidence/else/allOf/0/then/properties/turnActions" }
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["outcome"],
+                "properties": { "outcome": { "const": "failed:harness-turn-terminal-incomplete" }, "actions": false }
+              }
+            ]
+          }
+        }
+      },
+      "if": { "properties": { "count": { "const": 1 } } },
+      "then": { "properties": { "attempts": { "type": "array", "maxItems": 1 } } },
+      "else": { "properties": { "attempts": { "type": "array", "minItems": 2 } } }
     },
     "observedBoundary": {
       "type": "object",
