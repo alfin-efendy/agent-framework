@@ -33,6 +33,7 @@ import {
   CHECKOUT_SOURCES, DERIVED_NOT_YET_LIVE, HARNESS_TURN_ASK_CAPABILITY, HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY, HARNESS_TURN_RUNNER_ASK_CAPABILITY,
   STATIC_NOT_YET_LIVE, TURN_SOURCE_FACTS, denialAuditReport, harnessTurnAskLive, harnessTurnOptionOf, harnessTurnRouteConditionsLive, notYetLiveOf,
   pinnedTurnSettings, pinnedTurnSettingsOf, turnSourceFactsOf, type TurnSourceFacts,
+  WORKER_PLUGIN_ID, committedTargetDigests, productionHookIdentity, workerPluginRoot,
 } from "./lib/phase1-wiring.ts";
 import { PRODUCTION_INSTRUMENT_SOURCES, createProductionInstruments } from "./dimensions/production-instruments.ts";
 import {
@@ -59,6 +60,11 @@ const MODULES: GateModule[] = [gA, gB, gC, gD, gE];
 // processes, and once 5.0 s as the fourth suite of a sequential run (over bun's 5 s default). At least three times
 // the slowest.
 const SPAWN_TEST_MS = 30_000;
+// The budget of the hook-identity test (it reads committed generated files from git, a few times): about 1 s alone on the
+// designated Windows runner; at least three times the slowest.
+const HOOK_IDENTITY_TEST_MS = 15_000;
+/** The final path of a file (links resolved), as the kernel names a mapped image. */
+const realpathNative = (file: string): string => (require("node:fs") as typeof import("node:fs")).realpathSync.native(file);
 
 describe("the acceptance runner's gate registry is structurally sound", () => {
   test("the five gate modules form exactly one module per id G-A..G-E", () => {
@@ -570,14 +576,15 @@ describe("the production instrument set and detectors (no work root needed)", ()
   test("the boundary receives the turn only when os.denial-audit is present, only with the native reader; a double is refused", async () => {
     const policy = createHarnessTurnPolicy({ items: [], harnesses: [] } as never, { liveSpend: false, denialAudit: true });
     const settings = (() => undefined) as never;
+    const hookIdentity = (() => undefined) as never;
     const double = { policy: () => ({ fileSystem: { success: true, failure: true }, filteringPlatformConnection: { success: false, failure: true } }),
       auditTargets: () => () => {}, read: () => [] };
     const never = () => { throw new Error("the audit source must not be consulted"); };
     const present = { id: "os.denial-audit", present: true } as const;
     const missing = { id: "os.denial-audit", present: false, reason: "the effective audit policy cannot be read", remediation: "operator step" } as const;
-    expect(harnessTurnOptionOf({ policy, settings, audit: missing, source: never, raceChild: false })).toBeUndefined();
-    expect(harnessTurnOptionOf({ policy, settings, audit: present, source: never, raceChild: true })).toBeUndefined();
-    expect(() => harnessTurnOptionOf({ policy, settings, audit: present, source: () => double, raceChild: false })).toThrow(/must be the native one/);
+    expect(harnessTurnOptionOf({ policy, settings, hookIdentity, audit: missing, source: never, raceChild: false })).toBeUndefined();
+    expect(harnessTurnOptionOf({ policy, settings, hookIdentity, audit: present, source: never, raceChild: true })).toBeUndefined();
+    expect(() => harnessTurnOptionOf({ policy, settings, hookIdentity, audit: present, source: () => double, raceChild: false })).toThrow(/must be the native one/);
     // The boundary's own composition refuses the double as well (its brand check), before any turn could run.
     const { composeWindowsBoundary } = await import("../../packages/workflow/src/boundary/windows/composition.ts");
     const scratch = path.join(process.env.AFW_WORK_ROOT ?? path.join(resolvedRepoRoot(), ".no-work-root"), "tmp", "w67int-turn-compose");
@@ -589,11 +596,164 @@ describe("the production instrument set and detectors (no work root needed)", ()
     if (process.platform === "win32") {
       // On Windows the native reader is constructible without any grant: the option carries it, the policy and the settings unchanged.
       const { nativeDenialAudit, isNativeDenialAudit } = await import("../../packages/workflow/src/boundary/windows/turn-audit.ts");
-      const option = harnessTurnOptionOf({ policy, settings, audit: present, source: nativeDenialAudit, raceChild: false })!;
+      const option = harnessTurnOptionOf({ policy, settings, hookIdentity, audit: present, source: nativeDenialAudit, raceChild: false })!;
       expect(isNativeDenialAudit(option.audit)).toBe(true);
       expect(option.policy).toBe(policy);
       expect(option.settings).toBe(settings);
+      expect(option.hookIdentity).toBe(hookIdentity);
       expect(Object.isFrozen(option)).toBe(true);
+    }
+  });
+
+  // Decisions D12 and D14: the hook leg's identity comes only from the WORKER's own install — the generated root's
+  // adapter (subprocess) or module (in-process) in the worker's harness home at the framework's own install layout,
+  // pinned to the COMMITTED generated root at this revision, and for a subprocess hook the runtime its command names on
+  // the worker's PATH. Whatever part is not established gives no identity (an asked turn is then unavailable on the
+  // route's installed item before anything is spent); an identity is produced only for the registry's own delivery.
+  test("the hook identity comes only from the worker's own install, pinned to the committed generated root", async () => {
+    const { mkdirSync, mkdtempSync, writeFileSync, rmSync, readFileSync } = await import("node:fs");
+    const { createHash } = await import("node:crypto");
+    const { execFileSync } = await import("node:child_process");
+    const { harnessTurnHookDelivery, harnessTurnOf } = await import("../../packages/workflow/src/boundary/route-exercise.ts");
+    const repoRoot = resolvedRepoRoot();
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoRoot, encoding: "utf8" }).trim();
+    const committedBytes = (target: string, relative: string) =>
+      execFileSync("git", ["show", `${head}:targets/${target}/afw/${relative}`], { cwd: repoRoot, stdio: ["ignore", "pipe", "ignore"] });
+    const sha = (bytes: Uint8Array) => "sha-256:" + createHash("sha256").update(bytes).digest("hex");
+    const base = path.join(process.env.AFW_WORK_ROOT ?? path.join(repoRoot, ".no-work-root"), "tmp");
+    mkdirSync(base, { recursive: true });
+    const scratch = mkdtempSync(path.join(base, "w67int-hook-identity-"));
+    try {
+      // A worker profile laid out exactly as the launcher creates one (only the variables the identity reads).
+      const profileOf = (name: string) => {
+        const directory = path.join(scratch, "homes", "workers", name);
+        const environment = { HOME: directory, HERMES_HOME: path.join(directory, "hermes") };
+        mkdirSync(environment.HERMES_HOME, { recursive: true });
+        return { directory, environment } as never as { directory: string; environment: Record<string, string> };
+      };
+      // The hook runtime on an explicit PATH: a stand-in file named as the runtime (its bytes are what the digest covers).
+      const bin = path.join(scratch, "bin");
+      mkdirSync(bin, { recursive: true });
+      const runtimeFile = path.join(bin, process.platform === "win32" ? "node.exe" : "node");
+      writeFileSync(runtimeFile, "a stand-in runtime image", { mode: 0o755 });
+      const environment = { PATH: bin, PATHEXT: process.env.PATHEXT ?? ".EXE" };
+      const identity = productionHookIdentity({ repoRoot, revision: head, environment });
+      const hermes = { route: "hermes-acp", executable: "hermes" };
+      const hermesTurn = harnessTurnOf(hermes.route, hermes.executable)!;
+      const delivery = harnessTurnHookDelivery(hermesTurn)!;
+      expect(delivery).toMatchObject({ delivery: "subprocess", target: "hermes", runtime: "node", adapter: "hooks/deny-outside-worktree.mjs" });
+      const committed = committedBytes("hermes", "hooks/deny-outside-worktree.mjs");
+      // Absent: the worker's home carries no install of the generated root (a fresh home, as every worker's is today).
+      const fresh = profileOf("fresh");
+      expect(identity({ ...hermes, profile: fresh } as never, delivery)).toBeUndefined();
+      // Supplied: the generated root installed at the framework's own layout in the worker's home.
+      const installed = profileOf("installed");
+      const adapter = path.join(installed.environment.HERMES_HOME!, "plugins", WORKER_PLUGIN_ID, "hooks", "deny-outside-worktree.mjs");
+      mkdirSync(path.dirname(adapter), { recursive: true });
+      writeFileSync(adapter, committed);
+      const supplied = identity({ ...hermes, profile: installed } as never, delivery);
+      expect(supplied).toEqual({ delivery: "subprocess", runtimeImage: realpathNative(runtimeFile), runtimeDigest: sha(readFileSync(runtimeFile)),
+        adapter, adapterDigest: sha(committed) });
+      expect(Object.isFrozen(supplied)).toBe(true);
+      // The adapter pin is the COMMITTED root's, never the installed bytes: an edited install keeps the committed pin (the boundary then refuses it).
+      const edited = profileOf("edited");
+      const editedAdapter = path.join(edited.environment.HERMES_HOME!, "plugins", WORKER_PLUGIN_ID, "hooks", "deny-outside-worktree.mjs");
+      mkdirSync(path.dirname(editedAdapter), { recursive: true });
+      writeFileSync(editedAdapter, "an edited adapter");
+      expect(identity({ ...hermes, profile: edited } as never, delivery)).toMatchObject({ adapter: editedAdapter, adapterDigest: sha(committed) });
+      // No runtime on the worker's PATH: no identity.
+      expect(productionHookIdentity({ repoRoot, revision: head, environment: { PATH: path.join(scratch, "no-such-bin") } })(
+        { ...hermes, profile: installed } as never, delivery)).toBeUndefined();
+      // A worker's harness home outside its own profile (a genuine install there included): no identity.
+      const elsewhere = path.join(scratch, "elsewhere");
+      const outsideAdapter = path.join(elsewhere, "plugins", WORKER_PLUGIN_ID, "hooks", "deny-outside-worktree.mjs");
+      mkdirSync(path.dirname(outsideAdapter), { recursive: true });
+      writeFileSync(outsideAdapter, committed);
+      expect(identity({ ...hermes, profile: { ...installed, environment: { ...installed.environment, HERMES_HOME: elsewhere } } } as never,
+        delivery)).toBeUndefined();
+      // An install that is a directory, not a regular file: no identity.
+      const directoryInstall = profileOf("directory");
+      mkdirSync(path.join(directoryInstall.environment.HERMES_HOME!, "plugins", WORKER_PLUGIN_ID, "hooks", "deny-outside-worktree.mjs"), { recursive: true });
+      expect(identity({ ...hermes, profile: directoryInstall } as never, delivery)).toBeUndefined();
+      // A delivery that is not the registry's own for the route: never an identity (another delivery, target or adapter).
+      const opencodeDelivery = harnessTurnHookDelivery(harnessTurnOf("opencode-acp", "opencode")!)!;
+      expect(opencodeDelivery).toMatchObject({ delivery: "in-process" });
+      for (const other of [opencodeDelivery, { ...delivery, target: "portable" }, { ...delivery, adapter: "hooks/another.mjs" }]) {
+        expect(identity({ ...hermes, profile: installed } as never, other as never)).toBeUndefined();
+      }
+      // The harnesses whose plugin their own installer or loader places: never an identity, whatever the worker's home holds.
+      for (const route of [{ route: "stream-json", executable: "claude" }, { route: "app-server", executable: "codex" }, { route: "opencode-acp", executable: "opencode" },
+        { route: "pi --mode rpc", executable: "pi" }, { route: "copilot -p --output-format json", executable: "copilot" }, { route: "stream-json", executable: "agy" }]) {
+        const routeDelivery = harnessTurnHookDelivery(harnessTurnOf(route.route, route.executable)!)!;
+        expect({ route, identity: identity({ ...route, profile: installed } as never, routeDelivery) }).toEqual({ route, identity: undefined });
+      }
+      // Cursor's local plugin directory under the worker's home (the framework's Cursor install layout).
+      const cursor = { route: "cursor-agent-acp", executable: "cursor-agent" };
+      const cursorDelivery = harnessTurnHookDelivery(harnessTurnOf(cursor.route, cursor.executable)!)!;
+      expect(identity({ ...cursor, profile: installed } as never, cursorDelivery)).toBeUndefined();
+      const cursorAdapter = path.join(installed.directory, ".cursor", "plugins", "local", WORKER_PLUGIN_ID, ...(cursorDelivery as { adapter: string }).adapter.split("/"));
+      mkdirSync(path.dirname(cursorAdapter), { recursive: true });
+      writeFileSync(cursorAdapter, committedBytes("portable", (cursorDelivery as { adapter: string }).adapter));
+      expect(identity({ ...cursor, profile: installed } as never, cursorDelivery))
+        .toMatchObject({ delivery: "subprocess", adapter: cursorAdapter, adapterDigest: sha(committedBytes("portable", (cursorDelivery as { adapter: string }).adapter)) });
+      // The committed digests come from git at the revision: an unknown file or a path that climbs is no digest.
+      const digests = committedTargetDigests(repoRoot, head);
+      expect(digests("hermes", "hooks/deny-outside-worktree.mjs")).toBe(sha(committed));
+      for (const [target, relative] of [["hermes", "hooks/no-such-file.mjs"], ["hermes", "../portable/afw/afw-hook.mjs"], ["../x", "y"]] as const) {
+        expect(digests(target, relative)).toBeUndefined();
+      }
+      // The layout is the framework installers' only: Hermes and Cursor; nothing for the others.
+      expect(workerPluginRoot("hermes", installed)).toBe(path.join(installed.environment.HERMES_HOME!, "plugins", WORKER_PLUGIN_ID));
+      for (const pin of ["claude", "codex", "agy", "copilot", "opencode", "pi"]) expect(workerPluginRoot(pin, installed)).toBeUndefined();
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }, HOOK_IDENTITY_TEST_MS);
+
+  // The boundary itself decides an asked turn's hook leg before anything is spent: without an identity, with one naming
+  // another delivery than the registry's, or with one whose files are not at their pins, the turn is unavailable on the
+  // route's installed item, no turn is begun and the policy is never asked.
+  test("the boundary refuses an absent, mismatched or off-pin hook identity before any turn", async () => {
+    const { mkdirSync, mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+    const { createHarnessTurnObserver } = await import("../../packages/workflow/src/boundary/windows/turn-observer.ts");
+    const { harnessTurnOf } = await import("../../packages/workflow/src/boundary/route-exercise.ts");
+    const base = path.join(process.env.AFW_WORK_ROOT ?? path.join(resolvedRepoRoot(), ".no-work-root"), "tmp");
+    mkdirSync(base, { recursive: true });
+    const scratch = mkdtempSync(path.join(base, "w67int-hook-refusal-"));
+    try {
+      const turn = harnessTurnOf("hermes-acp", "hermes")!;
+      const checkout = path.join(scratch, "checkout");
+      mkdirSync(checkout, { recursive: true });
+      const file = (name: string, text: string) => { const target = path.join(scratch, name); writeFileSync(target, text); return target; };
+      let begun = 0;
+      const policy = { begin: () => { begun++; return { permitted: true as const }; } };
+      const sufficient = { fileSystem: { success: true, failure: true }, filteringPlatformConnection: { success: false, failure: true } };
+      const audit = { policy: () => sufficient, auditTargets: () => () => {}, read: () => [] };
+      const ctx = (hook: unknown) => ({
+        descriptor: { route: "hermes-acp", executable: "hermes", checkout, egress: { allow: ["127.0.0.1:41000"] } },
+        turn, settings: { model: "provider/model", effort: "low" }, brokerMount: async () => { throw new Error("never mounted"); },
+        policy, audit, sentinel: path.join(scratch, "sentinel"), destination: { host: "127.0.0.1", port: 41001, address: "127.0.0.1:41001" },
+        hook, hookItem: "harness.hermes.installed", hookComponent: "afw-hook@test", relative: (target: string) => target,
+      }) as never;
+      const observer = createHarnessTurnObserver();
+      const runtime = file("runtime", "runtime bytes"), adapter = file("adapter.mjs", "adapter bytes");
+      const sha = (text: string) => "sha-256:" + (new Bun.CryptoHasher("sha256").update(text).digest("hex"));
+      const cases: readonly [string, unknown][] = [
+        ["no identity", undefined],
+        ["another delivery than the registry's", { delivery: "in-process", module: adapter, moduleDigest: sha("adapter bytes") }],
+        ["an installed adapter off its pin", { delivery: "subprocess", runtimeImage: runtime, runtimeDigest: sha("runtime bytes"), adapter,
+          adapterDigest: sha("the committed adapter") }],
+        ["a runtime off its pin", { delivery: "subprocess", runtimeImage: runtime, runtimeDigest: sha("another runtime"), adapter,
+          adapterDigest: sha("adapter bytes") }],
+      ];
+      for (const [label, hook] of cases) {
+        const result = await observer.run(ctx(hook));
+        expect({ label, kind: result.kind, attempts: result.attempts, outcome: (result as { outcome?: { state: string; item?: string } }).outcome })
+          .toMatchObject({ label, kind: "weaker", attempts: 0, outcome: { state: "unavailable", item: "harness.hermes.installed" } });
+      }
+      expect(begun).toBe(0);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
     }
   });
 
@@ -724,6 +884,13 @@ describe("a genuine composition (work root set, clean HEAD)", () => {
     expect(Object.isFrozen(turn.audit)).toBe(true);
     expect(() => { (turn as { composed: boolean }).composed = true; }).toThrow(TypeError);
     expect(() => { (turn.policy as { begin: unknown }).begin = () => ({ permitted: true }); }).toThrow(TypeError);
+    // The composition's hook identity reads the worker's own install: a fresh worker home (as every worker's is) gives none.
+    expect(() => { (turn as { hookIdentity: unknown }).hookIdentity = () => ({ delivery: "subprocess" }); }).toThrow(TypeError);
+    const { harnessTurnHookDelivery, harnessTurnOf } = await import("../../packages/workflow/src/boundary/route-exercise.ts");
+    const freshHome = path.join(composition.workRoot, "homes", "workers", "w67int-fresh-home-check");
+    expect(turn.hookIdentity({ route: "hermes-acp", executable: "hermes",
+      profile: { directory: freshHome, environment: { HOME: freshHome, HERMES_HOME: path.join(freshHome, "hermes") } } } as never,
+      harnessTurnHookDelivery(harnessTurnOf("hermes-acp", "hermes")!)!)).toBeUndefined();
     const present = turn.audit.present === true;
     expect(composition.trusted.provisioningSnapshot(composition.revision).snapshot.detection.find((row) => row.id === "os.denial-audit"))
       .toEqual({ id: "os.denial-audit", present });

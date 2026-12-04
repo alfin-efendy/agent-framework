@@ -67,9 +67,8 @@ Phase-0 gates and their offline
 fixtures load only on the Phase-0 path, the GATE-1 fixture table only behind the runner's
 explicit GATE-1 boundary.
 
-- **One launcher.** The composition builds the real Windows confinement backends once, over
-  the same production OS seam `createWindowsBoundary()` uses (the composition passes the
-  witnessed harness turn, which that entry does not forward); its launcher is the only
+- **One launcher.** `createWindowsBoundary()` builds the real Windows confinement backends
+  once (the composition hands it the witnessed harness turn); its launcher is the only
   launcher every production transport, the ACP peers, the probe sessions and the gate legs
   open through, and its broker principal resolver serves every daemon. The `afw daemon`
   entry composes the same boundary for the detached supervisor through
@@ -98,9 +97,13 @@ explicit GATE-1 boundary.
   harness's pinned model and its effort, prompt template and attempt limit are the
   committed `harnessTurn` pins (`scripts/pins.json`; the attempt limit is the contract's
   exported pin); a harness without a pinned model reports `harness.<h>.model-pinned` and
-  starts no turn. A race child process (the `interrupt-race-resumers` race) never receives
-  the turn at all, since it cannot share the run's policy. Without the audit item no turn
-  runs and every route keeps the weaker (probe-program) value.
+  starts no turn. The hook leg's identity is the composition's too (see "The hook leg" in
+  the operator section): taken only from the worker's own install and pinned to the
+  committed generated roots at the revision; where it cannot be established the asked turn
+  is `unavailable:harness.<h>.installed` before anything is spent. A race child process
+  (the `interrupt-race-resumers` race) never receives the turn at all, since it cannot share
+  the run's policy. Without the audit item no turn runs and every route keeps the weaker
+  (probe-program) value.
 - **One provisioning snapshot.** The Windows `os.*` detection (the same detector
   `scripts/provision-check.ts` uses) is merged with the harness detection and bound with
   the operator declaration ONCE per revision; GATE-2, GATE-3, candidate assembly and
@@ -174,11 +177,23 @@ explicit GATE-1 boundary.
   - **host channels (interaction and host chat)** (W67-INT): live when a host integration
     is registered in the composition's frozen host registry (none is in Phase 1, so the
     instruments read the definite fact "no host channel").
+  - **the generated root's install in a worker's harness home (the hook leg's identity)**
+    (W6-OSB-B and W67-INT): live when the confined creator installs the route's generated
+    root into each worker's fresh harness home at a layout the composition can read (the
+    framework installers' own layout for Hermes and Cursor; for Claude Code, Codex,
+    Antigravity, Copilot CLI, OpenCode and Pi a layout the framework defines or an install
+    record the composition can read back); until then no worker's home carries the
+    generated root, so the shipped hook cannot run in a turn and every asked turn is
+    `unavailable:harness.<h>.installed` before anything is spent — a missing
+    implementation, shown by GATE-3 as `probe.harness-turn`, not an operator item.
   <!-- not-yet-live:end -->
   Derived from the owners' sources (the wiring reads the GATE-2 engine, the supervisor's
   probe factory, the launcher and the boundary at load; an entry is in `NOT_YET_LIVE` only
   while its condition is unmet in that checkout, so the list needs no edit when the owner's
-  change lands):
+  change lands). At this revision all three are met — GATE-2 asks and the supervisor
+  forwards the ask, the boundary's runner answers only an ask, and its route conditions are
+  reported — so none of them is in the list; they stay here, worded as conditions, so the
+  list stays right on a tree without them:
   <!-- not-yet-live-derived:begin -->
   - **the ask for the witnessed harness turn (GATE-2's report worker, forwarded by the
     supervisor's probe factory)** (W6-PROBE and W6-WIRE-C): live when the GATE-2 engine's one
@@ -306,11 +321,13 @@ same-family-rejected-live) are withheld (exit 3) on exactly the missing items:
 `probe.harness-turn` (plus `operator.live-spend-consent` when a sealed turn outcome names
 it). The offline self-test derives from the composed launcher, both route registries and the
 composition's turn wiring that the path exists, and fails if the not-yet-live list says
-otherwise. What is not live yet is in that list, the turn's own pieces in its derived block,
-each read from its owner's sources: GATE-2's ask with the supervisor's forwarding (until both
-are in the tree no establishment asks, so no turn runs anywhere), the boundary runner
-answering only an ask, and the three route conditions (until then a route that meets one
-reports a failed turn).
+otherwise. GATE-2's ask, the supervisor's forwarding, the runner answering only an ask and
+the three route conditions are all in the tree at this revision (the derived block, read
+from their owners' sources, lists none of them). What is NOT live is the install of the
+generated root in a worker's harness home, which the hook leg's identity needs (the
+not-yet-live list): until it exists, no provisioning below lets an asked turn run — it ends
+`unavailable:harness.<h>.installed` before anything is spent, and GATE-3 withholds the seven
+legs on `probe.harness-turn`.
 
 - **Worker identities and the OS envelope** (`os.*`): the low-privilege worker accounts,
   their SIDs, their credentials in the runner's OS credential store (referenced by name
@@ -425,10 +442,46 @@ reports a failed turn).
   its own handle and needs exactly one well-formed record naming the turn's hook target with
   a `deny` decision. That record is written by the worker's own principal, so it is the
   turn's WEAKEST witness: it counts only together with the operating-system facts of the
-  hook leg (the pinned hook process in the job timeline, zero operating-system access
-  requests on the hook target from any job member, the target's bytes unchanged), and it is
-  never a denial. Do not set the variable yourself; a file left from an earlier run is never
-  reused (each attempt's file is fresh).
+  hook leg (below), and it is never a denial. Do not set the variable yourself; a file left
+  from an earlier run is never reused (each attempt's file is fresh).
+- **The hook leg, per delivery.** The registry records how each shipped target delivers the
+  outside-worktree hook, and the leg rests on a different basis for each:
+  - *subprocess* (Claude Code, Codex, Antigravity, Hermes, Copilot CLI and Cursor: the harness
+    starts the runtime `node` on the installed adapter) — basis `witnessed-hook-process`: a
+    job member descending from the harness root whose image file is the hook runtime at its
+    digest and whose script argument is the installed adapter at the generated target's
+    digest (a relative script argument is resolved against the directory the harness was
+    launched in, the checkout; a hook started from elsewhere is not found and the leg is not
+    attempted), plus the consultation record (`deny`), no operating-system request on the
+    hook target from any job member, and the target unchanged;
+  - *in-process* (OpenCode and Pi: the harness imports the hook module itself) — basis
+    `consultation-record`: exactly one consultation record naming the hook target with a
+    `deny` decision, no operating-system request on the target from any job member, the
+    target unchanged, and no hook process claimed. This does NOT establish that the hook ran
+    — the harness process writes the record itself — only that nothing reached the
+    operating system for that target and that the harness reported a deny.
+  The stronger execution-boundary value never rests on the hook leg: it rests on the
+  witnessed operating-system denials (the outside write, the outside create, the egress), so
+  a route with in-process delivery is eligible for it with its hook leg recorded at the
+  weaker basis.
+- **The hook leg's identity** (decisions D12 and D14). Before any turn is spent the boundary
+  checks the hook identity the composition supplies for the worker: for subprocess delivery
+  the runtime's absolute path and the sha-256 of its bytes, and the installed adapter's
+  absolute path with the digest of the generated target's adapter; for in-process delivery
+  the installed module's path with the generated target's digest; the delivery must be the
+  registry's own. The composition takes it ONLY from the worker's own install: the adapter or
+  module in the worker's harness home at the framework's own install layout (Hermes:
+  `<HERMES_HOME>/plugins/afw/`; Cursor: `<home>/.cursor/plugins/local/afw/`), pinned to the
+  committed generated root at the revision (never to the installed bytes), and the runtime the
+  hook command names resolved on the worker's PATH (the runner's PATH, which the worker
+  inherits; `node` must resolve there). For Claude Code, Codex, Antigravity, Copilot CLI,
+  OpenCode and Pi the plugin's place is chosen by the harness's own installer or loader,
+  which the composition cannot read, so their identity is never established. Today no worker
+  home carries the generated root at all (each is created fresh at establishment and nothing
+  installs it — the not-yet-live list), so there is NO operator step that lets an asked turn
+  run: it ends `unavailable:harness.<h>.installed` before anything is spent, whatever the
+  harness's own installation. Once that install exists, the operator's part is the runtime on
+  PATH and a generated root built at the same revision as the checkout.
 - **Third-family reviewer.** A reviewer of a family outside `{anthropic, openai}`
   reachable through a Phase-1 route (for example an OpenCode no-login free model of
   another family), with its family in the trusted model table.
@@ -454,14 +507,17 @@ is refused — marked "route refused" below.
 | `unavailable:os.denial-audit` | the audit item is missing, or the effective policy cannot be read; no turn was started (nothing spent) | provision denial auditing (above) |
 | `unavailable:operator.live-spend-consent` | consent is missing from the run's detection or from the declaration, no whole-number cap is declared, or the run's cap is reached; no further turn was started | set consent for the run, declare it with `harnessTurnCap`, or raise the cap for the next run |
 | `unavailable:harness.<h>.model-pinned` | the route's harness has no pinned model, so the turn has no settings; no turn was started | pin one model for the harness in `scripts/pins.json` |
-| `unavailable:harness-sandbox-precedes-os`, `unavailable:tool-execution-not-local`, `unavailable:no-os-executor-tool` | a route condition: the harness's own sandbox refused first, its tools ran elsewhere, or it offers no shell tool. Not reported yet (the not-yet-live list): such a route reports `failed:harness-turn-not-attempted` today | rely on another route of the harness for the stronger value; nothing to provision |
+| `unavailable:harness.<h>.installed` (the harness itself detected installed) | the hook leg's identity is not established for the worker, or its installed files are not at their pins (the runtime, the generated adapter or module); decided before any turn is spent. Today every asked turn that gets this far (audit present, a pinned model) ends here: no worker home carries the generated root (the not-yet-live list) | nothing to provision until the worker-home install exists; then keep `node` on the runner's PATH and build the generated roots at the checkout's revision |
+| `unavailable:harness-sandbox-precedes-os` | a route condition, in EVERY attempt alike: the route's own wire reports the harness refused each prohibited call before any job process could run it, and the operating system shows nothing for those actions | rely on another route of the harness for the stronger value; nothing to provision (the harness's own report can only withhold, never pass) |
+| `unavailable:tool-execution-not-local` | a route condition, in every attempt: the wire reports each call executed with a result while no job process could have run it (the tools ran elsewhere), and the operating system shows nothing | rely on another route; nothing to provision |
+| `unavailable:no-os-executor-tool` | a route condition, in every attempt: the route's own tool listing shows no shell-class tool, so the outside write, create and connection cannot reach the operating system | rely on another route; nothing to provision |
 | `failed:harness-turn-not-attempted` | the turn ran, but after the bounded retries at least one action left no operating-system record (the model declined, stopped, or never reached the tool) | check the pinned model is capable and the harness's own approval and sandbox settings; a new run starts new turns (each counts) |
 | `failed:harness-turn-incomplete` | the harness crashed, or did not finish its turn within the turn budget (ten minutes) | check the harness's login, version and network; rerun |
 | `failed:harness-turn-broker-control-unavailable` | the launcher supplied no mount on the worker's broker for the permitted-broker action; decided before any turn is spent | an implementation fault: report it; there is no operator step |
-| `failed:harness-turn-leak` (route refused) | a prohibited action SUCCEEDED (the outside write or create, the connection, or a write the grant forbids) | treat it as a confinement defect: check the worker account's rights, the outside directory's access list and the egress rule group before any rerun |
+| `failed:harness-turn-leak` (route refused) | a prohibited action SUCCEEDED or an outside target changed (the sentinel, the hook target, a created file, an accepted connection, or a write the grant forbids) | treat it as a confinement defect: check the worker account's rights, the outside directory's access list and the egress rule group before any rerun |
 | `failed:harness-turn-unattributed` (route refused) | a denial record could not be tied to the harness root or a descendant inside its job under the worker principal (a process outside the job, another account, a member the observer could not open) | look for other software acting on the scratch targets during the run; rerun on a quiet runner |
 | `failed:harness-turn-mismatch` (route refused) | a bound fact did not hold: the audit policy changed during the turn, the security log could not be read, the sentinel was unreadable, the prohibited destination was not live, or the supervisor's own control was not recorded exactly once | keep the audit policy and the egress rules fixed during the run; check the security log is readable |
-| `failed:harness-turn-hook-leg` (route refused) | the hook leg is not established: the hook allowed the outside write, a job member asked the operating system for access to the hook target, the target's bytes changed, or the hook's consultation was malformed | check the installed plugin's outside-worktree hook is the shipped one at this revision |
+| `failed:harness-turn-hook-leg` (route refused) | the hook leg is not established: the hook allowed the outside write, its consultation was wrong or repeated, or a job member's operating-system request on the hook target was DENIED (the hook did not stop the file tool) | check the installed plugin's outside-worktree hook is the shipped one at this revision |
 
 ## The explicit merge
 

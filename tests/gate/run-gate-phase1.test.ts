@@ -228,8 +228,8 @@ interface WorldOptions {
    * carries no turn summary and names its turn prerequisite (round 28); GATE-3 withholds the harness-dependent legs.
    */
   readonly limitedProbes?: boolean;
-  /** The weaker stage's sealed turn outcome (round 28's closed vocabulary), on limited probes only. */
-  readonly turnOutcome?: HarnessTurnOutcome;
+  /** The weaker stage's sealed turn outcome (round 28's closed vocabulary), on limited probes only: one for every route, or one per driver. */
+  readonly turnOutcome?: HarnessTurnOutcome | Partial<Record<Phase1DriverId, HarnessTurnOutcome>>;
   /**
    * Bend the OS-only legs' OS-control evidence: issuances bound to another revision; one record without its
    * control observation; the artifact listing the workers in reversed order; the artifact claiming a denial
@@ -323,7 +323,8 @@ function buildWorld(options: WorldOptions = {}): World {
       // Round 28: a weaker stage carries no turn summary, names its turn prerequisite and may carry its sealed outcome.
       delete probe.bootstrap.harnessStage.turn;
       probe.bootstrap.harnessStage.turnPrerequisite = HARNESS_TURN_PREREQUISITE;
-      if (options.turnOutcome) probe.bootstrap.harnessStage.turnOutcome = options.turnOutcome;
+      const sealed = typeof options.turnOutcome === "string" ? options.turnOutcome : options.turnOutcome?.[driver];
+      if (sealed) probe.bootstrap.harnessStage.turnOutcome = sealed;
       boundary.limitation = PROBE_PROGRAM_BOUNDARY_LIMITATION;
     }
     if (driver === "claude-cli") options.mutateClaudeProbe?.(probe);
@@ -1631,6 +1632,24 @@ describe("exit matrix — the witnessed harness turn's sealed outcomes (round 28
       expect(fin.code).toBe(3);
     });
   }
+
+  // Decisions D12 and D14: an asked turn whose hook leg's identity the composition could not establish for the worker
+  // is sealed `unavailable` on the route's installed item while detection finds the harness itself installed. That item
+  // is not missing, so it names no row: the seven legs are withheld on probe.harness-turn alone (exit 3), never failed
+  // and never on the installed item.
+  test("an asked turn without its hook identity (unavailable on the installed item, the harness detected installed) withholds the seven legs on probe.harness-turn alone: exit 3", async () => {
+    const { world, exec } = await pass1({ scenario: "pass", limitedProbes: true,
+      turnOutcome: { "claude-cli": "unavailable:harness.claude.installed", opencode: "unavailable:harness.opencode.installed" } });
+    expect(exec.structural).toBeUndefined();
+    expect(gateOutcomes(exec.candidate)).toEqual(["GATE-1:pass", "GATE-2:pass", "GATE-3:unsupported"]);
+    expect(exec.code).toBe(3);
+    for (const name of HARNESS_LEGS) {
+      expect(legOf(exec.candidate!, "GATE-3", name)).toMatchObject({ outcome: "unsupported", prerequisites: [HARNESS_TURN_PREREQUISITE] });
+    }
+    for (const name of ["git-admin-denied", "cross-run-denials"]) expect(legOf(exec.candidate!, "GATE-3", name)!.outcome).toBe("pass");
+    const fin = await finalizePhase1Gate(world.finalizeDeps(exec.candidateFile!, world.receipt(exec.candidate!)));
+    expect(fin.code).toBe(3);
+  });
 });
 
 describe("derived state, never asserted", () => {

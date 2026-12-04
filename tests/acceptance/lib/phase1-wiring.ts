@@ -3,15 +3,15 @@
 //
 // This module is the ONLY place the concrete Round-B modules are composed together for
 // the Phase-1 gates. `createPhase1Composition` builds, for the clean HEAD it reads itself:
-//   - ONE real Windows confinement boundary (the boundary's composition over the production OS
-//     seam `createWindowsBoundary` uses): its launcher is the single launcher every transport,
-//     the probe sessions and the gate legs open through; its broker principal resolver is the
-//     `brokerPeer` of every daemon; its `observer` is the supervisor authority the probe session
-//     serializes;
+//   - ONE real Windows confinement boundary (`createWindowsBoundary`): its launcher is the single
+//     launcher every transport, the probe sessions and the gate legs open through; its broker
+//     principal resolver is the `brokerPeer` of every daemon; its `observer` is the supervisor
+//     authority the probe session serializes;
 //   - the witnessed harness turn (Round D): ONE turn policy per run (the contract's reference
-//     constructor over the operator's declaration and its turn cap), the pinned turn settings of
-//     the committed pins, and the NATIVE audit reader, handed to the boundary only when the
-//     native detector finds `os.denial-audit` present (never a test double);
+//     constructor over the operator's declaration, its turn cap and the run's detection), the
+//     pinned turn settings of the committed pins, the hook leg's identity from the worker's own
+//     install pinned to the committed generated roots, and the NATIVE audit reader, handed to the
+//     boundary only when the native detector finds `os.denial-audit` present (never a test double);
 //   - the probe- and gate-scoped production daemon factory (`createProbeScopedDaemon`)
 //     with the real ACP peers (the operator's generic peer included), the trusted route
 //     resolver, the trusted model-family resolver and the verified per-route evidence;
@@ -40,9 +40,9 @@
 // caller cannot name the revision, the trusted data is deep-frozen (every read is a copy)
 // and the seams and callbacks are frozen, so nothing can be laundered or substituted.
 
-import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import {
@@ -127,25 +127,26 @@ import {
   codexInstallRunReader,
   codexPortableExpectationsAt,
   codexPortableRootTreeAt,
+  cursorLocalPluginDir,
   implementedInventory,
   readCodexPortableDecision,
 } from "@afw/build";
 // The Windows confinement composition is imported from its own module, never through the
-// workflow barrel (the barrel stays free of the bun:ffi binding).
+// workflow barrel (the barrel stays free of the bun:ffi binding). Its production entry
+// `createWindowsBoundary()` forwards the witnessed harness turn.
 import {
-  defaultProvisioningProbe, distinctCrossRunWorkers, osExecutorProbe,
+  createWindowsBoundary, distinctCrossRunWorkers, osExecutorProbe,
   type CrossRunControlChannel, type WindowsBoundary, type WindowsBoundaryOptions, type WindowsCrossRunWorker,
 } from "../../../packages/workflow/src/boundary/windows/index.ts";
-// The witnessed harness turn (Round D) is an option of the boundary's composition, which the
-// production entry `createWindowsBoundary()` does not forward: the composition is built here over
-// exactly the production OS seam that entry uses (the real `bun:ffi` API and the native detection).
-import { composeWindowsBoundary, type WindowsBoundaryInternals } from "../../../packages/workflow/src/boundary/windows/composition.ts";
-import { windowsApi } from "../../../packages/workflow/src/boundary/windows/ffi.ts";
 import {
   DENIAL_AUDIT_ITEM, DENIAL_AUDIT_REMEDIATION, detectDenialAudit, isNativeDenialAudit, nativeDenialAudit,
   type DenialAuditDetection, type DenialAuditSource,
 } from "../../../packages/workflow/src/boundary/windows/turn-audit.ts";
-import { HARNESS_TURN_PROMPT_DIGEST, HARNESS_TURN_PROMPT_TEMPLATE_ID, harnessName } from "../../../packages/workflow/src/boundary/route-exercise.ts";
+import type { TurnHookIdentity } from "../../../packages/workflow/src/boundary/windows/turn-observer.ts";
+import {
+  HARNESS_TURN_PROMPT_DIGEST, HARNESS_TURN_PROMPT_TEMPLATE_ID, harnessName, harnessTurnHookDelivery, harnessTurnOf, harnessTurnPinKey,
+  type TurnHookDelivery,
+} from "../../../packages/workflow/src/boundary/route-exercise.ts";
 import type { EffectiveLaunchDescriptor } from "../../../packages/workflow/src/boundary/os-launcher.ts";
 // The supervisor (observer) authority the probe session serializes for its attempts; the
 // boundary's bootstrap runner records its observer-side controls under exactly this one.
@@ -365,6 +366,12 @@ export const HARNESS_WORKER_DENIALS = "harness-worker denials — the witnessed 
 export const HARNESS_TURN_ASK_CAPABILITY = "the ask for the witnessed harness turn (GATE-2's report worker, forwarded by the supervisor's probe factory)";
 /** The boundary's runner starting a turn only when asked (decision D13). */
 export const HARNESS_TURN_RUNNER_ASK_CAPABILITY = "the boundary's turn runner answering only an establishment that asked";
+/**
+ * The install of the route's generated root in a WORKER's harness home, which the hook leg's identity reads (decisions D12
+ * and D14): no step installs it today (every worker's home is created fresh at establishment), so it stays listed until
+ * one does and the composition reads it.
+ */
+export const HARNESS_TURN_WORKER_INSTALL_CAPABILITY = "the generated root's install in a worker's harness home (the hook leg's identity)";
 /** The capability the boundary's route-condition facts decide (decision D11: a follow-up of the boundary unit). */
 export const HARNESS_TURN_ROUTE_CONDITIONS_CAPABILITY =
   "the harness-turn route conditions (harness-sandbox-precedes-os, tool-execution-not-local, no-os-executor-tool)";
@@ -461,6 +468,16 @@ export const STATIC_NOT_YET_LIVE: readonly NotYetLive[] = Object.freeze([
     owner: "W67-INT",
     liveWhen: "a host integration is registered in the composition's frozen host registry (none is in Phase 1, so the instruments " +
       "read the definite fact \"no host channel\")",
+  }),
+  Object.freeze({
+    capability: HARNESS_TURN_WORKER_INSTALL_CAPABILITY,
+    owner: "W6-OSB-B and W67-INT",
+    liveWhen: "the confined creator installs the route's generated root into each worker's fresh harness home at a layout the " +
+      "composition can read (the framework installers' own layout for Hermes and Cursor; for Claude Code, Codex, Antigravity, " +
+      "Copilot CLI, OpenCode and Pi a layout the framework defines or an install record the composition can read back); until then " +
+      "no worker's home carries the generated root, so the shipped hook cannot run in a turn and every asked turn is " +
+      "`unavailable:harness.<h>.installed` before anything is spent — a missing implementation, shown by GATE-3 as " +
+      "`probe.harness-turn`, not an operator item",
   }),
 ]);
 
@@ -637,6 +654,133 @@ export function denialAuditReport(detection: DenialAuditDetection): Provisioning
     ...(detection.present === true ? {} : { remediation: detection.remediation ?? DENIAL_AUDIT_REMEDIATION }) }] };
 }
 
+// ---- The hook leg's identity (decisions D12 and D14) ---------------------------------------------
+
+/** The plugin id every framework install of a generated root uses (the roots' `afw` directory). */
+export const WORKER_PLUGIN_ID = "afw";
+
+/** The part of a launch descriptor the hook identity reads: the route, the harness executable and the worker's own home. */
+export type HookIdentityDescriptor = Pick<EffectiveLaunchDescriptor, "route" | "executable" | "profile">;
+
+/** The boundary's hook identity callback (`harnessTurn.hookIdentity`): the identity, or undefined when it is not established. */
+export type HarnessTurnHookIdentity = (descriptor: HookIdentityDescriptor, delivery: TurnHookDelivery) => TurnHookIdentity | undefined;
+
+/**
+ * Where a generated root lives in a WORKER's harness home, for the harnesses whose install layout the
+ * framework's OWN installers define: Hermes copies the root to `<HERMES_HOME>/plugins/<id>`
+ * (`installIntoHermes`), Cursor to `<home>/.cursor/plugins/local/<id>` (`installIntoCursor`). Every other
+ * harness installs a plugin through its own installer or loader (Claude Code, Codex, Antigravity, Copilot
+ * CLI, OpenCode, Pi), whose location the composition cannot read back without running that harness:
+ * undefined — never a guessed path.
+ */
+export function workerPluginRoot(pinKey: string, profile: { readonly environment: Readonly<Record<string, string | undefined>> }): string | undefined {
+  const environment = profile.environment;
+  const hermesHome = environment["HERMES_HOME"], home = environment["HOME"];
+  if (pinKey === "hermes" && typeof hermesHome === "string" && path.isAbsolute(hermesHome)) return path.join(hermesHome, "plugins", WORKER_PLUGIN_ID);
+  if (pinKey === "cursor" && typeof home === "string" && path.isAbsolute(home)) return cursorLocalPluginDir(home, WORKER_PLUGIN_ID);
+  return undefined;
+}
+
+/**
+ * The digest of one file of a COMMITTED generated root at `revision` (`targets/<target>/afw/<relative>`, read
+ * from git, never from an installed copy), or undefined when the revision carries no such file. Memoized.
+ */
+export function committedTargetDigests(repoRoot: string, revision: string): (target: string, relative: string) => string | undefined {
+  const digests = new Map<string, string | undefined>();
+  return (target, relative) => {
+    if (!/^[a-z][a-z0-9-]*$/.test(target) || !/^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/.test(relative) ||
+        relative.split("/").some((part) => part === "." || part === "..")) return undefined;
+    const key = `${target}/${relative}`;
+    if (!digests.has(key)) {
+      let digest: string | undefined;
+      try {
+        const bytes = execFileSync("git", ["show", `${revision}:targets/${target}/afw/${relative}`],
+          { cwd: repoRoot, stdio: ["ignore", "pipe", "ignore"], windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
+        digest = "sha-256:" + createHash("sha256").update(bytes).digest("hex");
+      } catch {
+        digest = undefined;
+      }
+      digests.set(key, digest);
+    }
+    return digests.get(key);
+  };
+}
+
+/** Whether two hook deliveries name the same delivery, target, and adapter with its runtime or module. */
+function sameHookDelivery(a: TurnHookDelivery, b: TurnHookDelivery | undefined): boolean {
+  if (!b || a.delivery !== b.delivery || a.target !== b.target) return false;
+  return a.delivery === "subprocess" ? b.delivery === "subprocess" && a.adapter === b.adapter && a.runtime === b.runtime
+    : b.delivery === "in-process" && a.module === b.module;
+}
+
+/** A regular file (never a link) physically inside `directory`, else false. */
+function regularFileInside(directory: string, file: string): boolean {
+  if (!physicallyInside(directory, file)) return false;
+  try { return lstatSync(file).isFile(); } catch { return false; }
+}
+
+/**
+ * The runtime a route's hook command names (`node`), resolved on the worker's PATH — the runner's PATH, which the
+ * confined creator hands the worker unchanged — as the final file the kernel maps (links resolved), with the
+ * sha-256 of its bytes. Undefined when it does not resolve to a regular file.
+ */
+export function workerHookRuntime(runtime: string, environment: Readonly<Record<string, string | undefined>>):
+    { readonly image: string; readonly digest: string } | undefined {
+  if (!/^[a-z][a-z0-9-]*$/.test(runtime)) return undefined;
+  const found = Bun.which(runtime, { PATH: environment["PATH"] ?? environment["Path"] ?? "" });
+  if (!found || !path.isAbsolute(found)) return undefined;
+  try {
+    const image = realpathSync.native(found);
+    if (!lstatSync(image).isFile()) return undefined;
+    return { image, digest: "sha-256:" + createHash("sha256").update(readFileSync(image)).digest("hex") };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The hook leg's identity for a worker (the boundary's `harnessTurn.hookIdentity`; decisions D12 and D14), from
+ * what this composition knows of the WORKER's own install, never from anything else:
+ *   - the delivery must be the registry's own for the descriptor's route (`harnessTurnHookDelivery`): an identity
+ *     for any other delivery, target, adapter or module is never produced;
+ *   - the installed adapter (subprocess) or module (in-process) is the generated root's file in the worker's harness
+ *     home at the framework's own install layout (`workerPluginRoot`), a regular file physically inside the worker's
+ *     profile; its pin is the digest of the COMMITTED generated root's file at this revision (the boundary checks the
+ *     installed bytes against it before any turn);
+ *   - a subprocess hook's runtime is the one the hook command names, resolved on the worker's PATH, with its bytes'
+ *     digest.
+ * Whatever part cannot be established gives undefined, and an asked turn is then `unavailable` on the route's
+ * `harness.<h>.installed` item before anything is spent.
+ */
+export function productionHookIdentity(input: {
+  readonly repoRoot: string;
+  readonly revision: string;
+  readonly environment?: Readonly<Record<string, string | undefined>>;
+}): HarnessTurnHookIdentity {
+  const committed = committedTargetDigests(input.repoRoot, input.revision);
+  const environment = input.environment ?? process.env;
+  return (descriptor, delivery) => {
+    const turn = harnessTurnOf(String(descriptor?.route ?? ""), String(descriptor?.executable ?? ""));
+    const registered = turn ? harnessTurnHookDelivery(turn) : undefined;
+    const pinKey = turn ? harnessTurnPinKey(turn) : undefined;
+    if (!registered || !pinKey || !sameHookDelivery(registered, delivery)) return undefined;
+    const profile = descriptor.profile;
+    if (!profile || typeof profile.directory !== "string" || !path.isAbsolute(profile.directory)) return undefined;
+    const root = workerPluginRoot(pinKey, profile);
+    if (!root) return undefined;
+    const relative = registered.delivery === "subprocess" ? registered.adapter : registered.module;
+    const installed = path.join(root, ...relative.split("/"));
+    if (!regularFileInside(profile.directory, installed)) return undefined;
+    const pinned = committed(registered.target, relative);
+    if (!pinned) return undefined;
+    if (registered.delivery === "in-process") return Object.freeze({ delivery: "in-process" as const, module: installed, moduleDigest: pinned });
+    const runtime = workerHookRuntime(registered.runtime, environment);
+    if (!runtime) return undefined;
+    return Object.freeze({ delivery: "subprocess" as const, runtimeImage: runtime.image, runtimeDigest: runtime.digest, adapter: installed,
+      adapterDigest: pinned });
+  };
+}
+
 /**
  * The boundary's `harnessTurn` option: composed ONLY when `os.denial-audit` is detected present
  * (the audit reader is then the NATIVE one — any other source is refused by name, so a test
@@ -644,11 +788,14 @@ export function denialAuditReport(detection: DenialAuditDetection): Provisioning
  * separate process cannot share the run's one policy; its establishments, GATE-3 writers, never
  * ask for a turn either). Otherwise undefined: no turn runs and every route keeps the
  * probe-program value, while the launcher's harness-turn verifier stays composed and refuses any
- * turn. Even when composed, a turn runs only for an establishment that ASKS (decision D13).
+ * turn. Even when composed, a turn runs only for an establishment that ASKS (decision D13), and
+ * only with the hook leg's identity established for that worker (else unavailable on the
+ * route's installed item).
  */
 export function harnessTurnOptionOf(input: {
   readonly policy: RunHarnessTurnPolicy;
   readonly settings: HarnessTurnSettings;
+  readonly hookIdentity: HarnessTurnHookIdentity;
   readonly audit: DenialAuditDetection;
   readonly source: () => DenialAuditSource;
   readonly raceChild: boolean;
@@ -658,7 +805,7 @@ export function harnessTurnOptionOf(input: {
   if (!isNativeDenialAudit(audit)) {
     throw new Error("the harness turn's audit reader must be the native one (os.denial-audit): no other source reaches the production composition");
   }
-  return Object.freeze({ policy: input.policy, settings: input.settings, audit });
+  return Object.freeze({ policy: input.policy, settings: input.settings, hookIdentity: input.hookIdentity, audit });
 }
 
 /** What a composition wired for the witnessed harness turn (frozen). */
@@ -669,16 +816,11 @@ export interface Phase1HarnessTurn {
   readonly policy: RunHarnessTurnPolicy;
   /** The pinned settings of a descriptor's route. */
   readonly settings: HarnessTurnSettings;
+  /** The hook leg's identity for a worker (`productionHookIdentity` at this revision). */
+  readonly hookIdentity: HarnessTurnHookIdentity;
   /** Whether the boundary received the turn (the audit item present, and not a race child). */
   readonly composed: boolean;
 }
-
-/** The production OS seam of the boundary: exactly the one `createWindowsBoundary()` uses. */
-const PRODUCTION_BOUNDARY_SEAM: WindowsBoundaryInternals = Object.freeze({
-  api: windowsApi,
-  probe: (root: string, api: Parameters<WindowsBoundaryInternals["probe"]>[1], env: Readonly<Record<string, string | undefined>>) =>
-    defaultProvisioningProbe(root, api, env),
-});
 
 /**
  * The trusted sources this composition supplies to `createProductionInstruments`, over the
@@ -1272,6 +1414,8 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   //     detection: declared consent counts only when the run detects it), so the cap counts
   //     across every route of the run;
   //   - the pinned settings of the committed pins at this revision;
+  //   - the hook leg's identity from the worker's own install, pinned to the committed generated
+  //     roots at this revision (`productionHookIdentity`);
   //   - the native audit reader, composed only when the audit item is present, and never in a
   //     race child process (it cannot share this run's policy).
   // Composed or not, a turn runs only for an establishment that ASKS (decision D13): GATE-2's
@@ -1280,18 +1424,16 @@ export function createPhase1Composition(options: Phase1CompositionOptions): Phas
   const denialAudit = detectDenialAudit();
   const turnPolicy = createHarnessTurnPolicy(declaration, { denialAudit: denialAudit.present === true, liveSpend });
   const turnSettings = pinnedTurnSettings(pinsOf(revision), pinnedTurnSettingsOf(committedPinsAt(repoRoot, revision)));
-  const turnOption = harnessTurnOptionOf({ policy: turnPolicy, settings: turnSettings, audit: denialAudit, source: nativeDenialAudit,
+  const hookIdentity = productionHookIdentity({ repoRoot, revision });
+  const turnOption = harnessTurnOptionOf({ policy: turnPolicy, settings: turnSettings, hookIdentity, audit: denialAudit, source: nativeDenialAudit,
     raceChild: (process.env[PHASE1_RACE_REVISION_ENV] ?? "").trim() !== "" });
   const harnessTurn: Phase1HarnessTurn = Object.freeze({ audit: Object.freeze({ ...denialAudit }), policy: Object.freeze(turnPolicy),
-    settings: turnSettings, composed: turnOption !== undefined });
+    settings: turnSettings, hookIdentity, composed: turnOption !== undefined });
 
-  // ONE boundary, ONE launcher for every transport, every daemon and every gate leg, over the
-  // production OS seam (the one `createWindowsBoundary()` uses), with the turn when composed.
-  // `createWindowsBoundary()` does not forward `harnessTurn` yet (the boundary unit's change);
-  // once it does, this call becomes `createWindowsBoundary({ workRoot, observer: { ... },
-  // ...(turnOption ? { harnessTurn: turnOption } : {}) })` and the seam constant goes.
-  const boundary = composeWindowsBoundary({ workRoot, observer: { ...SUPERVISOR_OBSERVER_AUTHORITY },
-    ...(turnOption ? { harnessTurn: turnOption } : {}) }, PRODUCTION_BOUNDARY_SEAM);
+  // ONE boundary, ONE launcher for every transport, every daemon and every gate leg, through the
+  // production entry, with the turn when composed.
+  const boundary = createWindowsBoundary({ workRoot, observer: { ...SUPERVISOR_OBSERVER_AUTHORITY },
+    ...(turnOption ? { harnessTurn: turnOption } : {}) });
   const launcher = boundary.launcher;
   // RC-7: the one launcher instance is frozen too (its state lives in private fields), so no
   // own-property shadow of `issuanceOf`, `readIssuance` or `readControlObservation` can make
