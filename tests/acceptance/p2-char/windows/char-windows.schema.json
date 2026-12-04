@@ -1,0 +1,401 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "afw-char-windows/1",
+  "title": "Windows eval-profile mechanism characterization record",
+  "description": "Written by the Round 0 Windows characterization probe under <AFW_WORK_ROOT>/char/<revision>/windows/char-windows.json. Every property status is derived from raw observations; paths, account SIDs and addresses are redacted.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "revision", "createdAt", "runId", "host", "documentation", "eligibilityRules", "tokens", "variants", "mechanisms", "harness", "audit", "unmeasurable", "profiles", "objects", "ffi", "counts", "notes"],
+  "properties": {
+    "schema": { "const": "afw-char-windows/1" },
+    "revision": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "createdAt": { "type": "string", "minLength": 20 },
+    "runId": { "type": "string", "pattern": "^[0-9a-z-]+$" },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["platform", "arch", "windowsBuild", "runner", "bun"],
+      "properties": {
+        "platform": { "const": "win32" },
+        "arch": { "enum": ["x64", "arm64"] },
+        "bun": { "type": "string", "minLength": 1 },
+        "windowsBuild": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["major", "minor", "build", "ubr", "displayVersion", "edition"],
+          "properties": {
+            "major": { "type": "integer", "minimum": 10 },
+            "minor": { "type": "integer", "minimum": 0 },
+            "build": { "type": "integer", "minimum": 1 },
+            "ubr": { "type": ["integer", "null"] },
+            "displayVersion": { "type": ["string", "null"] },
+            "edition": { "type": ["string", "null"] }
+          }
+        },
+        "runner": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["elevated", "integrityRid", "privileges", "backupPrivilege", "restorePrivilege"],
+          "properties": {
+            "elevated": { "type": ["boolean", "null"] },
+            "integrityRid": { "type": ["integer", "null"] },
+            "privileges": { "type": "array", "items": { "type": "string" } },
+            "backupPrivilege": { "$ref": "#/$defs/presence" },
+            "restorePrivilege": { "$ref": "#/$defs/presence" }
+          }
+        }
+      }
+    },
+    "documentation": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["source", "retrieved"],
+        "properties": { "source": { "type": "string", "minLength": 1 }, "retrieved": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "eligibilityRules": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } },
+    "tokens": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/tokenSemantics" } },
+    "variants": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/variant" } },
+    "mechanisms": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mechanism", "verdict", "eligibleVariants", "variants", "productionPrerequisites"],
+        "properties": {
+          "mechanism": { "$ref": "#/$defs/mechanism" },
+          "verdict": { "$ref": "#/$defs/verdict" },
+          "eligibleVariants": { "type": "array", "items": { "$ref": "#/$defs/variantId" } },
+          "variants": { "type": "array", "items": { "$ref": "#/$defs/variantId" } },
+          "productionPrerequisites": { "type": "array", "items": { "$ref": "#/$defs/item" } }
+        }
+      }
+    },
+    "harness": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["harness", "pin", "installed", "installedVersion", "digest", "copyDigestMatches", "runs"],
+        "properties": {
+          "harness": { "type": "string", "pattern": "^[a-z]+$" },
+          "pin": { "type": "string", "minLength": 1 },
+          "installed": { "type": "boolean" },
+          "installedVersion": { "type": ["string", "null"] },
+          "digest": { "type": ["string", "null"] },
+          "copyDigestMatches": { "type": ["boolean", "null"] },
+          "runs": { "type": "array", "items": { "$ref": "#/$defs/harnessRun" } }
+        }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["query", "exitCode", "outputHead", "fileSystemFailureAuditing", "item"],
+      "properties": {
+        "query": { "type": "string" },
+        "exitCode": { "type": ["integer", "null"] },
+        "outputHead": { "type": "string" },
+        "fileSystemFailureAuditing": { "enum": ["enabled", "disabled", "not-measurable"] },
+        "item": { "const": "os.denial-audit" }
+      }
+    },
+    "unmeasurable": {
+      "type": "array",
+      "minItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["item", "reason"],
+        "properties": { "item": { "$ref": "#/$defs/item" }, "reason": { "type": "string", "minLength": 1 } }
+      }
+    },
+    "profiles": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["created", "removed", "preexistingProbeProfiles", "leftovers"],
+      "properties": {
+        "created": {
+          "type": "array",
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "sid", "createHr"],
+            "properties": {
+              "name": { "type": "string", "pattern": "^afw-char-[0-9a-f]{12}$" },
+              "sid": { "type": "string", "pattern": "^S-1-15-2(-[0-9]+)+$" },
+              "createHr": { "type": "integer" }
+            }
+          }
+        },
+        "removed": {
+          "type": "array",
+          "maxItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "deleteHr"],
+            "properties": { "name": { "type": "string", "pattern": "^afw-char-[0-9a-f]{12}$" }, "deleteHr": { "type": "integer" } }
+          }
+        },
+        "preexistingProbeProfiles": { "type": "array", "items": { "type": "string" } },
+        "leftovers": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "objects": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "name", "stillExists"],
+        "properties": {
+          "kind": { "enum": ["directory", "file", "job", "window-station", "desktop", "named-pipe", "appcontainer-profile", "listener"] },
+          "name": { "type": "string", "minLength": 1 },
+          "stillExists": { "type": "boolean" }
+        }
+      }
+    },
+    "ffi": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["covered", "gaps"],
+      "properties": { "covered": { "type": "boolean" }, "gaps": { "type": "array", "items": { "type": "string" } } }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["properties", "variants", "harnessRuns", "harnessRunsSkipped", "leftoverProfiles"],
+      "properties": {
+        "properties": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["observed", "observed-absent", "not-measurable", "not-applicable"],
+          "properties": {
+            "observed": { "type": "integer", "minimum": 0 },
+            "observed-absent": { "type": "integer", "minimum": 0 },
+            "not-measurable": { "type": "integer", "minimum": 0 },
+            "not-applicable": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "variants": { "type": "integer", "minimum": 0 },
+        "harnessRuns": { "type": "integer", "minimum": 0 },
+        "harnessRunsSkipped": { "type": "integer", "minimum": 0 },
+        "leftoverProfiles": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "notes": { "type": "array", "items": { "type": "string" } }
+  },
+  "$defs": {
+    "presence": { "enum": ["present", "absent"] },
+    "mechanism": { "enum": ["restricted-token", "appcontainer", "less-privileged-appcontainer"] },
+    "variantId": { "enum": ["rt-strict", "rt-restricted", "rt-users", "appcontainer", "lpac", "lpac-registry-read"] },
+    "verdict": { "enum": ["eligible", "ineligible", "pending"] },
+    "status": { "enum": ["observed", "observed-absent", "not-measurable", "not-applicable"] },
+    "item": { "enum": ["os.worker-accounts", "os.worker-sids", "os.worker-credential-refs", "os.process-creation-right", "os.egress-rule-group", "os.denial-audit", "os.checkout-protected", "os.eval-vault-protected"] },
+    "target": {
+      "enum": ["user-only", "group-authenticated-users", "group-users", "no-grant", "restricting-sid", "restricting-sid-only", "package", "package-only", "all-application-packages", "all-restricted-application-packages", "restricted-group", "dir-user-only", "dir-authenticated-users", "dir-restricting-sid", "dir-package", "volume-root", "work-root", "system-library"]
+    },
+    "access": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target", "op", "witness", "ok", "code"],
+      "properties": {
+        "target": { "$ref": "#/$defs/target" },
+        "op": { "enum": ["read", "write", "create", "list"] },
+        "witness": { "enum": ["probe-child", "shell-child", "impersonated-open"] },
+        "ok": { "type": "boolean" },
+        "code": { "type": "integer" },
+        "detail": { "type": "string" }
+      }
+    },
+    "property": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "witness"],
+      "properties": {
+        "status": { "$ref": "#/$defs/status" },
+        "witness": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "evidence"],
+          "properties": {
+            "kind": { "enum": ["probe-child", "shell-child", "impersonated-open", "parent-observation", "none"] },
+            "evidence": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+          }
+        }
+      }
+    },
+    "tokenSemantics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["variant", "flags", "restrictingSids", "disabledGroupCount", "created", "createCode", "privileges", "backupPrivilege", "restorePrivilege", "access", "childStart", "readAllowListWitness"],
+      "properties": {
+        "variant": { "enum": ["deny-only", "rt-strict", "write-restricted", "rt-restricted", "rt-users", "rt-all-application-packages", "rt-all-restricted-application-packages"] },
+        "flags": { "type": "array", "items": { "type": "string" } },
+        "restrictingSids": { "type": "array", "items": { "type": "string" } },
+        "disabledGroupCount": { "type": "integer", "minimum": 0 },
+        "created": { "type": "boolean" },
+        "createCode": { "type": ["integer", "null"] },
+        "privileges": { "type": ["array", "null"], "items": { "type": "string" } },
+        "backupPrivilege": { "enum": ["present", "absent", null] },
+        "restorePrivilege": { "enum": ["present", "absent", null] },
+        "access": { "type": "array", "items": { "$ref": "#/$defs/access" } },
+        "childStart": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["created", "exitCode", "createCode"],
+          "properties": { "created": { "type": "boolean" }, "exitCode": { "type": ["integer", "null"] }, "createCode": { "type": ["integer", "null"] } }
+        },
+        "readAllowListWitness": { "enum": ["user-only read denied", "user-only read granted", "not-measurable"] }
+      }
+    },
+    "launch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "created", "terminatedByProbe", "inJobParent", "durationMs", "stderrHead"],
+      "properties": {
+        "kind": { "enum": ["probe-child", "shell-child", "hold-child"] },
+        "created": { "type": "boolean" },
+        "createCode": { "type": "integer" },
+        "exitCode": { "type": "integer" },
+        "terminatedByProbe": { "type": "boolean" },
+        "inJobParent": { "type": ["boolean", "null"] },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "stderrHead": { "type": "string" }
+      }
+    },
+    "variant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["variant", "mechanism", "capabilities", "properties", "harnessStart", "verdict", "failed", "unobserved", "launches", "access", "childToken", "desktop", "handleSnapshot", "shell", "childReport"],
+      "properties": {
+        "variant": { "$ref": "#/$defs/variantId" },
+        "mechanism": { "$ref": "#/$defs/mechanism" },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "sid"],
+            "properties": { "name": { "type": "string", "minLength": 1 }, "sid": { "type": "string", "pattern": "^S-1-15-3(-[0-9]+)+$" } }
+          }
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["read-default-deny", "write-default-deny", "package-grant-leakage", "restricting-sid-read-check", "job-composition", "desktop", "inherited-handles", "loopback", "named-pipe", "network-contained"],
+          "properties": {
+            "read-default-deny": { "$ref": "#/$defs/property" },
+            "write-default-deny": { "$ref": "#/$defs/property" },
+            "package-grant-leakage": { "$ref": "#/$defs/property" },
+            "restricting-sid-read-check": { "$ref": "#/$defs/property" },
+            "job-composition": { "$ref": "#/$defs/property" },
+            "desktop": { "$ref": "#/$defs/property" },
+            "inherited-handles": { "$ref": "#/$defs/property" },
+            "loopback": { "$ref": "#/$defs/property" },
+            "named-pipe": { "$ref": "#/$defs/property" },
+            "network-contained": { "$ref": "#/$defs/property" }
+          }
+        },
+        "harnessStart": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["harness", "status", "evidence", "placementDifference"],
+            "properties": {
+              "harness": { "type": "string" },
+              "status": { "enum": ["feasible", "infeasible", "not-measurable"] },
+              "evidence": { "type": "array", "items": { "type": "string" } },
+              "placementDifference": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "verdict": { "$ref": "#/$defs/verdict" },
+        "failed": { "type": "array", "items": { "type": "string" } },
+        "unobserved": { "type": "array", "items": { "type": "string" } },
+        "launches": { "type": "array", "items": { "$ref": "#/$defs/launch" } },
+        "access": { "type": "array", "items": { "$ref": "#/$defs/access" } },
+        "childToken": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["privileges", "backupPrivilege", "restorePrivilege", "restrictedSidCount", "isAppContainer", "capabilityCount", "integrityRid"],
+          "properties": {
+            "privileges": { "type": "array", "items": { "type": "string" } },
+            "backupPrivilege": { "type": "boolean" },
+            "restorePrivilege": { "type": "boolean" },
+            "restrictedSidCount": { "type": "integer", "minimum": 0 },
+            "isAppContainer": { "type": "boolean" },
+            "capabilityCount": { "type": "integer", "minimum": 0 },
+            "integrityRid": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "desktop": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["name", "stationPreExisted"],
+          "properties": { "name": { "type": "string" }, "stationPreExisted": { "type": "boolean" } }
+        },
+        "handleSnapshot": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "stdin": { "type": "integer", "minimum": 0 },
+            "stdout": { "type": "integer", "minimum": 0 },
+            "stderr": { "type": "integer", "minimum": 0 },
+            "decoy": { "type": ["integer", "null"] },
+            "unduplicable": { "type": "integer", "minimum": 0 },
+            "code": { "type": "integer" }
+          }
+        },
+        "shell": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["pipeRc", "loopbackStarted", "loopbackExit", "nulDevice"],
+          "properties": {
+            "pipeRc": { "type": ["integer", "null"] },
+            "loopbackStarted": { "type": ["boolean", "null"] },
+            "loopbackExit": { "type": ["integer", "null"] },
+            "nulDevice": { "type": ["boolean", "null"] }
+          }
+        },
+        "childReport": { "type": ["object", "null"] }
+      }
+    },
+    "harnessRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["harness", "context", "placement", "command", "argv", "outcome", "grants"],
+      "properties": {
+        "harness": { "type": "string" },
+        "context": { "enum": ["baseline", "rt-strict", "rt-restricted", "rt-users", "appcontainer", "lpac", "lpac-registry-read"] },
+        "placement": { "enum": ["installed", "work-root-copy"] },
+        "command": { "enum": ["version", "help", "start"] },
+        "argv": { "type": "array", "items": { "type": "string" } },
+        "outcome": { "enum": ["ran", "create-failed", "skipped"] },
+        "skipReason": { "type": "string" },
+        "skipItem": { "$ref": "#/$defs/item" },
+        "createCode": { "type": "integer" },
+        "exitCode": { "type": "integer" },
+        "terminatedByProbe": { "type": "boolean" },
+        "durationMs": { "type": "integer", "minimum": 0 },
+        "jobProcessesTotal": { "type": "integer", "minimum": 0 },
+        "stdoutHead": { "type": "string" },
+        "stderrHead": { "type": "string" },
+        "stdoutDigest": { "type": "string" },
+        "observedVersion": { "type": ["string", "null"] },
+        "transportResponded": { "type": ["boolean", "null"] },
+        "authenticationGate": { "type": ["boolean", "null"] },
+        "homeLogErrors": { "type": "array", "items": { "type": "string" } },
+        "firstReportedDenial": { "type": ["string", "null"] },
+        "grants": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}
