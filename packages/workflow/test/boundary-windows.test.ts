@@ -66,7 +66,8 @@ import { grantCanonicalString, readOnlyGrant, workspaceWriteGrant, type Grant } 
 import { blockRule, FakeListener, FakeWindowsApi, firewallPolicyOf, harnessProgram, harnessStartup, isolateLauncherWorkRoot, isProbeProcess, launchFixture,
   offlinePool, probeProgram, type ProbeScenario, suiteRoot } from "./_boundary-doubles.ts";
 import { issuanceStoreLayoutError, runRegistryLayoutError } from "../src/boundary/windows/provisioning.ts";
-import { nativeCoverageRequired, nativePrerequisite, prerequisiteRequirementError, requiredNativePrerequisiteTest } from "./_boundary-native-prerequisites.ts";
+import { EVERY_WINDOWS_HOST, nativeCoverageRequired, nativePrerequisite, prerequisiteRequirementError, prerequisiteTestBody, prerequisiteTestTitle,
+  requiredNativePrerequisiteTest, WitnessedAbsence } from "./_boundary-native-prerequisites.ts";
 import { filesystemHookOf } from "../src/boundary/windows/os-executor-probe.ts";
 
 // Round 16: the launcher reads the run store's NATIVE permissions itself — Windows DACLs, or
@@ -284,19 +285,148 @@ function observerOver(api: WindowsApi, job: bigint): { listing(): Promise<readon
   return { listing: () => observer.listLiveProcesses(descriptor) };
 }
 
-const DENIED_MEMBER_FIXTURE = nativePrerequisite(
-  "a same-principal suspended child whose process object, given a protected empty DACL by the test, refuses this account's query (OpenProcess fails with ERROR_ACCESS_DENIED: the account does not bypass object security)",
-  () => {
-    const api = windowsApi();
-    const job = api.createJob();
+/** Run `check` over a real suspended child of this process whose process object has a protected empty DACL; it ends after. */
+function withDeniedChild<T>(check: (pid: number) => T): T {
+  const api = windowsApi();
+  const job = api.createJob();
+  try {
+    const child = suspendedChild(api, job);
     try {
-      const child = suspendedChild(api, job);
-      try {
-        denyQuery(child.process);
-        if (openError(child.pid) !== 5) throw new Error("this account can still open a process object that denies it");
-      } finally { api.terminateJob(job, 1); api.closeHandle(child.thread); api.closeHandle(child.process); }
-    } finally { api.closeHandle(job); }
+      denyQuery(child.process);
+      return check(child.pid);
+    } finally { api.terminateJob(job, 1); api.closeHandle(child.thread); api.closeHandle(child.process); }
+  } finally { api.closeHandle(job); }
+}
+
+/** What the operating system says about THIS account when it is granted a query of an object that denies it. */
+interface GrantedQueryFacts {
+  /** The process token's TokenElevation. */
+  elevated(): boolean;
+  /** The names of the privileges enabled in the process token (LookupPrivilegeNameW). */
+  enabledPrivileges(): readonly string[];
+  /** The Win32 error of the same open made on this thread under an impersonation copy of the process token with `disabled` disabled (0: granted). */
+  openErrorWithout(disabled: readonly string[]): number;
+}
+
+/**
+ * Why this account is granted the query, as the operating system shows it — never assumed. Elevation is read from the token;
+ * the explaining fact is established by retrying the same open with the token's enabled privileges disabled on this thread:
+ * only when that open is then refused (ERROR_ACCESS_DENIED) is the reason witnessed, naming each privilege whose disabling
+ * alone refuses it. The host is outside the condition ("where the account is not elevated") only when it is elevated AND the
+ * reason is witnessed.
+ */
+function grantedQueryWitness(facts: GrantedQueryFacts): { readonly outsideCondition: boolean; readonly witnessed: string } {
+  if (!facts.elevated()) return { outsideCondition: false, witnessed: "the token is not elevated" };
+  const enabled = facts.enabledPrivileges();
+  if (enabled.length === 0) return { outsideCondition: false, witnessed: "the token is elevated but holds no enabled privilege, so no fact read explains the granted query" };
+  const withNone = facts.openErrorWithout(enabled);
+  if (withNone !== 5) {
+    return { outsideCondition: false, witnessed: "the token is elevated, but the same open is still answered (error " + withNone + ") with every enabled privilege (" +
+      enabled.join(", ") + ") disabled on this thread, so no fact read explains the granted query" };
+  }
+  const alone = enabled.filter((privilege) => facts.openErrorWithout([privilege]) === 5);
+  return { outsideCondition: true, witnessed: "the token is elevated and " + (alone.length > 0
+    ? "its enabled " + alone.join(" and ") + " grants the query regardless of the object's access list: with " + (alone.length === 1 ? "it" : "each") +
+      " disabled on this thread the same open is refused (ERROR_ACCESS_DENIED)"
+    : "its enabled privileges together (" + enabled.join(", ") + ") grant the query regardless of the object's access list: with them disabled on this thread the same open is refused (ERROR_ACCESS_DENIED)") };
+}
+
+/** The process token's facts and the retried open over `pid`, read natively (the retry impersonates on this thread and reverts). */
+function nativeGrantedQueryFacts(pid: number): GrantedQueryFacts {
+  const libraries = () => ({
+    kernel: dlopen("kernel32.dll", { GetCurrentProcess: { args: [], returns: "u64" }, CloseHandle: { args: ["u64"], returns: "i32" },
+      GetLastError: { args: [], returns: "u32" }, OpenProcess: { args: ["u32", "i32", "u32"], returns: "u64" } }),
+    advapi: dlopen("advapi32.dll", {
+      OpenProcessToken: { args: ["u64", "u32", "ptr"], returns: "i32" },
+      GetTokenInformation: { args: ["u64", "u32", "ptr", "u32", "ptr"], returns: "i32" },
+      LookupPrivilegeNameW: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "i32" },
+      LookupPrivilegeValueW: { args: ["ptr", "ptr", "ptr"], returns: "i32" },
+      DuplicateTokenEx: { args: ["u64", "u32", "ptr", "u32", "u32", "ptr"], returns: "i32" },
+      AdjustTokenPrivileges: { args: ["u64", "i32", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+      SetThreadToken: { args: ["ptr", "u64"], returns: "i32" },
+      RevertToSelf: { args: [], returns: "i32" },
+    }),
   });
+  const withProcessToken = <T>(read: (native: ReturnType<typeof libraries>, token: bigint) => T): T => {
+    const native = libraries();
+    try {
+      const token = new BigUint64Array(1);
+      // TOKEN_DUPLICATE | TOKEN_QUERY
+      if (!native.advapi.symbols.OpenProcessToken(native.kernel.symbols.GetCurrentProcess(), 0x2 | 0x8, token)) throw new Error("OpenProcessToken failed");
+      try { return read(native, token[0]!); } finally { native.kernel.symbols.CloseHandle(token[0]!); }
+    } finally { native.kernel.close(); native.advapi.close(); }
+  };
+  const information = (native: ReturnType<typeof libraries>, token: bigint, kind: number): Uint8Array => {
+    const length = new Uint32Array(1);
+    native.advapi.symbols.GetTokenInformation(token, kind, null, 0, length);
+    const buffer = new Uint8Array(Math.max(4, length[0]!));
+    if (!native.advapi.symbols.GetTokenInformation(token, kind, buffer, buffer.length, length)) throw new Error("GetTokenInformation(" + kind + ") failed");
+    return buffer;
+  };
+  const luidOf = (native: ReturnType<typeof libraries>, name: string): Uint8Array => {
+    const luid = new Uint8Array(8);
+    if (!native.advapi.symbols.LookupPrivilegeValueW(null, Buffer.from(name + "\0", "utf16le"), luid)) throw new Error("LookupPrivilegeValueW(" + name + ") failed");
+    return luid;
+  };
+  return {
+    elevated: () => withProcessToken((native, token) => new DataView(information(native, token, 20 /* TokenElevation */).buffer).getUint32(0, true) !== 0),
+    enabledPrivileges: () => withProcessToken((native, token) => {
+      const buffer = information(native, token, 3 /* TokenPrivileges */);
+      const view = new DataView(buffer.buffer);
+      const names: string[] = [];
+      for (let i = 0, count = view.getUint32(0, true); i < count; i++) {
+        const offset = 4 + i * 12;
+        if ((view.getUint32(offset + 8, true) & 0x2 /* SE_PRIVILEGE_ENABLED */) === 0) continue;
+        const name = new Uint16Array(128), length = new Uint32Array([128]);
+        if (!native.advapi.symbols.LookupPrivilegeNameW(null, buffer.subarray(offset, offset + 8), name, length)) throw new Error("LookupPrivilegeNameW failed");
+        names.push(String.fromCharCode(...name.subarray(0, length[0]!)));
+      }
+      return names;
+    }),
+    openErrorWithout: (disabled) => withProcessToken((native, token) => {
+      const copy = new BigUint64Array(1);
+      // TOKEN_QUERY | TOKEN_IMPERSONATE | TOKEN_ADJUST_PRIVILEGES on an impersonation-level duplicate the witness owns.
+      if (!native.advapi.symbols.DuplicateTokenEx(token, 0x8 | 0x4 | 0x20, null, 2 /* SecurityImpersonation */, 2 /* TokenImpersonation */, copy)) throw new Error("DuplicateTokenEx failed");
+      try {
+        if (disabled.length > 0) {
+          const privileges = new Uint8Array(4 + disabled.length * 12);
+          const view = new DataView(privileges.buffer);
+          view.setUint32(0, disabled.length, true);
+          disabled.forEach((name, i) => { privileges.set(luidOf(native, name), 4 + i * 12); view.setUint32(4 + i * 12 + 8, 0, true); });
+          const ok = native.advapi.symbols.AdjustTokenPrivileges(copy[0]!, 0, privileges, 0, null, null);
+          if (!ok || native.kernel.symbols.GetLastError() === 1300 /* ERROR_NOT_ALL_ASSIGNED */) throw new Error("AdjustTokenPrivileges could not disable " + disabled.join(", "));
+        }
+        if (!native.advapi.symbols.SetThreadToken(null, copy[0]!)) throw new Error("SetThreadToken failed");
+        try {
+          const handle = native.kernel.symbols.OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, 0, pid);
+          if (handle) { native.kernel.symbols.CloseHandle(handle); return 0; }
+          return native.kernel.symbols.GetLastError();
+        } finally {
+          if (!native.advapi.symbols.RevertToSelf()) throw new Error("RevertToSelf failed");
+        }
+      } finally { native.kernel.symbols.CloseHandle(copy[0]!); }
+    }),
+  };
+}
+
+const DENIED_MEMBER_NAME = "a same-principal suspended child whose process object, given a protected empty DACL by the test, refuses this account's query (OpenProcess fails with ERROR_ACCESS_DENIED: the account does not bypass object security)";
+/** An elevated account may bypass the object's access list (an enabled privilege), so only a non-elevated one must hold it. */
+const DENIED_MEMBER_REQUIRED_WHERE = "on a Windows host where the account is not elevated";
+
+/** The denied-member probe over one denied object: refused (it holds), or granted with the operating system's witness of why. */
+function deniedMemberProbe(openErrorOf: () => number, facts: GrantedQueryFacts): void {
+  const error = openErrorOf();
+  if (error === 5) return;
+  let witness: ReturnType<typeof grantedQueryWitness>;
+  try { witness = grantedQueryWitness(facts); } catch (failure) {
+    witness = { outsideCondition: false, witnessed: "the witness could not read the token: " + ((failure as Error).message || String(failure)) };
+  }
+  throw new WitnessedAbsence("this account can still open a process object that denies it (" + (error === 0 ? "the open was granted" : "error " + error) + ")",
+    witness.outsideCondition, witness.witnessed);
+}
+
+const DENIED_MEMBER_FIXTURE = nativePrerequisite(DENIED_MEMBER_NAME,
+  () => withDeniedChild((pid) => deniedMemberProbe(() => openError(pid), nativeGrantedQueryFacts(pid))), process.platform, DENIED_MEMBER_REQUIRED_WHERE);
 
 const RUN = randomUUID().slice(0, 8);
 const PINNED = "sha-256:" + "e".repeat(64);
@@ -709,6 +839,95 @@ describe("the creation-time token inspection (round 21)", () => {
     expect(nativeCoverageRequired({ AFW_TEST_REQUIRE_NATIVE: "1", GITHUB_ACTIONS: "true" }, "linux")).toBe(false);
   });
 
+  // Decision D17 item 12, as corrected: a prerequisite an elevated account cannot hold is required only where the account is not
+  // elevated. Over SIMULATED operating-system facts, the denied-member probe and the always-run test it feeds (its name and body).
+  test("the denied-member prerequisite on a simulated account: elevated with a witnessed reason passes stating it, not elevated fails by name, elevated with the property runs its dependents", () => {
+    const facts = (elevated: boolean, enabled: readonly string[], refusedWithout: (disabled: readonly string[]) => boolean) => {
+      const calls: string[] = [];
+      return { calls, facts: { elevated: () => { calls.push("elevation"); return elevated; }, enabledPrivileges: () => { calls.push("privileges"); return enabled; },
+        openErrorWithout: (disabled: readonly string[]) => { calls.push("open without " + disabled.join(",")); return refusedWithout(disabled) ? 5 : 0; } } };
+    };
+    const over = (error: number, observed: GrantedQueryFacts) =>
+      nativePrerequisite(DENIED_MEMBER_NAME, () => deniedMemberProbe(() => error, observed), "win32", DENIED_MEMBER_REQUIRED_WHERE);
+    const debugExplains = (disabled: readonly string[]) => disabled.includes("SeDebugPrivilege");
+    const required = " — required " + DENIED_MEMBER_REQUIRED_WHERE;
+
+    // Elevated, and the operating system shows WHY the query is granted: with SeDebugPrivilege disabled the open is refused.
+    const elevated = facts(true, ["SeChangeNotifyPrivilege", "SeDebugPrivilege"], debugExplains);
+    const exempt = over(0, elevated.facts);
+    const reason = "the token is elevated and its enabled SeDebugPrivilege grants the query regardless of the object's access list: with it disabled on this thread the same open is refused (ERROR_ACCESS_DENIED)";
+    expect(exempt.ready).toBe(false);
+    expect(exempt.witnessedExemption).toBe(reason);
+    expect(prerequisiteTestTitle(exempt, true)).toBe("native prerequisite: " + DENIED_MEMBER_NAME + " — absent and not required on this host (required only " +
+      DENIED_MEMBER_REQUIRED_WHERE + "), witnessed: " + reason + "; its dependent tests skip by name");
+    expect(prerequisiteTestBody(exempt, true)).not.toThrow();
+    expect(exempt.title("natively: a dependent")).toBe("natively: a dependent — skipped: fixture prerequisite absent: " + DENIED_MEMBER_NAME);
+    expect(elevated.calls).toEqual(["elevation", "privileges", "open without SeChangeNotifyPrivilege,SeDebugPrivilege", "open without SeChangeNotifyPrivilege",
+      "open without SeDebugPrivilege"]);
+
+    // Not elevated, under the same variables and the same privileges: it fails BY NAME, saying what was read.
+    const plain = over(0, facts(false, ["SeChangeNotifyPrivilege", "SeDebugPrivilege"], debugExplains).facts);
+    expect(plain.witnessedExemption).toBeUndefined();
+    expect(prerequisiteTestTitle(plain, true)).toBe("native prerequisite: " + DENIED_MEMBER_NAME + " — REQUIRED and absent");
+    expect(prerequisiteTestBody(plain, true)).toThrow("required native prerequisite absent: " + DENIED_MEMBER_NAME +
+      " (this account can still open a process object that denies it (the open was granted); witnessed: the token is not elevated)" + required);
+
+    // Elevated, but no fact read explains the grant: it fails by name too — still granted with every privilege disabled, no
+    // enabled privilege at all, or a witness that cannot read the token.
+    for (const [observed, witnessed] of [
+      [facts(true, ["SeChangeNotifyPrivilege"], () => false).facts, "the token is elevated, but the same open is still answered (error 0) with every enabled privilege (SeChangeNotifyPrivilege) disabled on this thread, so no fact read explains the granted query"],
+      [facts(true, [], () => true).facts, "the token is elevated but holds no enabled privilege, so no fact read explains the granted query"],
+      [{ elevated: () => { throw new Error("GetTokenInformation(20) failed"); }, enabledPrivileges: () => [], openErrorWithout: () => 5 }, "the witness could not read the token: GetTokenInformation(20) failed"],
+    ] as const) {
+      const unexplained = over(0, observed);
+      expect(unexplained.witnessedExemption).toBeUndefined();
+      expect(prerequisiteTestTitle(unexplained, true)).toEndWith(" — REQUIRED and absent");
+      expect(prerequisiteTestBody(unexplained, true)).toThrow("; witnessed: " + witnessed + ")" + required);
+    }
+
+    // Elevated but the property HOLDS (the open is refused): ready, so its dependents run — and the witness is never consulted.
+    const holding = facts(true, ["SeChangeNotifyPrivilege", "SeDebugPrivilege"], debugExplains);
+    const holds = over(5, holding.facts);
+    expect(holds.ready).toBe(true);
+    expect(holds.title("natively: a dependent")).toBe("natively: a dependent");
+    expect(prerequisiteTestTitle(holds, true)).toBe("native prerequisite: " + DENIED_MEMBER_NAME + " — present");
+    expect(holding.calls).toEqual([]);
+
+    // A prerequisite every Windows host must hold is never exempted, whatever its probe witnessed; and an exemption changes
+    // nothing for a run that does not require native coverage.
+    const everyHost = nativePrerequisite("a right every host holds", () => { throw new WitnessedAbsence("absent", true, "the token is elevated"); }, "win32");
+    expect(everyHost.requiredWhere).toBe(EVERY_WINDOWS_HOST);
+    expect(everyHost.witnessedExemption).toBeUndefined();
+    expect(prerequisiteTestBody(everyHost, true)).toThrow("required native prerequisite absent: a right every host holds (absent; witnessed: the token is elevated)");
+    expect(prerequisiteTestBody(exempt, false)).not.toThrow();
+    expect(prerequisiteTestBody(plain, false)).not.toThrow();
+  });
+
+  // The witness's own native reads on this host: the token's elevation and enabled privileges, and the retried open on this
+  // thread under an impersonation copy — which with nothing disabled answers exactly as the plain open, and which reverts.
+  test.skipIf(process.platform !== "win32")("natively: the granted-query witness reads this token and retries the open on this thread under a copy with privileges disabled, then reverts to the process token", () => {
+    const threadTokenError = () => {
+      const kernel = dlopen("kernel32.dll", { GetCurrentThread: { args: [], returns: "u64" }, GetLastError: { args: [], returns: "u32" }, CloseHandle: { args: ["u64"], returns: "i32" } });
+      const advapi = dlopen("advapi32.dll", { OpenThreadToken: { args: ["u64", "u32", "i32", "ptr"], returns: "i32" } });
+      try {
+        const handle = new BigUint64Array(1);
+        if (advapi.symbols.OpenThreadToken(kernel.symbols.GetCurrentThread(), 0x8 /* TOKEN_QUERY */, 1, handle)) { kernel.symbols.CloseHandle(handle[0]!); return 0; }
+        return kernel.symbols.GetLastError();
+      } finally { kernel.close(); advapi.close(); }
+    };
+    withDeniedChild((pid) => {
+      const observed = nativeGrantedQueryFacts(pid);
+      expect(typeof observed.elevated()).toBe("boolean");
+      const enabled = observed.enabledPrivileges();
+      expect(enabled).toContain("SeChangeNotifyPrivilege");
+      expect(observed.openErrorWithout([])).toBe(openError(pid));
+      expect(threadTokenError()).toBe(1008 /* ERROR_NO_TOKEN: back on the process token */);
+      const withNone = observed.openErrorWithout(enabled);
+      // Where the prerequisite holds the open stays refused; where it is exempt, the witness established exactly this refusal.
+      if (DENIED_MEMBER_FIXTURE.ready || DENIED_MEMBER_FIXTURE.witnessedExemption !== undefined) expect(withNone).toBe(5);
+      expect(threadTokenError()).toBe(1008);
+    });
+  });
   // ONE always-run test per native prerequisite of this suite: it fails by name only where the run requires it.
   for (const prerequisite of [RESTRICTED_COPY_FIXTURE, DISABLED_PRIVILEGE_FIXTURE, DENIED_MEMBER_FIXTURE]) requiredNativePrerequisiteTest(prerequisite);
 
